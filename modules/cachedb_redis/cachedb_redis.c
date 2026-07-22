@@ -62,6 +62,7 @@ int set_connection(unsigned int type, void *val)
 static const param_export_t params[]={
 	{ "connect_timeout",             INT_PARAM,                &redis_connnection_tout},
 	{ "query_timeout",               INT_PARAM,                &redis_query_tout      },
+	{ "sentinel_timeout",            INT_PARAM,                &redis_sentinel_tout   },
 	{ "shutdown_on_error",           INT_PARAM,                &shutdown_on_error     },
 	{ "lazy_connect",                INT_PARAM,                &lazy_connect          },
 	{ "cachedb_url",                 STR_PARAM|USE_FUNC_PARAM, (void *)&set_connection},
@@ -163,6 +164,12 @@ static int mod_init(void)
 	LM_NOTICE("initializing module cachedb_redis ...\n");
 
 	/* quick validations */
+	if (redis_connnection_tout < 0 || redis_query_tout < 0 ||
+			redis_sentinel_tout < 0) {
+		LM_ERR("Redis timeouts must be greater than or equal to zero\n");
+		return -1;
+	}
+
 	if (fts_max_results > 10000) {
 		LM_INFO("lowering 'fts_max_results' to 10000 (max value allowed)\n");
 		fts_max_results = 10000;

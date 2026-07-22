@@ -10,9 +10,27 @@ description: "This module is an implementation of a cache system designed to wor
 
 
 This module is an implementation of a cache system designed to work with a
-Redis server. It uses hiredis client library to connect to either a single Redis
-server instance, or to a Redis Server inside a Redis Cluster.
-It uses the Key-Value interface exported from the core.
+Redis server. It uses the hiredis client library to connect to a standalone
+Redis instance, a Redis Cluster node, or the current master of a deployment
+managed by Redis Sentinel. It uses the Key-Value interface exported from the core.
+
+
+### Redis Sentinel Support
+
+
+Set the [sentinel_group](#redis-sentinel) URL option to enable master discovery
+for a connection. List one or more Sentinel TCP endpoints in the URL. Endpoints
+without a port use port 26379. OpenSIPS treats the discovered master as a
+single Redis instance.
+
+During discovery, OpenSIPS tries the Sentinels until it finds a usable master with
+`SENTINEL get-master-addr-by-name`. It authenticates to the discovered server
+and verifies the server's role with `ROLE` or `INFO replication`. It prefers
+the last responding Sentinel for the next discovery and learns about
+additional endpoints through `SENTINEL sentinels` when allowed.
+
+If a connection drops or Redis returns `READONLY` or `MASTERDOWN`, OpenSIPS
+rediscovers the master before retrying the command.
 
 
 ### Advantages
@@ -229,6 +247,41 @@ When connecting to a Redis Cluster with authentication, all discovered
 cluster nodes use the same credentials from the URL.
 
 
+##### Redis Sentinel
+
+
+Use the following URL format for a Sentinel-managed connection.
+
+```text
+redis:group://[redis-user:redis-password@]sentinel-a[:port],sentinel-b[:port]/[database]?sentinel_group=master-name
+```
+
+Authority credentials authenticate to the Redis data server. The optional
+database path selects a logical database each time OpenSIPS connects to a master.
+Use `&` between URL options.
+
+| URL option | Purpose |
+| --- | --- |
+| `sentinel_group` | Name monitored by Sentinel. `sentinel_master` and `sentinel_service` are aliases. |
+| `sentinel_password` | Password for the Sentinel endpoints. Omit `sentinel_username` to use password-only `AUTH`. |
+| `sentinel_username` | Optional ACL username for Sentinel. Requires `sentinel_password`. |
+| `tls_domain` | TLS client domain for the data server and, by default, for Sentinel. |
+| `sentinel_tls_domain` | TLS client domain override for Sentinel. |
+
+Grant the Sentinel user access to `SENTINEL get-master-addr-by-name` for
+discovery and optionally to `SENTINEL sentinels` to learn about other endpoints.
+Grant the data user access to `ROLE` or `INFO replication`, to `SELECT` when
+a database is configured, and to the application's Redis commands.
+
+```opensips title="Configure Redis Sentinel"
+modparam("cachedb_redis", "cachedb_url",
+    "redis:sentinel://:redis-pass@sentinel-a:26379,sentinel-b/0?sentinel_group=mymaster")
+
+modparam("cachedb_redis", "cachedb_url",
+    "redis:sentinel-acl://redis-user:redis-pass@sentinel-a,sentinel-b/0?sentinel_group=mymaster&sentinel_username=sentinel-user&sentinel_password=sentinel-pass")
+```
+
+
 ##### Unix Socket
 
 
@@ -316,12 +369,26 @@ modparam("cachedb_redis", "query_timeout",1000)
 ```
 
 
+#### sentinel_timeout (integer)
+
+
+The connection timeout and command response timeout, in milliseconds, for
+each Redis Sentinel endpoint. Set it to 0 to disable these timeouts.
+
+*Default value is 500 ms.*
+
+```opensips title="Set the sentinel_timeout parameter"
+modparam("cachedb_redis", "sentinel_timeout", 250)
+```
+
+
 #### shutdown_on_error (integer)
 
 
 By setting this parameter to 1, OpenSIPS will abort startup if
-the initial connection to Redis is not possible. Runtime reconnect
-behavior is unaffected by this parameter, and is always enabled.
+the initial connection to Redis is not possible. In Sentinel mode, the
+startup check includes master discovery and verification. Runtime
+reconnect behavior is always enabled.
 
 
 *Default value is "0" (disabled).*
@@ -344,7 +411,8 @@ Redis connections until the first cache operation is actually
 performed by each worker process. This prevents idle worker
 processes (those that never use Redis) from holding open sockets,
 which avoids sockets getting stuck in CLOSE_WAIT state when Redis
-is restarted.
+is restarted. In Sentinel mode, the first cache operation also triggers
+master discovery.
 
 
 When this parameter is enabled, the
@@ -373,6 +441,11 @@ In order to enable TLS for a specific connection, you can use the
 "tls_domain=*dom_name*" URL parameter in the cachedb_url
 of this module (or other modules that use the CacheDB interface). This should
 be placed at the end of the URL after the '?' character.
+
+With `use_tls` enabled, `tls_domain` applies to the data server and Sentinels.
+Specify `sentinel_tls_domain` to override the Sentinel domain.
+If you set `sentinel_tls_domain` and omit `tls_domain`, the data connection
+uses plain TCP.
 
 
 When using this parameter, you must also ensure that
