@@ -60,6 +60,7 @@
 #include "list_hdr.h"
 #include "sdp_ops.h"
 #include "uri.h"
+#include "media_security.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -324,8 +325,37 @@ static const cmd_export_t cmds[]={
 	{"sip_to_json",     (cmd_function)w_sip_to_json, {
 		{CMD_PARAM_VAR, 0, 0}, {0, 0, 0}},
 		REQUEST_ROUTE|ONREPLY_ROUTE|FAILURE_ROUTE|BRANCH_ROUTE|LOCAL_ROUTE},
+	{"media_security_check", (cmd_function)media_security_check,
+		{{0, 0, 0}}, ALL_ROUTES},
+	{"media_security_profile", (cmd_function)media_security_profile, {
+		{CMD_PARAM_STR, 0, 0}, {0, 0, 0}}, ALL_ROUTES},
+	{"media_security_has", (cmd_function)media_security_has, {
+		{CMD_PARAM_STR, 0, 0}, {0, 0, 0}}, ALL_ROUTES},
 
 	{0,0,{{0,0,0}},0}
+};
+
+static const param_export_t params[] = {
+	{"require_ice", INT_PARAM, &require_ice},
+	{"require_dtls_srtp", INT_PARAM, &require_dtls_srtp},
+	{"require_rtcp_mux", INT_PARAM, &require_rtcp_mux},
+	{"require_turn_relay", INT_PARAM, &require_turn_relay},
+	{"allow_sdes", INT_PARAM, &allow_sdes},
+	{"emit_compliant", INT_PARAM, &emit_compliant},
+	{0, 0, 0}
+};
+
+static const stat_export_t mod_stats[] = {
+	{"media_security_checks", 0, &ms_checks},
+	{"media_security_violations", 0, &ms_violations},
+	{"media_security_ice_sdps", 0, &ms_ice_sdps},
+	{"media_security_ice_candidate_sdps", 0, &ms_candidate_sdps},
+	{"media_security_stun_srflx_sdps", 0, &ms_srflx_sdps},
+	{"media_security_dtls_srtp_sdps", 0, &ms_dtls_sdps},
+	{"media_security_turn_relay_sdps", 0, &ms_relay_sdps},
+	{"media_security_sdes_sdps", 0, &ms_sdes_sdps},
+	{"media_security_rtcp_mux_sdps", 0, &ms_rtcp_mux_sdps},
+	{0, 0, 0}
 };
 
 
@@ -338,8 +368,8 @@ struct module_exports exports= {
 	NULL,            /* OpenSIPS module dependencies */
 	cmds,       /* exported functions */
 	0,          /* exported async functions */
-	0,          /* module parameters */
-	0,          /* exported statistics */
+	params,     /* module parameters */
+	mod_stats,  /* exported statistics */
 	0,          /* exported MI functions */
 	0,          /* exported pseudo-variables */
 	0,			/* exported transformations */
@@ -356,7 +386,7 @@ struct module_exports exports= {
 static int mod_init(void)
 {
 	LM_INFO("initializing...\n");
-	return 0;
+	return media_security_init();
 }
 
 static int hf_already_removed(struct sip_msg* msg, unsigned int offset,
