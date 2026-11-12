@@ -57,6 +57,12 @@ another when it behaves as a server. Consequently, it's typically
 necessary to define at least two IPSec sockets for the module to
 function correctly.
 
+Protected re-registration keeps the active SA set while negotiating its
+replacement. Provide at least three eligible local ports, for example
+`socket=ipsec:192.0.2.10:6100,5100,5101`, so the client port can rotate.
+Use automatic client port selection for rekeys. A fixed `port_client` or
+`default_client_port` matching the active client port prevents rotation.
+
 
 The module implements the entire logic of keeping track of the
 registration status by hooking into the usrloc module and listening
