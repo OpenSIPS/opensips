@@ -712,6 +712,9 @@ static inline int is_3263_failure(struct cell *t)
 	switch (uac->last_received) {
 		case 408:
 			return ((uac->flags&T_UAC_HAS_RECV_REPLY)==0);
+		case 477:
+			return (uac->reply==FAKED_REPLY &&
+				(uac->flags&T_UAC_HAS_RECV_REPLY)==0);
 		case 503:
 			if (uac->reply==NULL || uac->reply==FAKED_REPLY)
 				return 0;
