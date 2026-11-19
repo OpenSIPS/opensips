@@ -295,8 +295,14 @@ void tm_tcp_chunk_fail(void *param)
 		TM_BRANCH(t,branch).last_received != 0 ||
 		TM_BRANCH(t,branch).request.buffer.s == NULL)
 			UNLOCK_REPLIES(t);
-		else
+		else {
+			/* the branch is final now - stop its timers, as
+			 * reply_received() does, so the FR timer does not later
+			 * fire a stale 408 on it */
+			reset_timer(&TM_BRANCH(t,branch).request.retr_timer);
+			reset_timer(&TM_BRANCH(t,branch).request.fr_timer);
 			fake_reply(t, branch, -E_SEND);
+		}
 
 		init_t();
 		pop_pushed_global_context();
