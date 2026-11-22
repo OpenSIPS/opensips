@@ -1619,9 +1619,6 @@ static int th_no_dlg_seq_handling(struct sip_msg *msg, str *info, decode_info_fn
 		return -1;
 	}
 
-	if (decode_fn == decode_info_buffer_stored)
-		th_store_consumed(msg, info);
-
 	if (decoded_buffer.flags & TH_CONTACT_USER_OVERRIDE) {
 		/* Restore U for later Contacts. The current URI came from the token. */
 		decoded_buffer.flags = (decoded_buffer.flags & ~TH_CONTACT_USER_OVERRIDE)
