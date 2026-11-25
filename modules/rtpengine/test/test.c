@@ -648,8 +648,70 @@ static void test_bencode_str_len(void)
 	bencode_buffer_free(&buf);
 }
 
+int rtpe_qoe_test_sample_valid(long mos, long jitter, long packetloss,
+	long roundtrip);
+int rtpe_qoe_test_read(const char *bencoded, long out[4]);
+int rtpe_qoe_test_reason(long mos, long jitter, long packetloss,
+	long roundtrip, int min_mos, int max_jitter,
+	int max_packetloss, int max_roundtrip);
+
+/* the averages are read from a "query" reply the way $rtpstat reads them */
+static void test_qoe_read(void)
+{
+	long v[4];
+
+	ok(rtpe_qoe_test_read("d4:SSRCd10:1234567890d11:average MOSd3:MOSi35e"
+		"6:jitteri12e15:round-trip timei40000e11:packet lossi3eeeee", v) == 0
+		&& v[0] == 35 && v[1] == 12 && v[2] == 3 && v[3] == 40000,
+		"qoe-read-all-averages");
+	ok(rtpe_qoe_test_read("d4:SSRCd10:1234567890d11:average MOSd3:MOSi35e"
+		"11:packet lossi3eee10:0987654321d11:average MOSd3:MOSi25e"
+		"11:packet lossi5eeeee", v) == 0
+		&& v[0] == 30 && v[1] == -1 && v[2] == 4 && v[3] == -1,
+		"qoe-read-averaged-over-ssrcs-missing-unavailable");
+	ok(rtpe_qoe_test_read("d6:result2:oke", v) == 0
+		&& v[0] == -1 && v[1] == -1 && v[2] == -1 && v[3] == -1,
+		"qoe-read-no-ssrc-all-unavailable");
+	ok(rtpe_qoe_test_read("not bencode", v) < 0, "qoe-read-garbage-rejected");
+}
+
+static void test_qoe_ranges(void)
+{
+	ok(rtpe_qoe_test_sample_valid(35, 20, 3, 50000),
+		"qoe-valid-rtpengine-units");
+	ok(rtpe_qoe_test_sample_valid(-1, -1, -1, -1),
+		"qoe-unavailable-values-allowed");
+	ok(!rtpe_qoe_test_sample_valid(51, 20, 3, 50000),
+		"qoe-reject-mos-over-50");
+	ok(!rtpe_qoe_test_sample_valid(35, 20, 101, 50000),
+		"qoe-reject-loss-over-100-percent");
+	ok(!rtpe_qoe_test_sample_valid(35, -2, 3, 50000),
+		"qoe-reject-negative-metric");
+}
+
+static void test_qoe_thresholds(void)
+{
+	ok(rtpe_qoe_test_reason(40, 10, 0, 20, 35, 50, 5, 100) == 0,
+		"qoe-healthy-sample");
+	ok(rtpe_qoe_test_reason(34, 10, 0, 20, 35, 50, 5, 100) == 1,
+		"qoe-mos-threshold");
+	ok(rtpe_qoe_test_reason(40, 51, 0, 20, 35, 50, 5, 100) == 2,
+		"qoe-jitter-threshold");
+	ok(rtpe_qoe_test_reason(40, 10, 6, 20, 35, 50, 5, 100) == 3,
+		"qoe-loss-threshold");
+	ok(rtpe_qoe_test_reason(40, 10, 0, 101, 35, 50, 5, 100) == 4,
+		"qoe-rtt-threshold");
+	ok(rtpe_qoe_test_reason(-1, -1, -1, -1, 35, 50, 5, 100) == 0,
+		"qoe-unavailable-values-do-not-degrade");
+	ok(rtpe_qoe_test_reason(1, 9999, 9999, 9999, -1, -1, -1, -1) == 0,
+		"qoe-disabled-thresholds");
+}
+
 void mod_tests(void)
 {
+	test_qoe_read();
+	test_qoe_ranges();
+	test_qoe_thresholds();
 	test_pubsub_tags();
 	test_pubsub_no_leak();
 	test_bracket_lists();

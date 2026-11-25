@@ -388,6 +388,109 @@ modparam("rtpengine", "ping_enabled", yes)
 ```
 
 
+#### qoe_min_mos (integer)
+
+
+Minimum acceptable call MOS, in RTPengine units: RTPengine reports MOS as
+an integer from 0 to 50, so *35* means MOS 3.5. A sample below this value
+is reported as degraded by
+[rtpengine_qoe_report()](#rtpengine_qoe_report) and
+[rtpengine_qoe_final()](#rtpengine_qoe_final).
+
+
+A negative value disables the MOS check.
+
+
+*Default value is "35" (MOS 3.5).*
+
+
+```opensips title="Set qoe_min_mos parameter"
+...
+modparam("rtpengine", "qoe_min_mos", 30)
+...
+```
+
+
+#### qoe_max_jitter (integer)
+
+
+Maximum acceptable average jitter, in milliseconds, as reported by
+RTPengine (the *jitter-average* statistic).
+
+
+A negative value disables the jitter check.
+
+
+*Default value is "-1" (disabled).*
+
+
+```opensips title="Set qoe_max_jitter parameter"
+...
+modparam("rtpengine", "qoe_max_jitter", 50)
+...
+```
+
+
+#### qoe_max_packetloss (integer)
+
+
+Maximum acceptable average packet loss, in percent (0..100), as reported
+by RTPengine (the *packetloss-average* statistic).
+
+
+A negative value disables the packet loss check.
+
+
+*Default value is "-1" (disabled).*
+
+
+```opensips title="Set qoe_max_packetloss parameter"
+...
+modparam("rtpengine", "qoe_max_packetloss", 5)
+...
+```
+
+
+#### qoe_max_roundtrip (integer)
+
+
+Maximum acceptable average round-trip time, in microseconds, as reported
+by RTPengine (the *roundtrip-average* statistic).
+
+
+A negative value disables the round-trip check.
+
+
+*Default value is "-1" (disabled).*
+
+
+```opensips title="Set qoe_max_roundtrip parameter"
+...
+modparam("rtpengine", "qoe_max_roundtrip", 300000)
+...
+```
+
+
+#### qoe_emit_updates (integer)
+
+
+If enabled, every [rtpengine_qoe_report()](#rtpengine_qoe_report) call
+raises the [E_RTPENGINE_QOE_UPDATE](#e_rtpengine_qoe_update) event,
+degraded or not. Disable it to only get the
+[E_RTPENGINE_QOE_DEGRADED](#e_rtpengine_qoe_degraded) and
+[E_RTPENGINE_QOE_FINAL](#e_rtpengine_qoe_final) events.
+
+
+*Default value is "1" (enabled).*
+
+
+```opensips title="Set qoe_emit_updates parameter"
+...
+modparam("rtpengine", "qoe_emit_updates", 0)
+...
+```
+
+
 ### Exported Functions
 
 
@@ -1448,6 +1551,80 @@ if (is_method("INVITE") && has_body("application/sdp")) {
 ```
 
 
+#### rtpengine_qoe_report()
+
+
+Evaluates the current media quality of the call against the
+[qoe_min_mos](#qoe_min_mos-integer), [qoe_max_jitter](#qoe_max_jitter-integer),
+[qoe_max_packetloss](#qoe_max_packetloss-integer) and
+[qoe_max_roundtrip](#qoe_max_roundtrip-integer) thresholds. The metrics
+are the call-wide averages RTPengine reports for the *query* command, the
+same values exposed by *$rtpstat(MOS-average)*,
+*$rtpstat(jitter-average)*, *$rtpstat(packetloss-average)* and
+*$rtpstat(roundtrip-average)*; the reply is fetched (or reused from the
+message context) by the module itself, so no values have to be passed
+from the script.
+
+
+RTPengine may legitimately have no value for an RTCP-derived statistic,
+e.g. on a short call or when the endpoints send no RTCP. Such a metric is
+*unavailable*: it does not take part in the threshold evaluation, is
+reported as *null* in the events and increments the
+*qoe_incomplete_reports* statistic. A reply with out-of-range values (MOS
+above 50, packet loss above 100 percent) or a failed query is rejected,
+counted in *qoe_invalid_reports*, and the function returns a negative
+value.
+
+
+The sample is stored in the *qoe_last_\** statistics and, when a threshold
+is crossed, the [E_RTPENGINE_QOE_DEGRADED](#e_rtpengine_qoe_degraded)
+event is raised with the first violated threshold as *reason*. The
+[E_RTPENGINE_QOE_UPDATE](#e_rtpengine_qoe_update) event is raised for
+every accepted sample if [qoe_emit_updates](#qoe_emit_updates-integer) is
+enabled.
+
+
+Returns *1* when the sample is within the configured thresholds and *2*
+when it is degraded.
+
+
+This function can be used from any route.
+
+
+```opensips title="rtpengine_qoe_report usage"
+...
+# periodic quality check, e.g. from a dialog ping / re-INVITE route
+if (rtpengine_qoe_report() == 2)
+	xlog("L_WARN", "call $ci has degraded media quality\n");
+...
+```
+
+
+#### rtpengine_qoe_final()
+
+
+Same as [rtpengine_qoe_report()](#rtpengine_qoe_report), to be called
+once at the end of the call, before *rtpengine_delete()*: the sample is
+counted in *qoe_final_reports*, the
+[E_RTPENGINE_QOE_FINAL](#e_rtpengine_qoe_final) event is raised instead of
+*E_RTPENGINE_QOE_UPDATE*, and
+[E_RTPENGINE_QOE_DEGRADED](#e_rtpengine_qoe_degraded) is raised as well
+if a threshold is crossed.
+
+
+This function can be used from any route.
+
+
+```opensips title="rtpengine_qoe_final usage"
+...
+if (is_method("BYE")) {
+	rtpengine_qoe_final();
+	rtpengine_delete();
+}
+...
+```
+
+
 ### Exported Asynchronous Functions
 
 
@@ -1746,6 +1923,86 @@ $ opensips-cli -x mi rtpengine:teardown Y2IwYjQ2YmE2ZDg5MWVkANDNkZGIwZjAzNGM1ZDY
 ```
 
 
+### Exported Statistics
+
+
+All statistics are counters unless noted otherwise. The *qoe_last_\**
+values are a snapshot of the most recent sample accepted by
+[rtpengine_qoe_report()](#rtpengine_qoe_report) or
+[rtpengine_qoe_final()](#rtpengine_qoe_final), ready to be scraped by the
+*prometheus* module.
+
+
+#### qoe_reports
+
+
+Number of accepted QoE samples.
+
+
+#### qoe_invalid_reports
+
+
+Number of rejected samples: the RTPengine query failed or returned
+out-of-range values.
+
+
+#### qoe_incomplete_reports
+
+
+Number of accepted samples with at least one unavailable metric.
+
+
+#### qoe_degraded_reports
+
+
+Number of accepted samples that crossed a threshold.
+
+
+#### qoe_final_reports
+
+
+Number of samples submitted with
+[rtpengine_qoe_final()](#rtpengine_qoe_final).
+
+
+#### qoe_last_mos
+
+
+MOS of the last sample, in RTPengine units (35 = MOS 3.5), 0 if
+unavailable. (realtime type)
+
+
+#### qoe_last_jitter
+
+
+Average jitter of the last sample, in milliseconds, 0 if unavailable.
+(realtime type)
+
+
+#### qoe_last_packetloss
+
+
+Average packet loss of the last sample, in percent, 0 if unavailable.
+(realtime type)
+
+
+#### qoe_last_roundtrip
+
+
+Average round-trip time of the last sample, in microseconds, 0 if
+unavailable. (realtime type)
+
+
+#### qoe_last_available_mask
+
+
+Bit mask telling which *qoe_last_\** values were actually reported by
+RTPengine, so that an unavailable metric can be told apart from a real
+zero: bit 0 = MOS, bit 1 = jitter, bit 2 = packet loss, bit 3 =
+round-trip time. *15* means all four values are available. (realtime
+type)
+
+
 ### Exported Events
 
 
@@ -1791,6 +2048,48 @@ the RTPEngine instance responds to probing or
 *inactive* if the instance was deactivated.
 - *set* - the numeric id of the set
 this RTPEngine instance is part of.
+
+
+#### E_RTPENGINE_QOE_UPDATE
+
+
+This event is raised by [rtpengine_qoe_report()](#rtpengine_qoe_report)
+for every accepted sample, if
+[qoe_emit_updates](#qoe_emit_updates-integer) is enabled.
+
+
+Parameters:
+
+
+- *callid* - the Call-ID of the call.
+- *mos* - the average MOS in RTPengine units (35 = MOS 3.5), or the
+string *null* if RTPengine has no value for it.
+- *jitter* - the average jitter in milliseconds, or *null*.
+- *packetloss* - the average packet loss in percent, or *null*.
+- *roundtrip* - the average round-trip time in microseconds, or
+*null*.
+- *reason* - only present if the sample is degraded: the first violated
+threshold, one of *mos*, *jitter*, *packetloss* or *roundtrip*, checked
+in this order.
+
+
+#### E_RTPENGINE_QOE_DEGRADED
+
+
+This event is raised by [rtpengine_qoe_report()](#rtpengine_qoe_report)
+and [rtpengine_qoe_final()](#rtpengine_qoe_final) whenever an available
+metric crosses its configured threshold. It carries the same parameters
+as [E_RTPENGINE_QOE_UPDATE](#e_rtpengine_qoe_update); *reason* is always
+present.
+
+
+#### E_RTPENGINE_QOE_FINAL
+
+
+This event is raised by [rtpengine_qoe_final()](#rtpengine_qoe_final) for
+every accepted final sample. It carries the same parameters as
+[E_RTPENGINE_QOE_UPDATE](#e_rtpengine_qoe_update), *reason* being present
+only if the sample is degraded.
 
 
 ## Frequently Asked Questions
