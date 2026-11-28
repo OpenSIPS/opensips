@@ -555,7 +555,7 @@ static int sdp_ops_find_token(str *line, int idx, str *pfx, str *tok)
 {
 	char *p, *lim, *start;
 
-	if (idx < 0 || line->len <= 0)
+	if (idx < 0 || line->len <= 0 || pfx->len < 0)
 		return -1;
 
 	p = line->s;
