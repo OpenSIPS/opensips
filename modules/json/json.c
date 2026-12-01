@@ -95,6 +95,11 @@ typedef struct _json_name
 	int iter_prev_idx;
 	json_iter_t iter;
 
+	/* when the root name is given as a $var() spec, it is stored here
+	 * and resolved to ->name at runtime (per message) */
+	pv_spec_t name_var;
+	int name_is_var;
+
 }json_name;
 
 pv_json_t * all;
@@ -120,7 +125,7 @@ static int pv_parse_json_name (pv_spec_p, const str *);
 static int pv_parse_json_index(pv_spec_p sp, const str *in);
 static pv_json_t * get_pv_json (pv_param_t* );
 static int pv_add_json ( pv_param_t* , json_t * );
-static int expand_tag_list( struct sip_msg*, json_tag *);
+static int expand_tag_list( struct sip_msg*, json_name *);
 static int w_merge_json(struct sip_msg *msg, str *j1, str* j2, pv_spec_t *res);
 
 static const cmd_export_t cmds[]={
@@ -464,7 +469,7 @@ int pv_get_json_ext(struct sip_msg* msg,  pv_param_t* pvp, pv_value_t* val, int 
 	UNUSED(id);
 	int64_t int_value;
 
-	if( expand_tag_list( msg, ((json_name *)pvp->pvn.u.dname)->tags ) < 0)
+	if( expand_tag_list( msg, (json_name *)pvp->pvn.u.dname ) < 0)
 	{
 		LM_ERR("Cannot expand variables in path\n");
 		return pv_get_null( msg, pvp, val);
@@ -672,7 +677,7 @@ int pv_set_json (struct sip_msg* msg,  pv_param_t* pvp, int flag ,
 	enum json_tokener_error parse_status;
 
 
-	if( expand_tag_list( msg, ((json_name *)pvp->pvn.u.dname)->tags ) < 0)
+	if( expand_tag_list( msg, (json_name *)pvp->pvn.u.dname ) < 0)
 	{
 		LM_ERR("Cannot expand variables in path\n");
 		return -1;
@@ -753,13 +758,32 @@ int next[NO_VALID_STATES][256];
 int ignore[NO_VALID_STATES][256];
 int inited;
 
-int expand_tag_list( struct sip_msg* msg,json_tag * start)
+int expand_tag_list( struct sip_msg* msg,json_name * id)
 {
-	json_tag * cur = start;
+	json_tag * cur;
 	pv_value_t val;
 
 	memset(&val,0,sizeof(pv_value_t));
 
+	/* the root name itself may be a $var() spec - resolve it first */
+	if( id->name_is_var )
+	{
+		if( pv_get_spec_value(msg, &id->name_var ,&val) < 0)
+		{
+			LM_ERR("Unable to get value from variable\n");
+			return -1;
+		}
+
+		if( !(val.flags & PV_VAL_STR) )
+		{
+			LM_ERR("Non string value in name\n");
+			return -1;
+		}
+
+		id->name = val.rs;
+	}
+
+	cur = id->tags;
 
 	while(cur)
 	{
@@ -871,7 +895,21 @@ int get_value(int state, json_name * id, char *start, char * cur)
 	switch(state)
 	{
 		case ST_NAME:
-			id->name = in;
+			/* the root name may be given directly or indirectly
+			 * through a $var() spec (e.g. $json($var(key)/a/b)) */
+			if( in.len > 0 && *start == '$' )
+			{
+				if( pv_parse_spec(&in, &id->name_var) != 0 )
+				{
+					LM_ERR("Unable to parse variable in name\n");
+					return -1;
+				}
+				id->name_is_var = 1;
+			}
+			else
+			{
+				id->name = in;
+			}
 			break;
 		case ST_TEST:
 			break;
