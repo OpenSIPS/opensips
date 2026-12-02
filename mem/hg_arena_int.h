@@ -33,6 +33,11 @@ int hg_gpool_push(struct hg_block *hb, int c, void *cell_start);
 
 void *hg_gpool_pop(struct hg_block *hb, int c);
 
+/* up to @donate cells off a private chain into the shared pool, grouped by
+ * block before hb->lock is taken (it takes the lock itself) */
+unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
+		unsigned int *nfreep, unsigned int donate, int *refused);
+
 unsigned int hg_cache_bump_return(struct hg_block *hb, struct hg_palloc *pl,
                                   int c);
 
@@ -105,6 +110,27 @@ static inline void *cell_bref_block(const struct hg_block *hb, const void *cs)
 #endif
 }
 
+/* the block header fields the map index and the cell walk trust */
+static inline int chunk_hdr_ok(const struct hg_block *hb, int c,
+                               const struct hg_chunk *ch)
+{
+	return ch->cell_size == cell_sizes[c] && ch->cells &&
+	    ch->cells <= HG_CHUNK_MAX_CELLS && ch->order <= hb->buddy_top &&
+	    sizeof(struct hg_chunk) + (unsigned long)ch->cells * ch->cell_size <=
+	    (HG_LEAF_SIZE << ch->order);
+}
+
+/* cell_block() without the report: NULL for anything it would refuse */
+static inline struct hg_chunk *cell_block_try(struct hg_block *hb, int c,
+                                              void *cs)
+{
+	struct hg_chunk *ch = cell_bref_block(hb, cs);
+
+	if (!ch || ch->cls != (unsigned int)c || !chunk_hdr_ok(hb, c, ch))
+		return NULL;
+	return ch;
+}
+
 /* resolve a cell to its block, refusing anything not a chunk of class @c:
  * writing in_gpool into a large-tier block would corrupt the large heap;
  * @cell: @p is a cell start (its header names the block), else any address */
@@ -128,10 +154,7 @@ static inline struct hg_chunk *cell_block_at(struct hg_block *hb, int c,
 		return NULL;
 	}
 	/* the map index and the cell walk trust these */
-	if (ch->cell_size != cell_sizes[c] || !ch->cells ||
-	    ch->cells > HG_CHUNK_MAX_CELLS || ch->order > hb->buddy_top ||
-	    sizeof(struct hg_chunk) + (unsigned long)ch->cells * ch->cell_size >
-	    (HG_LEAF_SIZE << ch->order)) {
+	if (!chunk_hdr_ok(hb, c, ch)) {
 		LM_CRIT("%s: block %p (class %d) has a damaged header - cell size "
 			"%u, %u cells, order %u; not touching it\n", hb->name,
 			(void *)ch, c, ch->cell_size, ch->cells, ch->order);

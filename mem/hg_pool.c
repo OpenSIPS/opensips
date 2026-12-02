@@ -37,7 +37,8 @@
 #include "hg_arena_int.h"
 #include "hg_xfer.h"
 
-/* everything here runs under hb->lock */
+/* everything here runs under hb->lock, except hg_gpool_return(), which takes
+ * it itself */
 
 static inline unsigned int grade_of(const struct hg_chunk *ch)
 {
@@ -313,6 +314,129 @@ int hg_gpool_push(struct hg_block *hb, int c, void *cell_start)
 	    hb->ndrained[c] > hb->gc_keep[c] + HG_GC_EMERGENCY)
 		hb->gc_inline_blocks += hg_gc_class(hb, c, hb->gc_keep[c], HG_GC_EMERGENCY);
 	return 0;
+}
+
+/* the blocks one return may group; a chain touching more stops there and
+ * keeps the rest private. A power of two */
+#define HG_RET_SLOTS 64
+
+struct ret_grp {
+	struct hg_chunk *ch;
+	void *head, *tail;
+	uint64_t m[HG_CHUNK_MAP_WORDS];
+	unsigned int n;
+};
+
+/* NOT under hb->lock: every cell is vetted as hg_gpool_push() does and linked
+ * onto its block's group outside the lock (a private cell's block cannot be
+ * reclaimed, and its header fields are fixed while it is carved), so the
+ * lock covers one map test and one splice per block. A cell the vetting
+ * refuses, or a group whose map says a cell is already pooled, goes through
+ * hg_gpool_push() under the lock, which names it and pools the group's other
+ * cells; a refusal drops the rest of the chain not yet walked, as there */
+unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
+		unsigned int *nfreep, unsigned int donate, int *refused)
+{
+	struct ret_grp g[HG_RET_SLOTS];
+	unsigned char order[HG_RET_SLOTS];
+	unsigned int ng = 0, moved = 0, i, s, k;
+	void *d, *next, *bad = NULL;
+	struct hg_chunk *ch;
+	struct ret_grp *r;
+	union hg_hdr_w w;
+	unsigned short base;
+	uint64_t bit;
+	long idx;
+	int st;
+
+	*refused = 0;
+	for (s = 0; s < HG_RET_SLOTS; s++)
+		g[s].ch = NULL;
+	for (i = 0; i < donate; i++) {
+		d = *headp;
+		if (!d)
+			break;
+		ch = cell_block_try(hb, c, d);
+		st = ch ? hg_hdr_read(d, &w, &base) : -1;
+		if (!ch || (st != HG_ST_FREE && st != HG_ST_FRESH) ||
+		    w.f.cls != (unsigned int)c || (idx = cell_index(ch, d)) < 0) {
+			bad = d;
+			break;
+		}
+		s = ((unsigned long)ch >> HG_LEAF_SHIFT) & (HG_RET_SLOTS - 1);
+		for (k = 0; g[s].ch && g[s].ch != ch && k < HG_RET_SLOTS; k++)
+			s = (s + 1) & (HG_RET_SLOTS - 1);
+		if (g[s].ch && g[s].ch != ch)
+			break;
+		r = &g[s];
+		if (!r->ch) {
+			r->ch = ch;
+			r->head = r->tail = NULL;
+			memset(r->m, 0, sizeof r->m);
+			r->n = 0;
+			order[ng++] = (unsigned char)s;
+		}
+		bit = (uint64_t)1 << (idx % HG_CHUNK_MAP_BITS);
+		/* twice in one chain: a cycle, or a double free before the
+		 * cell left this cache */
+		if (r->m[idx / HG_CHUNK_MAP_BITS] & bit) {
+			bad = d;
+			break;
+		}
+		next = cell_next(d);
+		r->m[idx / HG_CHUNK_MAP_BITS] |= bit;
+		cell_set_next(d, r->head);
+		r->head = d;
+		if (!r->tail)
+			r->tail = d;
+		r->n++;
+		*headp = next;
+		if (*nfreep)
+			(*nfreep)--;
+		moved++;
+	}
+
+	hg_lock_enter(hb, HG_LK_RETURN);
+	for (k = 0; k < ng; k++) {
+		r = &g[order[k]];
+		ch = r->ch;
+		for (i = 0; i < HG_CHUNK_MAP_WORDS; i++)
+			if (ch->gfree[i] & r->m[i])
+				break;
+		if (i < HG_CHUNK_MAP_WORDS || ch->in_gpool + r->n > ch->cells) {
+			/* every cell of the group was vetted on its own: one the
+			 * pool refuses does not drop the others */
+			for (d = r->head, s = 0; d && s < r->n; d = next, s++) {
+				next = cell_next(d);
+				if (hg_gpool_push(hb, c, d) < 0)
+					*refused = 1;
+			}
+			continue;
+		}
+		for (i = 0; i < HG_CHUNK_MAP_WORDS; i++)
+			ch->gfree[i] |= r->m[i];
+		cell_set_next(r->tail, ch->free_head);
+		ch->free_head = r->head;
+		ch->in_gpool += r->n;
+		hb->gpool_n[c] += r->n;
+		block_regrade(hb, c, ch);
+	}
+	if (bad) {
+		hg_gpool_push(hb, c, bad);
+		*refused = 1;
+	}
+	if (*refused) {
+		*headp = NULL;
+		*nfreep = 0;
+	}
+	hb->ret_batches++;
+	hb->ret_cells += moved;
+	hb->ret_groups += ng;
+	if (!hb->gc_deferred &&
+	    hb->ndrained[c] > hb->gc_keep[c] + HG_GC_EMERGENCY)
+		hb->gc_inline_blocks += hg_gc_class(hb, c, hb->gc_keep[c], HG_GC_EMERGENCY);
+	hg_lock_leave(hb);
+	return moved;
 }
 
 void *hg_gpool_pop(struct hg_block *hb, int c)

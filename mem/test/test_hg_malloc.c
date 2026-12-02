@@ -1428,6 +1428,139 @@ static void test_hg_bref(void)
 }
 #endif
 
+unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
+		unsigned int *nfreep, unsigned int donate, int *refused);
+
+#define HGT_RET_ARENA (8UL << 20)
+#define HGT_RET_SIZE  100
+#define HGT_RET_N     100
+
+/* @n new cells of class @c, FREE and linked in order as a private chain is;
+ * the last one's link is NULL */
+static int hgt_ret_chain(struct hg_block *a, int c, void **cs, unsigned int n)
+{
+	unsigned int i;
+	void *p;
+
+	for (i = 0; i < n; i++) {
+		if (!(p = mem_arena_malloc(a, HGT_RET_SIZE)))
+			return -1;
+		cs[i] = HG_HDR(p);
+		hg_hdr_set(cs[i], c, HG_ST_FREE);
+	}
+	for (i = 0; i < n; i++)
+		*(void **)(void *)((char *)cs[i] + HG_CELL_HDR) =
+			i + 1 < n ? cs[i + 1] : NULL;
+	return 0;
+}
+
+/* a private chain going back to the shared pool, grouped by block outside
+ * the lock: every cell lands, the rest of the chain stays, and a cell the
+ * pool must refuse still is - named, counted, and the chain dropped */
+static void test_hg_gpool_return(void)
+{
+	static struct hg_block *a;
+	void *cs[HGT_RET_N], *head;
+	unsigned long gp0, b0, g0, df0;
+	unsigned int c, nfree, moved;
+	int refused, r;
+
+	if (!a)
+		a = shm_arena_create("hgret", HGT_RET_ARENA, HGT_RET_ARENA);
+	if (!a) {
+		ok(0, "a %lu MB module arena", HGT_RET_ARENA >> 20);
+		return;
+	}
+	if (a->dbg || a->guard) {
+		skip(1, 5, "hand-made FREE cells: no debug red zone or guard");
+		end_skip;
+		return;
+	}
+	c = a->size2class[(HGT_RET_SIZE + HG_ROUNDTO - 1) / HG_ROUNDTO];
+
+	/* 100 cells span more than one block (at most ~64 of this class each) */
+	if (hgt_ret_chain(a, c, cs, HGT_RET_N) < 0) {
+		ok(0, "%u cells of %u bytes", HGT_RET_N, HGT_RET_SIZE);
+		return;
+	}
+	gp0 = a->gpool_n[c];
+	b0 = a->ret_batches;
+	g0 = a->ret_groups;
+	head = cs[0];
+	nfree = HGT_RET_N;
+	moved = hg_gpool_return(a, c, &head, &nfree, HGT_RET_N, &refused);
+	ok(moved == HGT_RET_N && !refused && !head && !nfree &&
+		a->gpool_n[c] - gp0 == HGT_RET_N && a->ret_batches == b0 + 1 &&
+		a->ret_groups - g0 >= 2, "a %u-cell chain goes back whole, one "
+		"group per block (%lu groups)", HGT_RET_N, a->ret_groups - g0);
+
+	/* fewer than the chain: the rest stays private, in order */
+	if (hgt_ret_chain(a, c, cs, 10) < 0) {
+		ok(0, "10 cells of %u bytes", HGT_RET_SIZE);
+		return;
+	}
+	gp0 = a->gpool_n[c];
+	head = cs[0];
+	nfree = 10;
+	moved = hg_gpool_return(a, c, &head, &nfree, 4, &refused);
+	r = moved == 4 && !refused && head == cs[4] && nfree == 6 &&
+		a->gpool_n[c] - gp0 == 4;
+	moved = hg_gpool_return(a, c, &head, &nfree, 6, &refused);
+	ok(r && moved == 6 && !refused && !head && !nfree &&
+		a->gpool_n[c] - gp0 == 10, "a return of 4 of 10 cells leaves "
+		"the other 6 on the chain, and they follow");
+
+	/* a cell still in use in the middle: refused by state */
+	if (hgt_ret_chain(a, c, cs, 3) < 0) {
+		ok(0, "3 cells of %u bytes", HGT_RET_SIZE);
+		return;
+	}
+	hg_hdr_set(cs[1], c, HG_ST_LIVE);
+	df0 = a->corrupt[HG_C_DOUBLE_FREE];
+	gp0 = a->gpool_n[c];
+	head = cs[0];
+	nfree = 3;
+	moved = hg_gpool_return(a, c, &head, &nfree, 3, &refused);
+	ok(moved == 1 && refused && !head && !nfree &&
+		a->gpool_n[c] - gp0 == 1 && a->corrupt[HG_C_DOUBLE_FREE] == df0 + 1,
+		"a cell still in use is refused and counted; the cells before it "
+		"land, the chain after it is dropped");
+
+	/* a cell the pool already holds: the block's map catches it */
+	if (hgt_ret_chain(a, c, cs, 2) < 0) {
+		ok(0, "2 cells of %u bytes", HGT_RET_SIZE);
+		return;
+	}
+	hg_lock_enter(a, HG_LK_RETURN);
+	r = hg_gpool_push(a, c, cs[1]);
+	hg_lock_leave(a);
+	*(void **)(void *)((char *)cs[0] + HG_CELL_HDR) = cs[1];
+	df0 = a->corrupt[HG_C_DOUBLE_FREE];
+	gp0 = a->gpool_n[c];
+	head = cs[0];
+	nfree = 2;
+	hg_gpool_return(a, c, &head, &nfree, 2, &refused);
+	ok(!r && refused && !head && !nfree && a->gpool_n[c] - gp0 == 1 &&
+		a->corrupt[HG_C_DOUBLE_FREE] == df0 + 1, "a cell already in the "
+		"pool is refused by the block's map and counted; the other lands");
+
+	/* the same cell twice in one chain (a cycle) */
+	if (hgt_ret_chain(a, c, cs, 1) < 0) {
+		ok(0, "1 cell of %u bytes", HGT_RET_SIZE);
+		return;
+	}
+	*(void **)(void *)((char *)cs[0] + HG_CELL_HDR) = cs[0];
+	df0 = a->corrupt[HG_C_DOUBLE_FREE];
+	gp0 = a->gpool_n[c];
+	head = cs[0];
+	nfree = 2;
+	moved = hg_gpool_return(a, c, &head, &nfree, 2, &refused);
+	ok(moved == 1 && refused && !head && !nfree &&
+		a->gpool_n[c] - gp0 == 1 && a->corrupt[HG_C_DOUBLE_FREE] == df0 + 1,
+		"a cell met twice in one chain is pooled once; the second is "
+		"refused and counted");
+}
+
 /* the cells a carve left in a thread's bump region come back at the second
  * sweep once the class is idle, so the block can drain */
 #define HGT_BUMP_SIZE 10000
@@ -2149,6 +2282,7 @@ void test_hg_malloc(void)
 	test_hg_dbg();
 	test_hg_guard();
 	test_hg_gpool_live();
+	test_hg_gpool_return();
 #if HG_BREF
 	test_hg_bref();
 #endif

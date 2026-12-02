@@ -481,6 +481,7 @@ struct hg_block {
 	unsigned long       xfer_puts, xfer_gets;     /* chains parked, taken */
 	unsigned long       xfer_full;                /* donations it refused */
 	unsigned long       xfer_drained;             /* cells sent back to blocks */
+	unsigned long       ret_batches, ret_cells, ret_groups; /* hg_gpool_return() */
 	/* corruption DETECTIONS per kind (the site refused or leaked the cell),
 	 * alongside LM_CRIT; non-zero is never routine */
 	unsigned long       corrupt[HG_CORRUPT_KINDS];
