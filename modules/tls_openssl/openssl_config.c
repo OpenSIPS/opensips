@@ -52,23 +52,6 @@ extern int ssl_versions[TLS_USE_TLSv1_2 + 1];
 extern SSL_METHOD     *ssl_methods[TLS_USE_TLSv1_2 + 1];
 #endif
 
-static struct {
-	char *name;
-	char *alias;
-	enum tls_method method;
-} ssl_versions_struct[] = {
-	{ "SSLv23",  "TLSany", TLS_USE_SSLv23  },
-	{ "TLSv1",   NULL,     TLS_USE_TLSv1   },
-	{ "TLSv1_2", NULL,     TLS_USE_TLSv1_2 },
-#if OPENSSL_VERSION_NUMBER >= 0x10101000L
-	{ "TLSv1_3", NULL,     TLS_USE_TLSv1_3 },
-#endif
-};
-
-#define SSL_VERSIONS_SIZE (sizeof(ssl_versions_struct)/sizeof(ssl_versions_struct[0]))
-
-#define MATCH(name, field) ((field) && strncasecmp(field, (name)->s, (name)->len) == 0)
-
 /*
  * dump ssl error stack
  */
@@ -92,79 +75,6 @@ void tls_dump_cert_info(char* s, X509* cert)
 	LM_INFO("%s subject: %s, issuer: %s\n", s ? s : "", subj, issuer);
 	OPENSSL_free(subj);
 	OPENSSL_free(issuer);
-}
-
-enum tls_method get_ssl_min_method(void)
-{
-	return ssl_versions_struct[1].method;  // skip SSLv23/TLSany
-}
-
-enum tls_method get_ssl_max_method(void)
-{
-	return ssl_versions_struct[SSL_VERSIONS_SIZE-1].method;
-}
-
-int parse_ssl_method(str *name)
-{
-	int index;
-	for (index = 0; index < SSL_VERSIONS_SIZE; index++)
-		if (MATCH(name, ssl_versions_struct[index].name) || MATCH(name, ssl_versions_struct[index].alias))
-			return ssl_versions_struct[index].method;
-	return -1;
-}
-
-int tls_get_method(str *method_str,
-	enum tls_method *method, enum tls_method *method_max)
-{
-	str val = *method_str;
-	str val_max;
-	int m;
-	char *s;
-
-	/* search for a '-' to denote an interval */
-	s = q_memchr(val.s, '-', val.len);
-	if (s) {
-		val_max.s = s + 1;
-		val_max.len = val.len - (s - val.s) - 1;
-		val.len = s - val.s;
-		trim(&val_max);
-	}
-	trim(&val);
-	if (val.len == 0)
-		m = get_ssl_min_method();
-	else
-		m = parse_ssl_method(&val);
-	if (m < 0) {
-		LM_ERR("unsupported method [%s]\n",val.s);
-		return -1;
-	}
-
-	*method = m;
-
-	if (s) {
-#if OPENSSL_VERSION_NUMBER >= 0x10100000L
-		if (m == TLS_USE_SSLv23)
-			LM_WARN("Using SSLv23/TLSany as the lower value for the method range makes no sense\n");
-
-		if (val_max.len == 0)
-			m = get_ssl_max_method();
-		else
-			m = parse_ssl_method(&val_max);
-		if (m < 0) {
-			LM_ERR("unsupported method [%s]\n",val_max.s);
-			return -1;
-		}
-
-		if (m == TLS_USE_SSLv23)
-			LM_WARN("Using SSLv23/TLSany as the higher value for the method range makes no sense\n");
-#else
-		LM_WARN("TLS method range not supported for versions lower than 1.1.0\n");
-#endif
-	}
-
-	*method_max = m;
-
-	return 0;
 }
 
 static int get_openssl_verify_mode(struct tls_domain *d)
@@ -603,9 +513,17 @@ int openssl_init_tls_dom(struct tls_domain *d, int init_flags)
 			"openSSL version\n");
 #endif
 
-	if (d->method_str.s && tls_get_method(&d->method_str, &d->method,
-		&d->method_max) < 0)
+	if (d->method < TLS_USE_SSLv23 || d->method_max < TLS_USE_SSLv23 ||
+#if OPENSSL_VERSION_NUMBER >= 0x10101000L
+		d->method > TLS_USE_TLSv1_3 || d->method_max > TLS_USE_TLSv1_3
+#else
+		d->method > TLS_USE_TLSv1_2 || d->method_max > TLS_USE_TLSv1_2
+#endif
+		) {
+		LM_ERR("unsupported TLS method range for domain '%.*s'\n",
+				d->name.len, ZSW(d->name.s));
 		return -1;
+	}
 
 	verify_mode = get_openssl_verify_mode(d);
 
