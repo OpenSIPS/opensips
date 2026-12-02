@@ -75,11 +75,44 @@ static inline void cell_set_next(void *cell_start, void *next)
 	*(void **)(void *)((char *)cell_start + HG_CELL_HDR) = next;
 }
 
-/* resolve a cell to its block, refusing anything not a chunk of class @c:
- * writing in_gpool into a large-tier block would corrupt the large heap */
-static inline struct hg_chunk *cell_block(struct hg_block *hb, int c, void *p)
+/* the block a cell's header names: in the cell's own page, on a leaf */
+static inline void *cell_bref_block(const struct hg_block *hb, const void *cs)
 {
-	struct hg_chunk *ch = hg_buddy_block_of(hb, p);
+#if HG_BREF
+	unsigned int r;
+	const char *b;
+
+	if (!hb->buddy_ready || !hg_in_pages(hb, cs))
+		return NULL;
+#ifndef HG_BREF_NOPAGE
+	{
+		const struct hg_page *pg = &hb->pages[hg_page_of(hb, cs)];
+
+		/* a punched page's header must not be read */
+		if (pg->punched || pg->releasing)
+			return NULL;
+	}
+#endif
+	r = HG_CELL_AT(cs)->bref;
+	b = (const char *)cs - r;
+	if (r < sizeof(struct hg_chunk) || r >= (HG_LEAF_SIZE << hb->buddy_top) ||
+	    (unsigned long)(b - hb->pbase) & (HG_LEAF_SIZE - 1) ||
+	    b < hb->pbase || hg_page_of(hb, b) != hg_page_of(hb, cs))
+		return NULL;
+	return (void *)b;
+#else
+	return hg_buddy_block_of(hb, cs);
+#endif
+}
+
+/* resolve a cell to its block, refusing anything not a chunk of class @c:
+ * writing in_gpool into a large-tier block would corrupt the large heap;
+ * @cell: @p is a cell start (its header names the block), else any address */
+static inline struct hg_chunk *cell_block_at(struct hg_block *hb, int c,
+		void *p, int cell)
+{
+	struct hg_chunk *ch = cell ? cell_bref_block(hb, p) :
+		hg_buddy_block_of(hb, p);
 
 	if (!ch) {
 		LM_CRIT("%s: cell %p (class %d) is not on the arena's page grid - "
@@ -107,6 +140,8 @@ static inline struct hg_chunk *cell_block(struct hg_block *hb, int c, void *p)
 	}
 	return ch;
 }
+
+#define cell_block(hb, c, cs) cell_block_at(hb, c, cs, 1)
 
 /* a chunk-list link: NULL, or the start of a block on the page grid */
 static inline int chunk_link_ok(struct hg_block *hb, struct hg_chunk *x)

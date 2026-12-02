@@ -1385,6 +1385,49 @@ static void test_hg_gpool_live(void)
 	shm_free(q);
 }
 
+#if HG_BREF
+/* a cell's block ref is checked: a damaged one is refused before the pool
+ * reads the block it names */
+static void test_hg_bref(void)
+{
+	struct hg_block *hb = shm_block;
+	unsigned long f0 = hb->corrupt[HG_C_FOREIGN_PTR];
+	unsigned long d0 = hb->corrupt[HG_C_DOUBLE_FREE];
+	union hg_hdr_w w;
+	unsigned short base;
+	void *q = shm_malloc(100);
+	struct hg_cell_hdr *h;
+	unsigned int saved;
+	unsigned long f2, d2;
+	int r1, r2, r3;
+
+	if (!q) {
+		ok(0, "shm_malloc(100)");
+		return;
+	}
+	h = HG_CELL_AT(HG_HDR(q));
+	saved = h->bref;
+	hg_hdr_read(HG_HDR(q), &w, &base);
+	hg_lock_enter(hb, HG_LK_RETURN);
+	h->bref = 0;
+	r1 = hg_gpool_push(hb, w.f.cls, HG_HDR(q));
+	h->bref = saved + 8;
+	r2 = hg_gpool_push(hb, w.f.cls, HG_HDR(q));
+	f2 = hb->corrupt[HG_C_FOREIGN_PTR];
+	d2 = hb->corrupt[HG_C_DOUBLE_FREE];
+	h->bref = saved;
+	/* intact: the block resolves, and the live cell is refused by state */
+	r3 = hg_gpool_push(hb, w.f.cls, HG_HDR(q));
+	hg_lock_leave(hb);
+	ok(r1 < 0 && r2 < 0 && f2 == f0 + 2 && d2 == d0, "a zero or off-grid "
+		"block ref is refused and counted before the block is read");
+	ok(r3 < 0 && hb->corrupt[HG_C_FOREIGN_PTR] == f0 + 2 &&
+		hb->corrupt[HG_C_DOUBLE_FREE] == d0 + 1, "an intact block ref "
+		"resolves its block");
+	shm_free(q);
+}
+#endif
+
 /* the cells a carve left in a thread's bump region come back at the second
  * sweep once the class is idle, so the block can drain */
 #define HGT_BUMP_SIZE 10000
@@ -2106,6 +2149,9 @@ void test_hg_malloc(void)
 	test_hg_dbg();
 	test_hg_guard();
 	test_hg_gpool_live();
+#if HG_BREF
+	test_hg_bref();
+#endif
 	/* a hang here (the old self-deadlock) stops the run: after the rest */
 	test_hg_status_locked();
 

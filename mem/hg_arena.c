@@ -573,6 +573,9 @@ static int carve_chunk(struct hg_block *hb, int c, struct hg_palloc *pl)
 			HG_CELL_AT(cells + (unsigned long)i * cell_sizes[c]);
 
 		hg_hdr_set(h, c, HG_ST_FRESH);
+#if HG_BREF
+		h->bref = (unsigned int)((char *)h - (char *)ch);
+#endif
 #ifdef DBG_MALLOC
 		/* the block may be recycled: a never-used cell would carry old
 		 * bytes as file/func, which hg_status_dbg dereferences */
@@ -1327,8 +1330,8 @@ void hg_arena_walk_live(struct hg_block *hb,
 	hg_lock_enter(hb, HG_LK_STATS);
 	for (ch = hb->chunks; ch; ch = ch->next) {
 		/* a damaged link ends the walk: an overrun is not followed */
-		if (!chunk_links_ok(hb, ch) || !cell_block(hb, ch->cls < HG_NCLASSES ?
-		    (int)ch->cls : 0, ch)) {
+		if (!chunk_links_ok(hb, ch) || !cell_block_at(hb, ch->cls < HG_NCLASSES ?
+		    (int)ch->cls : 0, ch, 0)) {
 			LM_CRIT("%s: chunk list damaged at block %p - live-cell walk "
 				"stopped\n", hb->name, (void *)ch);
 			break;
