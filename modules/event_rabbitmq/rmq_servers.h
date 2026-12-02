@@ -38,8 +38,8 @@
     ((major << 24) | (minor << 16) | (patch << 8) | (release))
 #endif
 
-#include "../tls_openssl/openssl_api.h"
 #include "../tls_mgm/api.h"
+#include "../tls_openssl/openssl_api.h"
 #ifdef RABBITMQ_MODERN_HDRS
 #include <rabbitmq-c/amqp.h>
 #else
@@ -121,5 +121,4 @@ int rmq_send_rm(struct rmq_server *srv, str *rkey, str *body, str *ctype,
 		int *names, int *values);
 
 extern struct openssl_binds openssl_api;
-
 #endif /* _RMQ_SERVERS_H_ */

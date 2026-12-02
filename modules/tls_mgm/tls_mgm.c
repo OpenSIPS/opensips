@@ -109,6 +109,8 @@ static mi_response_t *tls_reload(const mi_params_t *params,
 static mi_response_t *tls_list(const mi_params_t *params,
 								struct mi_handler *async_hdl);
 static int list_domain(mi_item_t *domains_arr, struct tls_domain *d);
+static int tls_apply_dom_defaults(struct tls_domain *d, int *init_flags,
+		int *from_file, int apply_pkey);
 
 /* DB handler */
 static db_con_t *db_hdl = 0;
@@ -553,6 +555,150 @@ error:
 	return -1;
 }
 
+static int tls_parse_method(str *method_str, enum tls_method *method,
+		enum tls_method *method_max)
+{
+	static const struct {
+		const char *name;
+		enum tls_method method;
+	} methods[] = {
+		{ "SSLv23", TLS_USE_SSLv23 }, { "TLSany", TLS_USE_SSLv23 },
+		{ "TLSv1", TLS_USE_TLSv1 }, { "TLSv1_2", TLS_USE_TLSv1_2 },
+		{ "TLSv1_3", TLS_USE_TLSv1_3 }
+	};
+	str val = *method_str, val_max;
+	char *sep;
+	int i, m = -1;
+
+	sep = q_memchr(val.s, '-', val.len);
+	if (sep) {
+		val_max.s = sep + 1;
+		val_max.len = val.len - (sep - val.s) - 1;
+		val.len = sep - val.s;
+		trim(&val_max);
+	}
+	trim(&val);
+
+	if (!val.len) {
+		m = TLS_USE_TLSv1;
+	} else {
+		for (i = 0; i < (int)(sizeof(methods) / sizeof(methods[0])); i++) {
+			if (val.len == (int)strlen(methods[i].name) &&
+					!strncasecmp(val.s, methods[i].name, val.len)) {
+				m = methods[i].method;
+				break;
+			}
+		}
+	}
+	if (m < 0) {
+		LM_ERR("unsupported method [%.*s]\n", val.len, val.s);
+		return -1;
+	}
+	*method = m;
+
+	if (!sep) {
+		*method_max = m;
+		return 0;
+	}
+
+	if (m == TLS_USE_SSLv23)
+		LM_WARN("Using SSLv23/TLSany as the lower value for the method range "
+				"makes no sense\n");
+
+	if (!val_max.len) {
+		m = TLS_USE_TLSv1_3;
+	} else {
+		m = -1;
+		for (i = 0; i < (int)(sizeof(methods) / sizeof(methods[0])); i++) {
+			if (val_max.len == (int)strlen(methods[i].name) &&
+					!strncasecmp(val_max.s, methods[i].name, val_max.len)) {
+				m = methods[i].method;
+				break;
+			}
+		}
+	}
+	if (m < 0) {
+		LM_ERR("unsupported method [%.*s]\n", val_max.len, val_max.s);
+		return -1;
+	}
+	if (m == TLS_USE_SSLv23)
+		LM_WARN("Using SSLv23/TLSany as the higher value for the method range "
+				"makes no sense\n");
+	*method_max = m;
+
+	return 0;
+}
+
+static int tls_apply_dom_defaults(struct tls_domain *d, int *init_flags,
+		int *from_file, int apply_pkey)
+{
+	if (!d->dh_param.s && (!(d->flags & DOM_FLAG_DB) || init_flags)) {
+		if (init_flags)
+			*init_flags |= TLS_DOM_DH_FILE_FL;
+		LM_DBG("no DH params file for tls domain '%.*s' defined, using default '%s'\n",
+				d->name.len, ZSW(d->name.s), tls_tmp_dh_file);
+		d->dh_param.s = tls_tmp_dh_file;
+		d->dh_param.len = len(tls_tmp_dh_file);
+	}
+
+	if (!d->method_str.s) {
+		LM_DBG("no method for tls domain '%.*s', using default\n",
+				d->name.len, ZSW(d->name.s));
+		d->method = tls_default_method;
+		d->method_max = tls_default_method;
+	} else if (tls_parse_method(&d->method_str, &d->method,
+			&d->method_max) < 0) {
+		return -1;
+	}
+
+	if (!d->cert.s && (!(d->flags & DOM_FLAG_DB) || init_flags)) {
+		/* Client domains may legitimately omit a certificate. */
+		if (d->flags & DOM_FLAG_CLI) {
+			LM_INFO("no certificate for tls client domain '%.*s', "
+					"will not send client certificate\n",
+					d->name.len, ZSW(d->name.s));
+		} else {
+			if (init_flags)
+				*init_flags |= TLS_DOM_CERT_FILE_FL;
+			LM_NOTICE("no certificate for tls domain '%.*s' defined, using default '%s'\n",
+					d->name.len, ZSW(d->name.s), tls_cert_file);
+			d->cert.s = tls_cert_file;
+			d->cert.len = len(tls_cert_file);
+		}
+	}
+
+	if (!d->ca.s && (!(d->flags & DOM_FLAG_DB) || init_flags)) {
+		if (init_flags)
+			*init_flags |= TLS_DOM_CA_FILE_FL;
+		LM_NOTICE("no CA list for tls domain '%.*s' defined, using default '%s'\n",
+				d->name.len, ZSW(d->name.s), tls_ca_file);
+		d->ca.s = tls_ca_file;
+		d->ca.len = len(tls_ca_file);
+	}
+
+	if (!d->ca_directory && (!(d->flags & DOM_FLAG_DB) || init_flags)) {
+		LM_NOTICE("no CA dir for tls '%.*s' defined, using default '%s'\n",
+				d->name.len, ZSW(d->name.s), tls_ca_dir);
+		d->ca_directory = tls_ca_dir;
+	}
+
+	if (apply_pkey && !(d->flags & DOM_FLAG_DB) && !d->pkey.s) {
+		if (!d->cert.s && (d->flags & DOM_FLAG_CLI)) {
+			LM_DBG("no private key needed for tls client domain '%.*s'\n",
+					d->name.len, ZSW(d->name.s));
+		} else {
+			if (from_file)
+				*from_file = 1;
+			LM_NOTICE("no private key for tls domain '%.*s' defined, using default '%s'\n",
+					d->name.len, ZSW(d->name.s), tls_pkey_file);
+			d->pkey.s = tls_pkey_file;
+			d->pkey.len = len(tls_pkey_file);
+		}
+	}
+
+	return 0;
+}
+
 int tls_sni_cb(struct tls_domain *dom, struct tcp_connection *c,
 	void *ssl_ctx, char *servername)
 {
@@ -620,63 +766,13 @@ static int init_tls_dom(struct tls_domain *d)
 	LM_INFO("Processing TLS domain '%.*s'\n",
 			d->name.len, ZSW(d->name.s));
 
-	if (!d->dh_param.s) {
-		init_flags |= TLS_DOM_DH_FILE_FL;
-		LM_DBG("no DH params file for tls domain '%.*s' defined, using default '%s'\n",
-				d->name.len, ZSW(d->name.s), tls_tmp_dh_file);
-		d->dh_param.s = tls_tmp_dh_file;
-		d->dh_param.len = len(tls_tmp_dh_file);
-	}
+	if (tls_apply_dom_defaults(d, &init_flags, NULL, 0) < 0)
+		return -1;
 
 	if( d->ciphers_list != 0 )
 		LM_NOTICE("setting cipher list to %s\n", d->ciphers_list);
 	else
 		LM_DBG( "cipher list null ... setting default\n");
-
-	/*
-	 * set method
-	 */
-	if (!d->method_str.s) {
-		LM_DBG("no method for tls domain '%.*s', using default\n",
-				d->name.len, ZSW(d->name.s));
-		d->method = tls_default_method;
-		d->method_max = tls_default_method;
-	}
-
-	if (!d->cert.s) {
-		/* Client domains can operate without a certificate (RFC 8446 4.4.2.4,
-		 * RFC 5246 7.4.6) - an empty certificate message will be sent if the
-		 * server requests one. Server domains require a certificate. */
-		if (d->flags & DOM_FLAG_SRV) {
-			init_flags |= TLS_DOM_CERT_FILE_FL;
-			LM_NOTICE("no certificate for tls server domain '%.*s' defined, "
-					"using default '%s'\n",
-					d->name.len, ZSW(d->name.s), tls_cert_file);
-			d->cert.s = tls_cert_file;
-			d->cert.len = len(tls_cert_file);
-		} else {
-			LM_INFO("no certificate for tls client domain '%.*s', "
-					"will not send client certificate\n",
-					d->name.len, ZSW(d->name.s));
-		}
-	}
-
-	if (!d->ca.s) {
-		init_flags |= TLS_DOM_CA_FILE_FL;
-		LM_NOTICE("no CA list for tls domain '%.*s' defined, using default '%s'\n",
-				d->name.len, ZSW(d->name.s), tls_ca_file);
-		d->ca.s = tls_ca_file;
-		d->ca.len = len(tls_ca_file);
-	}
-
-	/*
-	 * load ca from directory
-	 */
-	if (!d->ca_directory) {
-		LM_NOTICE("no CA dir for tls '%.*s' defined, using default '%s'\n",
-				d->name.len, ZSW(d->name.s), tls_ca_dir);
-		d->ca_directory = tls_ca_dir;
-	}
 
 	if (!d->crl_directory)
 		LM_NOTICE("no crl for tls, using none\n");
@@ -1189,6 +1285,8 @@ static int mod_init(void) {
 	}
 
 	for (dom = *tls_server_domains; dom; dom = dom->next) {
+		if (tls_apply_dom_defaults(dom, NULL, NULL, 1) < 0)
+			return -1;
 		/* for script defined domains, if match_address/domain parameters
 		 * are not defined, match any value */
 		s.s = NULL;
@@ -1210,6 +1308,8 @@ static int mod_init(void) {
 	}
 
 	for (dom = *tls_client_domains; dom; dom = dom->next) {
+		if (tls_apply_dom_defaults(dom, NULL, NULL, 1) < 0)
+			return -1;
 		/* for script defined domains, if match_address/domain parameters
 		 * are not defined, match any value */
 		s.s = NULL;

@@ -35,6 +35,7 @@
 #include <hiredis/hiredis_ssl.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include "../tls_openssl/openssl_api.h"
 #endif
 
 typedef struct cluster_nodes {
@@ -101,6 +102,9 @@ extern int fts_json_mset_expire;
 extern int redis_keepalive;
 
 extern struct tls_mgm_binds tls_api;
+#ifdef HAVE_REDIS_SSL
+extern struct openssl_binds openssl_api;
+#endif
 
 extern stat_var *redis_stat_queries;
 extern stat_var *redis_stat_queries_failed;

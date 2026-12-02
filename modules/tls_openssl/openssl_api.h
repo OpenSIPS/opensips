@@ -28,13 +28,19 @@
 /* utility functions for operations directly on a SSL_CTX */
 typedef void (*tls_ctx_set_cert_store_f) (void *ctx, void *src_ctx);
 typedef int (*tls_ctx_set_cert_chain_f) (void *ctx, void *src_ctx);
+typedef int (*tls_ctx_set_pkey_f) (void *ctx, void *src_ctx);
 typedef int (*tls_ctx_set_pkey_file_f) (void *ctx, char *pkey_file);
+typedef void *(*tls_ctx_new_f)(struct tls_domain *tls_dom);
+typedef void (*tls_ctx_free_f)(void *ctx);
 
 struct openssl_binds {
-    TLS_LIB_API_BINDS;
-    tls_ctx_set_cert_store_f ctx_set_cert_store;
-    tls_ctx_set_cert_chain_f ctx_set_cert_chain;
-    tls_ctx_set_pkey_file_f ctx_set_pkey_file;
+	TLS_LIB_API_BINDS;
+	tls_ctx_set_cert_store_f ctx_set_cert_store;
+	tls_ctx_set_cert_chain_f ctx_set_cert_chain;
+	tls_ctx_set_pkey_f ctx_set_pkey;
+	tls_ctx_set_pkey_file_f ctx_set_pkey_file;
+	tls_ctx_new_f ctx_new;
+	tls_ctx_free_f ctx_free;
 };
 
 typedef int(*load_tls_openssl_f)(struct openssl_binds *binds);
