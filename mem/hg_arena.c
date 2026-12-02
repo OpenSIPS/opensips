@@ -171,7 +171,6 @@ static inline void cell_push_private(struct hg_block *hb,
                                      char *cell_start)
 {
 	unsigned int i;
-	void *d;
 
 	cell_set_next(cell_start, pl->cls[c].free_head);
 	pl->cls[c].free_head = cell_start;
@@ -188,36 +187,14 @@ static inline void cell_push_private(struct hg_block *hb,
 		donate = hb->priv_donate[c];
 		if (hb->xfer[c].cap && xfer_donate(hb, pl, c, donate))
 			return;
-		hg_lock_enter(hb, HG_LK_RETURN);
-		for (i = 0; i < donate; i++) {
-			d = pl->cls[c].free_head;
-			/* NULL: nfree drifted above the chain's real length */
-			if (!d)
-				break;
-			/* refused (already logged and counted): the rest of the
-			 * chain is not trusted, it leaks */
-			if (!cell_block(hb, c, d)) {
-				pl->cls[c].free_head = NULL;
-				pl->cls[c].nfree = 0;
-				refused = 1;
-				break;
-			}
-			pl->cls[c].free_head = cell_next(d);
-			pl->cls[c].nfree--;
-			if (hg_gpool_push(hb, c, d) < 0) {
-				pl->cls[c].free_head = NULL;
-				pl->cls[c].nfree = 0;
-				refused = 1;
-				break;
-			}
-		}
-		/* the chain ran dry: resync to zero, or every later free of
-		 * this class re-enters here and logs again */
-		if (i < donate)
+		/* a refusal (logged and counted) drops the rest of the chain */
+		i = hg_gpool_return(hb, c, &pl->cls[c].free_head,
+			&pl->cls[c].nfree, donate, &refused);
+		/* the chain ran dry (NULL before @donate): nfree drifted above
+		 * its real length - resync to zero, or every later free of this
+		 * class re-enters here and logs again */
+		if (i < donate && !refused && !pl->cls[c].free_head) {
 			pl->cls[c].nfree = 0;
-		hg_lock_leave(hb);
-
-		if (i < donate && !refused) {
 			LM_CRIT("%s: class %u free list ran dry after %u cells "
 				"but nfree claimed %u - counter resynced to 0, "
 				"pool accounting drifted\n",
