@@ -566,7 +566,7 @@ static int tls_parse_method(str *method_str, enum tls_method *method,
 		{ "TLSv1", TLS_USE_TLSv1 }, { "TLSv1_2", TLS_USE_TLSv1_2 },
 		{ "TLSv1_3", TLS_USE_TLSv1_3 }
 	};
-	str val = *method_str, val_max;
+	str val = *method_str, val_max = { 0, 0 };
 	char *sep;
 	int i, m = -1;
 
