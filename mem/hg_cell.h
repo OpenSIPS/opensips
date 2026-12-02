@@ -64,12 +64,14 @@ const char *hg_mem_tier_str(enum hg_mem_tier tier);
  * on a 4 mod 8 payload; the padding ends the header, so no field moves */
 #define HG_PAYLOAD_ALIGN 8
 
-/* where a guarded cell keeps its requested size: the spare half of the first
- * word (64-bit), the header's alignment pad, else the cell's last 4 bytes */
+/* where a guarded cell keeps its requested size: the header's alignment pad,
+ * else the cell's last 4 bytes (64-bit and SPARC: the first word's spare
+ * half holds the block ref instead) */
 #if defined(__CPU_sparc64) || defined(__CPU_sparc) || defined(__LP64__) || \
 	defined(_LP64) || (defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8)
-#define HG_REQ_SLOT0 1
+#define HG_REQ_SLOT0 0
 #define HG_REQ_PAD   0
+#define HG_BREF      1
 #elif defined(DBG_MALLOC) == defined(SHM_EXTRA_STATS)
 #define HG_REQ_SLOT0 0
 #define HG_REQ_PAD   1
@@ -78,6 +80,9 @@ const char *hg_mem_tier_str(enum hg_mem_tier tier);
 #define HG_REQ_PAD   0
 #endif
 #define HG_REQ_TAIL  (!HG_REQ_SLOT0 && !HG_REQ_PAD)
+#ifndef HG_BREF
+#define HG_BREF      0
+#endif
 
 /* the header as a struct; the _Static_asserts below pin its layout */
 struct hg_cell_hdr {
@@ -88,6 +93,8 @@ struct hg_cell_hdr {
 			unsigned short check;         /* hg_hdr_sum() */
 #if HG_REQ_SLOT0
 			unsigned int   req;           /* LIVE_G: keyed size (hg_guard_set()) */
+#elif HG_BREF
+			unsigned int   bref;          /* cell start - its block's start */
 #endif
 		};
 		unsigned int   hw;            /* the three as one word, for the
