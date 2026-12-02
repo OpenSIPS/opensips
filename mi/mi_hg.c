@@ -293,6 +293,10 @@ static int hg_stats_one(mi_item_t *parent, char *name, struct hg_block *hb,
 	    add_mi_number(o, MI_SSTR("xfer_full"), hb->xfer_full) < 0 ||
 	    add_mi_number(o, MI_SSTR("xfer_drained"), hb->xfer_drained) < 0)
 		return -1;
+	if (add_mi_number(o, MI_SSTR("ret_batches"), hb->ret_batches) < 0 ||
+	    add_mi_number(o, MI_SSTR("ret_cells"), hb->ret_cells) < 0 ||
+	    add_mi_number(o, MI_SSTR("ret_groups"), hb->ret_groups) < 0)
+		return -1;
 	if (add_mi_number(o, MI_SSTR("gc_tick_blocks"), hb->gc_tick_blocks) < 0)
 		return -1;
 	if (add_mi_number(o, MI_SSTR("gc_inline_blocks"), hb->gc_inline_blocks) < 0)
