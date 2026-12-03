@@ -3344,6 +3344,9 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 					goto badproxy;
 				}
 				fds[0].fd = rtpe_socks[node->idx];
+				/* The drain block may have been skipped if the socket was -1. */
+				fds[0].events = POLLIN;
+				fds[0].revents = 0;
 			}
 			do {
 				len = writev(rtpe_socks[node->idx], v, vcnt);
