@@ -1903,15 +1903,13 @@ int pv_set_dlg_deldelay(struct sip_msg *msg, pv_param_t *param,
 
 
 #define DLG_CTX_JSON_BUFF_SIZE 32768
-#define DEC_AND_CHECK_LEN(_curr,_size)			\
-	 do {						\
-		_curr-=_size; 				\
-		if (_curr < 0) { 			\
-			LM_ERR("No more buf size \n"); 	\
-			return NULL; 			\
-		}					\
-	} while(0)					\
-		
+#define DEC_AND_CHECK_LEN(_curr, _size) \
+	do { \
+		(_curr) -= (_size); \
+		if ((_curr) < 0) \
+			goto buffer_exhausted; \
+	} while (0)
+
 static char *dlg_get_json_out(struct dlg_cell *dlg,int ctx,int *out_len)
 {
 	static char dlg_info[DLG_CTX_JSON_BUFF_SIZE];
@@ -1919,6 +1917,7 @@ static char *dlg_get_json_out(struct dlg_cell *dlg,int ctx,int *out_len)
 	struct dlg_val* dv;
 	char *p;
 	int i,j,k,len;
+	int vals_locked = 0;
 	int intlen;
 	char *intbuf;
 	str flag_list;
@@ -2002,6 +2001,7 @@ static char *dlg_get_json_out(struct dlg_cell *dlg,int ctx,int *out_len)
 	*p++=']';
 
 	lock_start_read(dlg->vals_lock);
+	vals_locked = 1;
 
 	if (ctx && dlg->vals) {
 		char *it, *end;
@@ -2077,6 +2077,7 @@ static char *dlg_get_json_out(struct dlg_cell *dlg,int ctx,int *out_len)
 	}
 
 	lock_stop_read(dlg->vals_lock);
+	vals_locked = 0;
 
 	if (ctx && dlg->profile_links) {
 		memcpy(p,",\"profiles\":{",13);
@@ -2143,7 +2144,13 @@ static char *dlg_get_json_out(struct dlg_cell *dlg,int ctx,int *out_len)
 	*p++='}';
 
 	*out_len = (int)(p-dlg_info);
-	return dlg_info;	
+	return dlg_info;
+
+buffer_exhausted:
+	if (vals_locked)
+		lock_stop_read(dlg->vals_lock);
+	LM_ERR("No more buf size \n");
+	return NULL;
 }
 
 int pv_get_dlg_json(struct sip_msg *msg, pv_param_t *param,
