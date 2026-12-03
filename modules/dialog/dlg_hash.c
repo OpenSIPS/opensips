@@ -1558,11 +1558,15 @@ static inline int internal_mi_print_dlg(mi_item_t *dialog_obj,
 
 				} else {
 					values_item = add_mi_object(values_arr, NULL, 0);
-					if (!values_item)
+					if (!values_item) {
+						lock_stop_read(dlg->vals_lock);
 						goto error;
+					}
 					if (add_mi_number(values_item,dv->name.s,dv->name.len,
-						dv->val.n) < 0)
+						dv->val.n) < 0) {
+						lock_stop_read(dlg->vals_lock);
 						goto error;
+					}
 				}
 			}
 		}
@@ -1712,8 +1716,10 @@ static mi_response_t *mi_match_print_dlg(int with_context,
 	}
 
 	resp = init_mi_result_object(&resp_obj);
-	if (!resp)
+	if (!resp) {
+		dlg_unlock(d_table, d_entry);
 		return NULL;
+	}
 
 	dialog_obj = add_mi_object(resp_obj, MI_SSTR("Dialog"));
 	if (!dialog_obj)
