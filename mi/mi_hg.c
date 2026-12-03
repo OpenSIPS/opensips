@@ -297,6 +297,10 @@ static int hg_stats_one(mi_item_t *parent, char *name, struct hg_block *hb,
 	    add_mi_number(o, MI_SSTR("ret_cells"), hb->ret_cells) < 0 ||
 	    add_mi_number(o, MI_SSTR("ret_groups"), hb->ret_groups) < 0)
 		return -1;
+	if (add_mi_number(o, MI_SSTR("take_refills"), hb->take_refills) < 0 ||
+	    add_mi_number(o, MI_SSTR("take_blocks"), hb->take_blocks) < 0 ||
+	    add_mi_number(o, MI_SSTR("take_cells"), hb->take_cells) < 0)
+		return -1;
 	if (add_mi_number(o, MI_SSTR("gc_tick_blocks"), hb->gc_tick_blocks) < 0)
 		return -1;
 	if (add_mi_number(o, MI_SSTR("gc_inline_blocks"), hb->gc_inline_blocks) < 0)

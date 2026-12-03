@@ -1437,21 +1437,38 @@ unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
 
 /* @n new cells of class @c, FREE and linked in order as a private chain is;
  * the last one's link is NULL */
-static int hgt_ret_chain(struct hg_block *a, int c, void **cs, unsigned int n)
+static struct hg_block *hgt_ret_arena;
+
+#define hgt_link(cs, to) (*(void **)(void *)((char *)(cs) + HG_CELL_HDR) = (to))
+#define hgt_next(cs) (*(void **)(void *)((char *)(cs) + HG_CELL_HDR))
+
+static void hgt_chain_link(void **cs, unsigned int n)
+{
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		hgt_link(cs[i], i + 1 < n ? cs[i + 1] : NULL);
+}
+
+static int hgt_chain_sz(struct hg_block *a, int c, void **cs, unsigned int n,
+		unsigned long size)
 {
 	unsigned int i;
 	void *p;
 
 	for (i = 0; i < n; i++) {
-		if (!(p = mem_arena_malloc(a, HGT_RET_SIZE)))
+		if (!(p = mem_arena_malloc(a, size)))
 			return -1;
 		cs[i] = HG_HDR(p);
 		hg_hdr_set(cs[i], c, HG_ST_FREE);
 	}
-	for (i = 0; i < n; i++)
-		*(void **)(void *)((char *)cs[i] + HG_CELL_HDR) =
-			i + 1 < n ? cs[i + 1] : NULL;
+	hgt_chain_link(cs, n);
 	return 0;
+}
+
+static int hgt_ret_chain(struct hg_block *a, int c, void **cs, unsigned int n)
+{
+	return hgt_chain_sz(a, c, cs, n, HGT_RET_SIZE);
 }
 
 /* a private chain going back to the shared pool, grouped by block outside
@@ -1459,15 +1476,16 @@ static int hgt_ret_chain(struct hg_block *a, int c, void **cs, unsigned int n)
  * pool must refuse still is - named, counted, and the chain dropped */
 static void test_hg_gpool_return(void)
 {
-	static struct hg_block *a;
+	struct hg_block *a;
 	void *cs[HGT_RET_N], *head;
 	unsigned long gp0, b0, g0, df0;
 	unsigned int c, nfree, moved;
 	int refused, r;
 
-	if (!a)
-		a = shm_arena_create("hgret", HGT_RET_ARENA, HGT_RET_ARENA);
-	if (!a) {
+	if (!hgt_ret_arena)
+		hgt_ret_arena = shm_arena_create("hgret", HGT_RET_ARENA,
+			HGT_RET_ARENA);
+	if (!(a = hgt_ret_arena)) {
 		ok(0, "a %lu MB module arena", HGT_RET_ARENA >> 20);
 		return;
 	}
@@ -1559,6 +1577,214 @@ static void test_hg_gpool_return(void)
 		a->gpool_n[c] - gp0 == 1 && a->corrupt[HG_C_DOUBLE_FREE] == df0 + 1,
 		"a cell met twice in one chain is pooled once; the second is "
 		"refused and counted");
+}
+
+unsigned int hg_gpool_take(struct hg_block *hb, int c, unsigned int want,
+		unsigned int limit, struct hg_take *t);
+unsigned int hg_gpool_take_vet(struct hg_block *hb, struct hg_take *t);
+
+#define HGT_TAKE_SIZE 300
+#define HGT_TAKE_N    12
+
+/* @cs back to the pool as one chain: one block's whole list */
+static int hgt_take_pool(struct hg_block *a, int c, void **cs)
+{
+	unsigned int nfree = HGT_TAKE_N;
+	void *head = cs[0];
+	int refused;
+
+	hgt_chain_link(cs, HGT_TAKE_N);
+	return hg_gpool_return(a, c, &head, &nfree, HGT_TAKE_N, &refused) ==
+		HGT_TAKE_N && !refused ? 0 : -1;
+}
+
+/* the list a vet kept: NULL-terminated, at @t->tail, each cell of @cs once */
+static int hgt_take_list(struct hg_take *t, void **cs, unsigned int n)
+{
+	unsigned int seen = 0, i, k = 0;
+	void *p;
+
+	for (p = t->head; p; p = hgt_next(p)) {
+		for (i = 0; i < HGT_TAKE_N && cs[i] != p; i++)
+			;
+		if (i == HGT_TAKE_N || (seen & (1U << i)) || ++k > n)
+			return 0;
+		seen |= 1U << i;
+		if (!hgt_next(p) && p != t->tail)
+			return 0;
+	}
+	return k == n;
+}
+
+/* the cell @k links after the list head of @t */
+static void *hgt_take_at(struct hg_take *t, unsigned int k)
+{
+	void *p = t->head;
+
+	while (k--)
+		p = hgt_next(p);
+	return p;
+}
+
+/* a refill takes a block's whole free list under the lock and walks it
+ * after: only a list that fits the cache bound is taken, and a damaged one -
+ * a link out of the block, a short list, a cycle - is cut at the damage,
+ * named and counted, so no cell is handed out twice */
+static void test_hg_gpool_take(void)
+{
+	struct hg_block *a = hgt_ret_arena;
+	struct hg_take t[HG_TAKE_MAX];
+	void *cs[HGT_TAKE_N], *bad;
+	unsigned long gp0, tc0, nu0;
+	unsigned int c, nt, got;
+	struct hg_chunk *ch, *blk;
+
+	if (!a || a->dbg || a->guard) {
+		skip(1, 7, "hand-made FREE cells: no debug red zone or guard");
+		end_skip;
+		return;
+	}
+	c = a->size2class[(HGT_TAKE_SIZE + HG_ROUNDTO - 1) / HG_ROUNDTO];
+	/* a class of its own here: one block, carved by the first cell */
+	if (hgt_chain_sz(a, c, cs, HGT_TAKE_N, HGT_TAKE_SIZE) < 0 ||
+	    hgt_take_pool(a, c, cs) < 0) {
+		ok(0, "%u cells of %u bytes pooled", HGT_TAKE_N, HGT_TAKE_SIZE);
+		return;
+	}
+
+	/* a list longer than the bound: left for the cell-by-cell path */
+	gp0 = a->gpool_n[c];
+	hg_lock_enter(a, HG_LK_REFILL);
+	nt = hg_gpool_take(a, c, 32, HGT_TAKE_N - 1, t);
+	hg_lock_leave(a);
+	ok(nt == 0 && a->gpool_n[c] == gp0, "a block list longer than the "
+		"cache bound is not taken");
+
+	/* the whole list, in one take */
+	tc0 = a->take_cells;
+	nu0 = a->corrupt[HG_C_NFREE_UNDERFLOW];
+	hg_lock_enter(a, HG_LK_REFILL);
+	nt = hg_gpool_take(a, c, 32, 256, t);
+	hg_lock_leave(a);
+	ch = blk = nt ? t[0].ch : NULL;
+	got = nt ? hg_gpool_take_vet(a, &t[0]) : 0;
+	ok(nt == 1 && got == HGT_TAKE_N && ch && !ch->in_gpool &&
+		!ch->free_head && a->gpool_n[c] == gp0 - HGT_TAKE_N &&
+		a->take_cells - tc0 == HGT_TAKE_N &&
+		a->corrupt[HG_C_NFREE_UNDERFLOW] == nu0 &&
+		hgt_take_list(&t[0], cs, HGT_TAKE_N), "a block's whole list of "
+		"%u cells is taken at once and walked whole", HGT_TAKE_N);
+
+	/* the taken cells are still FREE and off the map: pooled again for
+	 * each damage below, which cuts the list after cell 4 */
+#define HGT_TAKE_DAMAGED(what, link) do { \
+		if (hgt_take_pool(a, c, cs) < 0) { \
+			ok(0, "%u cells pooled again", HGT_TAKE_N); \
+			return; \
+		} \
+		nu0 = a->corrupt[HG_C_NFREE_UNDERFLOW]; \
+		hg_lock_enter(a, HG_LK_REFILL); \
+		nt = hg_gpool_take(a, c, 32, 256, t); \
+		hg_lock_leave(a); \
+		if (nt == 1) \
+			hgt_link(hgt_take_at(&t[0], 4), (link)); \
+		got = nt == 1 ? hg_gpool_take_vet(a, &t[0]) : 0; \
+		ok(nt == 1 && got == 5 && \
+			a->corrupt[HG_C_NFREE_UNDERFLOW] == nu0 + 1 && \
+			hgt_take_list(&t[0], cs, 5), "a taken list with " what \
+			" keeps the 5 cells before it, named and counted"); \
+	} while (0)
+
+	bad = (char *)cs[0] - 64;
+	HGT_TAKE_DAMAGED("a link out of the block", bad);
+	HGT_TAKE_DAMAGED("a link ending it early", NULL);
+	HGT_TAKE_DAMAGED("a link back to its head (a cycle)", t[0].head);
+#undef HGT_TAKE_DAMAGED
+
+	/* the cases below need the block of the whole take */
+	if (!blk) {
+		ok(0, "a list longer than its count is cut at the count");
+		ok(0, "a block whose list is missing is not taken");
+		return;
+	}
+
+	/* a list longer than its block's count: cut at the count, counted */
+	if (hgt_take_pool(a, c, cs) < 0) {
+		ok(0, "%u cells pooled again", HGT_TAKE_N);
+		return;
+	}
+	nu0 = a->corrupt[HG_C_NFREE_UNDERFLOW];
+	hg_lock_enter(a, HG_LK_REFILL);
+	blk->in_gpool--;
+	a->gpool_n[c]--;
+	nt = hg_gpool_take(a, c, 32, 256, t);
+	hg_lock_leave(a);
+	got = nt == 1 ? hg_gpool_take_vet(a, &t[0]) : 0;
+	ok(nt == 1 && t[0].ch == blk && got == HGT_TAKE_N - 1 &&
+		a->corrupt[HG_C_NFREE_UNDERFLOW] == nu0 + 1 &&
+		hgt_take_list(&t[0], cs, HGT_TAKE_N - 1), "a taken list longer than "
+		"its block's count is cut at the count, named and counted");
+
+	/* a block counting cells with no list: not taken (the pop names it),
+	 * and taken once its list is back */
+	if (hgt_take_pool(a, c, cs) < 0) {
+		ok(0, "%u cells pooled again", HGT_TAKE_N);
+		return;
+	}
+	gp0 = a->gpool_n[c];
+	hg_lock_enter(a, HG_LK_REFILL);
+	bad = blk->free_head;
+	blk->free_head = NULL;
+	nt = hg_gpool_take(a, c, 32, 256, t);
+	got = a->gpool_n[c] == gp0 && blk->in_gpool == HGT_TAKE_N;
+	blk->free_head = bad;
+	nt += 2 * hg_gpool_take(a, c, 32, 256, t);
+	hg_lock_leave(a);
+	ok(nt == 2 && got && t[0].ch == blk &&
+		hg_gpool_take_vet(a, &t[0]) == HGT_TAKE_N,
+		"a block whose list is missing is not taken");
+}
+
+#define HGT_TAKE2_SIZE 500
+#define HGT_TAKE2_N    100
+
+/* one refill takes the lists of every block it needs, each walked whole */
+static void test_hg_gpool_take2(void)
+{
+	struct hg_block *a = hgt_ret_arena;
+	struct hg_take t[HG_TAKE_MAX];
+	void *cs[HGT_TAKE2_N], *head;
+	unsigned long gp0, nu0;
+	unsigned int c, nt, k, got = 0, nfree = HGT_TAKE2_N;
+	int refused;
+
+	if (!a || a->dbg || a->guard) {
+		skip(1, 1, "hand-made FREE cells: no debug red zone or guard");
+		end_skip;
+		return;
+	}
+	c = a->size2class[(HGT_TAKE2_SIZE + HG_ROUNDTO - 1) / HG_ROUNDTO];
+	/* 100 cells of a class of its own: more than one block holds */
+	if (hgt_chain_sz(a, c, cs, HGT_TAKE2_N, HGT_TAKE2_SIZE) < 0) {
+		ok(0, "%u cells of %u bytes", HGT_TAKE2_N, HGT_TAKE2_SIZE);
+		return;
+	}
+	head = cs[0];
+	if (hg_gpool_return(a, c, &head, &nfree, HGT_TAKE2_N, &refused) !=
+	    HGT_TAKE2_N || refused) {
+		ok(0, "%u cells pooled", HGT_TAKE2_N);
+		return;
+	}
+	gp0 = a->gpool_n[c];
+	nu0 = a->corrupt[HG_C_NFREE_UNDERFLOW];
+	hg_lock_enter(a, HG_LK_REFILL);
+	nt = hg_gpool_take(a, c, HGT_TAKE2_N, HG_CHUNK_MAX_CELLS * HG_TAKE_MAX, t);
+	hg_lock_leave(a);
+	for (k = 0; k < nt; k++)
+		got += hg_gpool_take_vet(a, &t[k]);
+	ok(nt >= 2 && got == HGT_TAKE2_N && a->gpool_n[c] == gp0 - HGT_TAKE2_N &&
+		a->corrupt[HG_C_NFREE_UNDERFLOW] == nu0, "one take of %u cells "
+		"takes the lists of all %u blocks, each walked whole", HGT_TAKE2_N, nt);
 }
 
 /* the cells a carve left in a thread's bump region come back at the second
@@ -2283,6 +2509,8 @@ void test_hg_malloc(void)
 	test_hg_guard();
 	test_hg_gpool_live();
 	test_hg_gpool_return();
+	test_hg_gpool_take();
+	test_hg_gpool_take2();
 #if HG_BREF
 	test_hg_bref();
 #endif
