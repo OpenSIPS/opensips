@@ -324,8 +324,12 @@ int check_dlg_value(struct sip_msg *msg, struct dlg_cell *dlg, str *name,
 				break;
 			} else {  /* DLG_VAL_TYPE_INT */
 				LM_DBG("var found with val <%d>!\n",dv->val.n);
-				if (pval.ri == dv->val.n)
+				if (pval.ri == dv->val.n) {
+					if (lock_vals)
+						lock_stop_read(dlg->vals_lock);
+					LM_DBG("var found!\n");
 					return 0;
+				}
 			}
 		}
 	}
