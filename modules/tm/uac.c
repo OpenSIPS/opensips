@@ -594,9 +594,17 @@ int t_uac(str* method, str* headers, str* body, dlg_t* dialog,
 
 	new_cell->nr_of_outgoings++;
 
-	if(last_localT) {
-		*last_localT = new_cell;
-		REF_UNSAFE(new_cell);
+	if (last_localT || req) {
+		/* The cell is already visible to concurrent hash lookups. */
+		LOCK_HASH(hi);
+		if (last_localT) {
+			REF_UNSAFE(new_cell);
+			*last_localT = new_cell;
+		}
+		/* Keep the cell alive while SENT_OUT callbacks run. */
+		if (req)
+			REF_UNSAFE(new_cell);
+		UNLOCK_HASH(hi);
 	}
 
 	if (uac->br_flags & tcp_no_new_conn_bflag)
@@ -633,6 +641,10 @@ int t_uac(str* method, str* headers, str* body, dlg_t* dialog,
 		free_sip_msg(req);
 		pkg_free(req);
 		if (buf_req) shm_free(buf_req);
+		/* unlock via hi, not the cell: once unreffed the delete timer may free it */
+		LOCK_HASH(hi);
+		UNREF_UNSAFE(new_cell);
+		UNLOCK_HASH(hi);
 	}
 
 	set_avp_list( backup );
