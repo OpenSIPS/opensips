@@ -38,6 +38,12 @@ void *hg_gpool_pop(struct hg_block *hb, int c);
 unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
 		unsigned int *nfreep, unsigned int donate, int *refused);
 
+/* under hb->lock: whole free lists of class @c's blocks while they fit */
+unsigned int hg_gpool_take(struct hg_block *hb, int c, unsigned int want,
+		unsigned int limit, struct hg_take *t);
+/* NOT under hb->lock: a taken list's links vetted; the cells kept */
+unsigned int hg_gpool_take_vet(struct hg_block *hb, struct hg_take *t);
+
 unsigned int hg_cache_bump_return(struct hg_block *hb, struct hg_palloc *pl,
                                   int c);
 

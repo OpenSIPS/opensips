@@ -913,6 +913,33 @@ static inline int private_head_ok(struct hg_block *hb, struct hg_palloc *pl,
 	return 0;
 }
 
+/* whole block lists for a refill, under @hb's lock, up to the cache bound,
+ * vetted after it (off hg_cell_alloc()'s frame, which stays small): 0 when
+ * none fits, the lock still held - a list too long, or a damaged one, goes
+ * cell by cell; else the lock is left, and 1 when the private list has
+ * cells, -1 when every list was damaged */
+static __attribute__ ((noinline)) int refill_take(struct hg_block *hb,
+		struct hg_palloc *pl, int c, unsigned int batch)
+{
+	struct hg_take take[HG_TAKE_MAX];
+	unsigned int nt, k, got;
+
+	nt = hg_gpool_take(hb, c, batch, hb->priv_max[c] ? hb->priv_max[c] : 1,
+		take);
+	if (!nt)
+		return 0;
+	hg_lock_leave(hb);
+	for (k = 0; k < nt; k++) {
+		got = hg_gpool_take_vet(hb, &take[k]);
+		if (!got)
+			continue;
+		cell_set_next(take[k].tail, pl->cls[c].free_head);
+		pl->cls[c].free_head = take[k].head;
+		pl->cls[c].nfree += got;
+	}
+	return pl->cls[c].free_head ? 1 : -1;
+}
+
 #ifdef DBG_MALLOC
 void *hg_cell_alloc(struct hg_block *hb, unsigned long size,
                     const char *file, const char *func, unsigned int line)
@@ -924,6 +951,7 @@ void *hg_cell_alloc(struct hg_block *hb, unsigned long size)
 	char *cell_start, *payload;
 	void *chain;
 	unsigned int got, batch;
+	int r;
 	unsigned long want = size;
 	/* read once: the flag may change under a running allocation */
 	unsigned int guard = hb->guard;
@@ -1007,6 +1035,12 @@ again:
 		HG_REFILL_BATCH;
 	if (!batch)
 		batch = 1;
+	r = refill_take(hb, pl, c, batch);
+	if (r > 0)
+		goto refilled;
+	/* every list taken was damaged: those cells leak, look again */
+	if (r < 0)
+		goto again;
 	for (got = 0; got < batch; got++) {
 		cell_start = hg_gpool_pop(hb, c);
 		if (!cell_start)
@@ -1026,6 +1060,7 @@ again:
 		return NULL;
 	}
 	hg_lock_leave(hb);
+refilled:
 
 	cell_start = pl->cls[c].free_head;
 	if (cell_start) {
