@@ -2302,14 +2302,27 @@ static void trace_onreq_out(struct cell* t, int type, struct tmcb_params *ps,
 static void trace_slreq_out(struct sip_msg* req, str *buffer,int rpl_code,
 				const union sockaddr_union *to, const struct socket_info *sock, int proto)
 {
-	trace_info_p info;
+	trace_info_t info;
+	trace_info_p ctx;
 
-	info = GET_TRACER_CONTEXT;
+	ctx = GET_TRACER_CONTEXT;
+	if (ctx == NULL) {
+		LM_DBG("no sip_trace() done so far\n");
+		return;
+	}
+
+	/* Use a stack copy with the outgoing connection: the context holds
+	 * the inbound conn_id, which would trace the sender as destination. */
+	info = *ctx;
+	if (is_tcp_based_proto(proto))
+		info.conn_id = last_outgoing_tcp_id;
+	else
+		info.conn_id = 0;
 
 	/* as this is a stateless callback, we have no idea about the direction
 	 * caller versus callee (if an in-dialog request) so let's assume
 	 * callee, higher chances */
-	trace_msg_out(req, buffer, sock, proto, to, info, TRACE_C_CALLEE);
+	trace_msg_out(req, buffer, sock, proto, to, &info, TRACE_C_CALLEE);
 }
 
 static void trace_slreply_out(struct sip_msg* req, str *buffer,int rpl_code,
