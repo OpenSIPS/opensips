@@ -1591,11 +1591,11 @@ static void dlg_onreq_out(struct cell* t, int type, struct tmcb_params *ps)
         msg->len=buffer.len;
 
 	if (parse_msg(buffer.s,buffer.len, msg) != 0)
-		goto out_free;
+		goto out_free_unlocked;
 
 	if (msg->REQ_METHOD != METHOD_INVITE) {
 		LM_DBG("skipping method %d\n", msg->REQ_METHOD);
-		goto out_free;
+		goto out_free_unlocked;
 	}
 
 	/*
@@ -1639,6 +1639,7 @@ static void dlg_onreq_out(struct cell* t, int type, struct tmcb_params *ps)
 
 out_free:
 	dlg_unlock_dlg(dlg);
+out_free_unlocked:
 	free_sip_msg(msg);
 	pkg_free(msg);
 }
