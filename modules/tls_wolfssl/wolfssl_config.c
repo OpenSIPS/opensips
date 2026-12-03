@@ -405,7 +405,12 @@ int _wolfssl_init_tls_dom(struct tls_domain *d, int init_flags)
 		return -1;
 	}
 
-	d->ctx = wolfSSL_CTX_new(wolfSSLv23_method());
+	/* Initialize client-only contexts with client cipher suites and signature
+	 * algorithms. Older wolfSSL versions do not fully rebuild these when
+	 * switching a generic context's connection to client mode. */
+	d->ctx = wolfSSL_CTX_new((d->flags & DOM_FLAG_CLI) &&
+		!(d->flags & DOM_FLAG_SRV) ?
+		wolfSSLv23_client_method() : wolfSSLv23_method());
 	if (!d->ctx) {
 		LM_ERR("cannot create ssl context for tls domain '%.*s'\n",
 			d->name.len, d->name.s);
