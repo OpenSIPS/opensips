@@ -87,6 +87,15 @@ struct hg_chunk {
 HG_STATIC_ASSERT(sizeof(struct hg_chunk) <= 128,
 	"struct hg_chunk must not exceed two cache lines");
 
+/* a block's whole free list taken by a refill, with its map as it was */
+struct hg_take {
+	struct hg_chunk *ch;
+	void *head, *tail;
+	unsigned int n;
+	uint64_t m[HG_CHUNK_MAP_WORDS];
+};
+#define HG_TAKE_MAX 32
+
 /* the buddy leaf, its minimum order: 8 KB is a deliberate floor, as the leaf
  * array is one byte per leaf (1 KB leaves would make it 8x larger) */
 #define HG_LEAF_SHIFT  13
@@ -147,7 +156,7 @@ HG_STATIC_ASSERT(sizeof(struct hg_pstat) == HG_STAT_LINE,
 enum hg_corrupt_kind {
 	HG_C_CLASS_MISMATCH = 0, /* cell resolves to a block of another class */
 	HG_C_DOUBLE_FREE,        /* block already all free, or buddy re-freed */
-	HG_C_NFREE_UNDERFLOW,    /* free list shorter than nfree claims */
+	HG_C_NFREE_UNDERFLOW,    /* free list shorter or longer than its count */
 	HG_C_BAD_CLASS,          /* cell header has an impossible class id */
 	HG_C_FOREIGN_PTR,        /* pointer belongs to no live arena */
 	HG_C_BUDDY_BAD_FREE,     /* outside the grid, misaligned, wrong order */
@@ -482,6 +491,7 @@ struct hg_block {
 	unsigned long       xfer_full;                /* donations it refused */
 	unsigned long       xfer_drained;             /* cells sent back to blocks */
 	unsigned long       ret_batches, ret_cells, ret_groups; /* hg_gpool_return() */
+	unsigned long       take_refills, take_blocks, take_cells; /* hg_gpool_take() */
 	/* corruption DETECTIONS per kind (the site refused or leaked the cell),
 	 * alongside LM_CRIT; non-zero is never routine */
 	unsigned long       corrupt[HG_CORRUPT_KINDS];

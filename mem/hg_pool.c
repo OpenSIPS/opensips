@@ -439,6 +439,103 @@ unsigned int hg_gpool_return(struct hg_block *hb, int c, void **headp,
 	return moved;
 }
 
+/* the block a refill takes from: the fewest free cells first, as
+ * hg_gpool_pop(), so emptier blocks drain */
+static inline struct hg_chunk *take_pick(struct hg_block *hb, int c)
+{
+	unsigned int g;
+
+	for (g = 0; g < HG_GRADES; g++)
+		if (hb->bucket[c][g])
+			return hb->bucket[c][g];
+	return hb->drained[c];
+}
+
+/* whole free lists, block by block, until @want cells or a list that would
+ * pass @limit; the walk over the cells - cold, another core freed them - is
+ * left to hg_gpool_take_vet() outside the lock, against the map copied
+ * here. A block whose list is missing stops the take: hg_gpool_pop() names
+ * it. Returns the blocks taken */
+unsigned int hg_gpool_take(struct hg_block *hb, int c, unsigned int want,
+		unsigned int limit, struct hg_take *t)
+{
+	unsigned int k = 0, got = 0;
+	struct hg_chunk *ch;
+
+	while (got < want && k < HG_TAKE_MAX && (ch = take_pick(hb, c))) {
+		if (!ch->free_head || !ch->in_gpool || got + ch->in_gpool > limit)
+			break;
+		t[k].ch = ch;
+		t[k].head = ch->free_head;
+		t[k].tail = NULL;
+		t[k].n = ch->in_gpool;
+		memcpy(t[k].m, ch->gfree, sizeof t[k].m);
+		got += ch->in_gpool;
+		hb->gpool_n[c] -= ch->in_gpool;
+		ch->in_gpool = 0;
+		ch->free_head = NULL;
+		memset(ch->gfree, 0, sizeof ch->gfree);
+		block_regrade(hb, c, ch);
+		k++;
+	}
+	if (k) {
+		hb->take_refills++;
+		hb->take_blocks += k;
+		hb->take_cells += got;
+	}
+	return k;
+}
+
+/* every link must be a cell of the block that was free by the copied map,
+ * each met once, and the list exactly as long as the block's count: a link
+ * overwritten after the free ends the list there (the rest leaks), so no
+ * cell is handed out twice. The block cannot be reclaimed meanwhile - none
+ * of its cells is in the pool. Returns the cells kept; @t->tail is the last */
+unsigned int hg_gpool_take_vet(struct hg_block *hb, struct hg_take *t)
+{
+	struct hg_chunk *ch = t->ch;
+	void *p = t->head, *prev = NULL;
+	unsigned int n = 0;
+	uint64_t bit;
+	long i;
+
+	while (p && n < t->n) {
+		i = cell_index(ch, p);
+		bit = i < 0 ? 0 : (uint64_t)1 << (i % HG_CHUNK_MAP_BITS);
+		if (i < 0 || !(t->m[i / HG_CHUNK_MAP_BITS] & bit)) {
+			LM_CRIT("%s: block %p (class %u) free chain points at %p, "
+				"which is %s - the link was overwritten after the "
+				"free; dropping the rest of the chain (%u cells "
+				"leak)\n", hb->name, (void *)ch, ch->cls, p, i < 0 ?
+				"not one of its cells" : "not free by the map",
+				t->n - n);
+			hg_corrupt(hb, HG_C_NFREE_UNDERFLOW);
+			break;
+		}
+		t->m[i / HG_CHUNK_MAP_BITS] &= ~bit;
+		prev = p;
+		n++;
+		p = cell_next(p);
+	}
+	if (n < t->n && !p) {
+		LM_CRIT("%s: block %p (class %u) free chain ends early, %u cells "
+			"short - the link was overwritten after the free\n",
+			hb->name, (void *)ch, ch->cls, t->n - n);
+		hg_corrupt(hb, HG_C_NFREE_UNDERFLOW);
+	} else if (n == t->n && p) {
+		LM_CRIT("%s: block %p (class %u) free chain runs past its %u "
+			"cells at %p - the link was overwritten after the free; "
+			"cut there\n", hb->name, (void *)ch, ch->cls, t->n, p);
+		hg_corrupt(hb, HG_C_NFREE_UNDERFLOW);
+	}
+	if (prev)
+		cell_set_next(prev, NULL);
+	else
+		t->head = NULL;
+	t->tail = prev;
+	return n;
+}
+
 void *hg_gpool_pop(struct hg_block *hb, int c)
 {
 	struct hg_chunk *ch = NULL;
