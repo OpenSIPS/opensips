@@ -599,6 +599,10 @@ int t_uac(str* method, str* headers, str* body, dlg_t* dialog,
 		REF_UNSAFE(new_cell);
 	}
 
+	/* hold the cell: a reply may free it while SENT_OUT callbacks run */
+	if (req)
+		REF_UNSAFE(new_cell);
+
 	if (uac->br_flags & tcp_no_new_conn_bflag)
 		tcp_no_new_conn = 1;
 
@@ -633,6 +637,10 @@ int t_uac(str* method, str* headers, str* body, dlg_t* dialog,
 		free_sip_msg(req);
 		pkg_free(req);
 		if (buf_req) shm_free(buf_req);
+		/* unlock via hi, not the cell: once unreffed the delete timer may free it */
+		LOCK_HASH(hi);
+		UNREF_UNSAFE(new_cell);
+		UNLOCK_HASH(hi);
 	}
 
 	set_avp_list( backup );
