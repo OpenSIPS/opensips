@@ -20,12 +20,11 @@
  */
 
 /*
- * cachedb_nats_json_walk.c — the shared, dependency-free JSON walkers
+ * cachedb_nats_json_walk.c — the dependency-free JSON walkers
  * (cdbn_skip_ws, cdbn_parse_json_string, cdbn_skip_json_value, cdbn_safe_json_to_dict)
- * used by this module's JSON layer AND by the optional cachedb_nats_fts
- * module (declared in cachedb_nats_json_internal.h).  Split into their
- * own TU so unit tests can link them without dragging either module's
- * full dependency graph.
+ * used by this module's JSON layer (declared in
+ * cachedb_nats_json_internal.h).  Split into their own TU so unit tests
+ * can link them without dragging the module's full dependency graph.
  */
 
 #include <stdint.h>

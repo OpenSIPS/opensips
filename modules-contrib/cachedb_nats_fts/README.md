@@ -24,6 +24,16 @@ index lives in shared memory, so all OpenSIPS processes use the
 same copy.
 
 
+Documents are parsed with the OpenSIPS core's JSON parser (cJSON).
+Field names and values are indexed decoded: `"Foo \"Bar\""` is
+matched as `Foo "Bar"` and `"Z\u00fcrich"` as `Zürich`.  A document
+is not indexed at all, and a warning is logged, when it is not a
+single JSON object (trailing text included), when it is malformed or
+holds a NUL byte (raw or as `\u0000`), or when it is nested deeper
+than [json_max_depth](#json_max_depth-integer) or larger than
+[json_max_bytes](#json_max_bytes-integer).
+
+
 The index serves the CacheDB `query()` and `update()` calls that
 OpenSIPS modules make with non-key equality filters.  Without this
 module, *cachedb_nats* accepts only single primary-key filters.
@@ -59,8 +69,6 @@ the watcher was disconnected appear after the post-reconnect rebuild
 ([index_resync_on_reconnect](../cachedb_nats/README.md#index_resync_on_reconnect-integer),
 on by default); a restore of the bucket
 from a snapshot appears only after a rebuild or restart.
-- The module must be loaded after *cachedb_nats*.  Load order is not
-enforced.
 - Under heavy registration churn the default Q_MALLOC shared-memory
 allocator becomes a point of contention; see the *cachedb_nats*
 [allocator guidance](../cachedb_nats/README.md#shm-allocator-selection).
@@ -131,6 +139,51 @@ A value of 0 or less removes the limit.
 ```opensips title="Set fts_max_results parameter"
 ...
 modparam("cachedb_nats_fts", "fts_max_results", 500)
+...
+```
+
+
+#### json_max_depth (integer)
+
+
+Maximum nesting depth of a JSON document, counting the top-level
+object as 1; a deeper document is not indexed.  The JSON parser
+recurses once per level, so this bounds the stack a document
+written to the bucket can use.  The value must be between 1 and
+1024; any other value is an error in the configuration, reported
+when it is read (`opensips -C` included), and OpenSIPS does not
+start.
+
+
+*Default value is "64".*
+
+
+```opensips title="Set json_max_depth parameter"
+...
+modparam("cachedb_nats_fts", "json_max_depth", 16)
+...
+```
+
+
+#### json_max_bytes (integer)
+
+
+Maximum size, in bytes, of a JSON document; a larger document is
+not indexed.  The value must be at least 2 (the size of `{}`); a
+smaller value is an error in the configuration, reported when it is
+read (`opensips -C` included), and OpenSIPS does not start.  Keep
+it at or above the largest document stored under
+[fts_json_prefix](../cachedb_nats/README.md#fts_json_prefix-string),
+which NATS bounds by the server's `max_payload`.
+
+
+*Default value is "1048576" (1 MiB, the NATS `max_payload`
+default).*
+
+
+```opensips title="Set json_max_bytes parameter"
+...
+modparam("cachedb_nats_fts", "json_max_bytes", 65536)
 ...
 ```
 <!-- CONTRIBUTORS -->

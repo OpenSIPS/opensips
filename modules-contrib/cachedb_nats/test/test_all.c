@@ -23,6 +23,7 @@ void cn_ut_all(void)
 	cn_ut_emit_rows();
 	cn_ut_fmt_table();
 	cn_ut_fts_optional();
+	cn_ut_global_scope();
 	cn_ut_index_stale_recovery();
 	cn_ut_insecure_url_warn();
 	cn_ut_json_escape();

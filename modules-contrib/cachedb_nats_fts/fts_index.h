@@ -37,6 +37,7 @@ typedef struct __kvStore kvStore;
 
 #include <nats/nats.h>
 #include "../../cachedb/cachedb.h"
+#include "../../sr_module.h"   /* modparam_t */
 #include <pthread.h>
 
 /*
@@ -168,6 +169,39 @@ typedef struct _nats_search_idx {
  * Thread safety: NOT thread-safe.  Call once pre-fork from mod_init.
  */
 int nats_json_index_init(void);
+
+/*
+ * Limits on a document before cJSON parses it (modparams json_max_depth
+ * and json_max_bytes): a document nested deeper, or larger, is refused
+ * and not indexed.  cJSON recurses once per nesting level, hence the
+ * depth ceiling.
+ */
+#define FTS_JSON_DEFAULT_MAX_DEPTH  64
+#define FTS_JSON_DEFAULT_MAX_BYTES  (1 * 1024 * 1024)
+#define FTS_JSON_DEPTH_CEILING      1024
+extern int fts_json_max_depth;
+extern int fts_json_max_bytes;
+
+/*
+ * Check json_max_depth (1..FTS_JSON_DEPTH_CEILING) and json_max_bytes
+ * (at least 2, the size of "{}").
+ *
+ * @return 0 when both are valid; -1, with an error logged, otherwise.
+ *
+ * Thread safety: reads the modparams only.  Called from mod_init.
+ */
+int fts_json_check_limits(void);
+
+/*
+ * The json_max_depth / json_max_bytes modparam setters (INT_PARAM): check
+ * the value as the config is read, so that "opensips -C" reports a bad
+ * one, and store it.
+ *
+ * @return 0 when stored; -1, with an error logged and the value
+ *         unchanged, when out of range.
+ */
+int fts_json_set_max_depth(modparam_t type, void *val);
+int fts_json_set_max_bytes(modparam_t type, void *val);
 
 /*
  * Build the search index from existing KV data.

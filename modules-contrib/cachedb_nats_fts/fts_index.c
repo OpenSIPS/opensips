@@ -25,10 +25,10 @@
  * Owns the field:value -> document-key search index for JSON documents
  * stored in NATS JetStream KV buckets: hash table + doc-key reverse map
  * (revmap) in SHM, sharded lock set, and the index lifecycle
- * (init / build / add / remove / rebuild / destroy).  Also owns the
- * defensive JSON parse helpers (json_parse_guard and friends) used
- * before any broker-supplied document reaches the recursive cJSON
- * parser.
+ * (init / build / add / remove / rebuild / destroy).  Documents are
+ * parsed with the core's cJSON, behind fts_json_guard(), which refuses
+ * what the recursive parser must not see (deep nesting, raw NUL,
+ * oversize).
  *
  * Split out of cachedb_nats_json.c (proc-TU split); the query() /
  * update() cachedb callbacks live there, the escape/sink/serializer
@@ -49,12 +49,12 @@
 #include "../nats/nats_bind.h"
 #include "../nats/nats_dl.h"   /* libnats function-pointer table */
 
+#include "../../lib/cJSON.h"
 #include "fts_index.h"
 #include "../cachedb_nats/cachedb_nats.h"
 #include "../cachedb_nats/cachedb_nats_stats.h"
 #include "../cachedb_nats/cachedb_nats_dbase.h"
 #include "fts_intern.h"
-#include "../cachedb_nats/cachedb_nats_json_internal.h"
 
 
 /* ------------------------------------------------------------------ */
@@ -109,95 +109,201 @@ unsigned int fts_hash(const char *s, int len)
 /*                    Simple JSON field parser                         */
 /* ------------------------------------------------------------------ */
 
-/* The shared JSON walkers (cdbn_skip_ws, cdbn_parse_json_string,
- * cdbn_skip_json_value, cdbn_safe_json_to_dict) stay in cachedb_nats's JSON
- * layer (cachedb_nats_json.c) -- both sides use them via
- * cachedb_nats_json_internal.h. */
+/* Documents are parsed with the core's cJSON (lib/cJSON.h): this module
+ * needs no JSON code of cachedb_nats, which is therefore opened without
+ * RTLD_GLOBAL (GitHub #4501). */
 
+/* cJSON recurses one C stack frame per nesting level with no cap of its
+ * own, and anyone able to write to the KV bucket chooses the document:
+ * refuse deep ones first.  The json_max_depth / json_max_bytes modparams;
+ * the defaults are far beyond any real document, and NATS's default
+ * max_payload (1 MiB). */
+int fts_json_max_depth = FTS_JSON_DEFAULT_MAX_DEPTH;
+int fts_json_max_bytes = FTS_JSON_DEFAULT_MAX_BYTES;
+
+static int valid_max_depth(int v)
+{
+	if (v < 1 || v > FTS_JSON_DEPTH_CEILING) {
+		LM_ERR("json_max_depth %d out of range: 1 (the top-level object) "
+			"to %d (deeper risks the stack in the recursive parser)\n",
+			v, FTS_JSON_DEPTH_CEILING);
+		return 0;
+	}
+	return 1;
+}
+
+static int valid_max_bytes(int v)
+{
+	if (v < 2) {
+		LM_ERR("json_max_bytes %d out of range: at least 2 (\"{}\")\n", v);
+		return 0;
+	}
+	return 1;
+}
+
+int fts_json_set_max_depth(modparam_t type, void *val)
+{
+	int v = (int)(long)val;
+
+	if (!valid_max_depth(v))
+		return -1;
+	fts_json_max_depth = v;
+	return 0;
+}
+
+int fts_json_set_max_bytes(modparam_t type, void *val)
+{
+	int v = (int)(long)val;
+
+	if (!valid_max_bytes(v))
+		return -1;
+	fts_json_max_bytes = v;
+	return 0;
+}
+
+int fts_json_check_limits(void)
+{
+	return valid_max_depth(fts_json_max_depth)
+		&& valid_max_bytes(fts_json_max_bytes) ? 0 : -1;
+}
+
+/* The index is used from threads too (the unit tests' churn; its lists
+ * use malloc, its locks are per shard), and pkg memory is not
+ * thread-safe: cJSON allocates with the system malloc here.  Its hooks
+ * are thread-local, so setting them affects this thread only; they are
+ * set back to the default (pkg) right after, as everywhere else. */
+static cJSON *fts_json_parse(const char *buf)
+{
+	cJSON *root;
+
+	cJSON_InitHooks(&sys_mem_hooks);
+	/* require_null_terminated: nothing but whitespace after the value */
+	root = cJSON_ParseWithOpts(buf, NULL, 1);
+	cJSON_InitHooks(NULL);
+	return root;
+}
+
+/* Free a tree from fts_json_parse(); NULL-safe. */
+static void fts_json_free(cJSON *root)
+{
+	if (!root)
+		return;
+	cJSON_InitHooks(&sys_mem_hooks);
+	cJSON_Delete(root);
+	cJSON_InitHooks(NULL);
+}
+
+/**
+ * fts_json_guard() — Pre-check a broker-supplied document for cJSON.
+ *
+ * Iterative, no allocation.  Refuses (-1) a NULL or empty buffer, one
+ * larger than json_max_bytes, any raw NUL byte (cJSON reads a C string:
+ * a NUL would end the document early and hide what follows it), and
+ * object/array nesting deeper than json_max_depth.  Brackets inside
+ * strings, escaped quotes included, are not counted.  Returns 0 when
+ * cJSON may parse it.
+ */
+static int fts_json_guard(const char *json, int len)
+{
+	int i, depth = 0, in_string = 0;
+
+	if (!json || len <= 0 || len > fts_json_max_bytes)
+		return -1;
+	if (memchr(json, '\0', (size_t)len))
+		return -1;
+
+	for (i = 0; i < len; i++) {
+		if (in_string) {
+			if (json[i] == '\\')
+				i++;            /* the escaped byte */
+			else if (json[i] == '"')
+				in_string = 0;
+		} else if (json[i] == '"') {
+			in_string = 1;
+		} else if (json[i] == '{' || json[i] == '[') {
+			if (++depth > fts_json_max_depth)
+				return -1;
+		} else if (json[i] == '}' || json[i] == ']') {
+			if (depth > 0)
+				depth--;
+		}
+	}
+	return 0;
+}
 
 /**
  * parse_json_fields() — Extract top-level string fields from a JSON object.
  *
- * Iterates over the top-level key/value pairs of a JSON object.  For every
- * pair whose value is a JSON string, the user-supplied @callback is invoked
- * with the field name, field length, value, value length, and the opaque
- * @ctx pointer.  Non-string values (numbers, bools, nested objects/arrays)
- * are silently skipped.
+ * Parses @json[0..@len) with cJSON (after fts_json_guard(); the buffer
+ * need not be NUL-terminated) and, for every top-level member whose value
+ * is a string, invokes @callback with the decoded field name and value
+ * and the opaque @ctx.  Numbers, bools, null, arrays and nested objects
+ * are skipped.  The whole document is refused (-1, no callback made) if
+ * it is not one JSON object, with nothing but whitespace after it, or if
+ * a name or value would not survive decoding (cJSON refuses "\u0000").
  *
  * Callback mechanism:
  *   The callback signature is:
  *     void cb(const char *field, int flen, const char *val, int vlen, void *ctx)
- *   It is called synchronously for each string field while the JSON buffer
- *   is still valid.  The field/val pointers reference the original @json
- *   buffer and must not be stored beyond the callback's lifetime.
+ *   The field/val pointers reference the parsed tree.  With @tree NULL the
+ *   tree is freed on return, so they must not be kept past the callback.
+ *   With @tree set, the tree is handed to the caller on success, and the
+ *   pointers stay valid until the caller's fts_json_free(*tree).
  *
- * Returns the number of string fields processed, or -1 on parse error.
+ * Returns the number of string fields processed, or -1 on error.
  */
 static int parse_json_fields(const char *json, int len,
 	void (*callback)(const char *field, int flen,
 		const char *val, int vlen, void *ctx),
-	void *ctx)
+	void *ctx, cJSON **tree)
 {
-	const char *p = json;
-	const char *end = json + len;
-	const char *field, *val;
-	int flen, vlen;
+	char stackbuf[1024];
+	char *buf;
+	cJSON *root, *it;
 	int count = 0;
 
-	p = cdbn_skip_ws(p, end);
-	if (p >= end || *p != '{')
+	if (tree)
+		*tree = NULL;
+	if (fts_json_guard(json, len) < 0)
 		return -1;
-	p++; /* skip '{' */
 
-	while (1) {
-		p = cdbn_skip_ws(p, end);
-		if (p >= end)
+	/* cJSON needs a C string: copy, on the stack when it fits */
+	if (len < (int)sizeof stackbuf) {
+		buf = stackbuf;
+	} else {
+		buf = malloc((size_t)len + 1);
+		if (!buf) {
+			LM_ERR("no system memory for %d-byte JSON parse copy\n",
+				len);
 			return -1;
-		if (*p == '}')
-			break;
-
-		/* expect comma between pairs (skip it) */
-		if (*p == ',') {
-			p++;
-			p = cdbn_skip_ws(p, end);
-			if (p >= end)
-				return -1;
-		}
-
-		/* parse field name */
-		p = cdbn_parse_json_string(p, end, &field, &flen);
-		if (!p)
-			return -1;
-
-		/* expect colon */
-		p = cdbn_skip_ws(p, end);
-		if (p >= end || *p != ':')
-			return -1;
-		p++;
-		if (p >= end)
-			return -1;
-
-		/* check if value is a string */
-		p = cdbn_skip_ws(p, end);
-		if (p >= end)
-			return -1;
-
-		if (*p == '"') {
-			/* string value — parse and invoke the caller's callback
-			 * with field name + value slices from the original buffer */
-			p = cdbn_parse_json_string(p, end, &val, &vlen);
-			if (!p)
-				return -1;
-			callback(field, flen, val, vlen, ctx);
-			count++;
-		} else {
-			/* non-string value — skip without invoking callback */
-			p = cdbn_skip_json_value(p, end);
-			if (!p)
-				return -1;
 		}
 	}
+	memcpy(buf, json, len);
+	buf[len] = '\0';
 
+	root = fts_json_parse(buf);
+	if (buf != stackbuf)
+		free(buf);
+	if (!root)
+		return -1;
+	if ((root->type & 0xFF) != cJSON_Object) {
+		fts_json_free(root);
+		return -1;
+	}
+
+	cJSON_ArrayForEach(it, root) {
+		if ((it->type & 0xFF) != cJSON_String || !it->string
+				|| !it->valuestring)
+			continue;
+		callback(it->string, (int)strlen(it->string),
+			it->valuestring, (int)strlen(it->valuestring), ctx);
+		count++;
+	}
+
+	if (tree)
+		*tree = root;
+	else
+		fts_json_free(root);
 	return count;
 }
 
@@ -1229,6 +1335,7 @@ int nats_json_index_add(const char *key, int key_len,
 	const char *json_str, int json_len)
 {
 	_idx_fv_list_t list;
+	cJSON *doc;	/* owns the field/value strings in list */
 	int rc, i;
 	int was_present;
 	int add_failed = 0;
@@ -1249,9 +1356,10 @@ int nats_json_index_add(const char *key, int key_len,
 	 * is where the heavy lifting happens; running it unlocked lets
 	 * concurrent queries / removes / adds proceed. */
 	idx_fv_init(&list);
-	rc = parse_json_fields(json_str, json_len, collect_fv_cb, &list);
+	rc = parse_json_fields(json_str, json_len, collect_fv_cb, &list, &doc);
 	if (rc < 0 || list.oom) {
 		idx_fv_free(&list);
+		fts_json_free(doc);
 		LM_WARN("failed to parse JSON for key '%s'\n", key);
 		return -1;
 	}
@@ -1352,6 +1460,7 @@ int nats_json_index_add(const char *key, int key_len,
 		free(rev_blob);
 
 	idx_fv_free(&list);
+	fts_json_free(doc);
 
 	LM_DBG("indexed key '%s' (%d fields)\n", key, rc);
 	/* the other fields stay indexed (best effort); the caller learns
@@ -1373,7 +1482,7 @@ static int index_add_into(nats_search_idx *target, const char *key,
 	ctx.doc_key = key;
 	ctx.doc_key_len = key_len;
 	ctx.target = target;
-	rc = parse_json_fields(json_str, json_len, index_field_cb, &ctx);
+	rc = parse_json_fields(json_str, json_len, index_field_cb, &ctx, NULL);
 	if (rc >= 0)
 		atomic_fetch_add_explicit(&target->num_documents, 1,
 			memory_order_relaxed);
@@ -1487,7 +1596,7 @@ int nats_json_index_remove_fields(const char *key, int key_len,
 	ctx.doc_key_len = key_len;
 	ctx.removed_any = 0;
 	rc = parse_json_fields(json_str, json_len, index_remove_field_cb,
-		&ctx);
+		&ctx, NULL);
 	if (rc < 0)
 		return -1;
 

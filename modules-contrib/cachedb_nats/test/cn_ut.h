@@ -23,6 +23,7 @@ void cn_ut_doc_filter(void);
 void cn_ut_emit_rows(void);
 void cn_ut_fmt_table(void);
 void cn_ut_fts_optional(void);
+void cn_ut_global_scope(void);
 void cn_ut_index_stale_recovery(void);
 void cn_ut_insecure_url_warn(void);
 void cn_ut_json_escape(void);

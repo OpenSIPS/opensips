@@ -314,6 +314,12 @@ module is loaded, JSON documents stored under keys that begin with
 [fts_json_prefix](#fts_json_prefix-string) are indexed in shared memory:
 every top-level *string* field becomes a *field:value* entry pointing at
 the document key.  Numbers, booleans and nested values are not indexed.
+Values are indexed decoded, and a malformed document, or one over the
+*cachedb_nats_fts*
+[json_max_depth](../cachedb_nats_fts/README.md#json_max_depth-integer) or
+[json_max_bytes](../cachedb_nats_fts/README.md#json_max_bytes-integer)
+limits, is not indexed (see the
+[cachedb_nats_fts overview](../cachedb_nats_fts/README.md#overview)).
 
 
 The index answers the CacheDB `query()` and `update()` calls that
