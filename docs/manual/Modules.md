@@ -168,6 +168,8 @@ description: ""
 * [**CACHEDB_MONGODB**](../../modules/cachedb_mongodb/README.md) - MongoDB Implementation of CacheDB, 🟢 **stable**
 * [**CACHEDB_REDIS**](../../modules/cachedb_redis/README.md) - Redis Implementation of CacheDB, 🟢 **stable**
 * [**CACHEDB_SQL**](../../modules/cachedb_sql/README.md) - SQL-based Implementation of CacheDB, 🟢 **stable**
+* [**CACHEDB_NATS**](../../modules-contrib/cachedb_nats/README.md) - NATS JetStream Key-Value implementation of CacheDB, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
+* [**CACHEDB_NATS_FTS**](../../modules-contrib/cachedb_nats_fts/README.md) - Search index for JSON documents stored through CACHEDB_NATS, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
 
 ---
 
@@ -177,6 +179,7 @@ description: ""
 * [**EVENT_DATAGRAM**](../../modules/event_datagram/README.md) - Publish JSON-RPC notifications using UDP, 🟢 **stable**
 * [**EVENT_FLATSTORE**](../../modules/event_flatstore/README.md) - Text/File backend for events, 🟢 **stable**
 * [**EVENT_KAFKA**](../../modules/event_kafka/README.md) - Publish JSON-RPC notifications/generic messages to Apache Kafka , 🟢 **stable**
+* [**EVENT_NATS**](../../modules-contrib/event_nats/README.md) - Publish events to NATS (Event Interface transport), 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
 * [**EVENT_ROUTING**](../../modules/event_routing/README.md) - Event-based routing, 🟢 **stable**
 * [**EVENT_RABBITMQ**](../../modules/event_rabbitmq/README.md) - Publish JSON-RPC notifications using AMQP over TCP , 🟢 **stable**
 * [**EVENT_STREAM**](../../modules/event_stream/README.md) - Publish JSON-RPC notifications using TCP, 🟢 **stable**
@@ -194,6 +197,8 @@ description: ""
 * [**RABBITMQ_CONSUMER**](../../modules/rabbitmq_consumer/README.md) - Connect to RabbitMQ and receive events, 🟢 **stable**
 * [**STATISTICS**](../../modules/statistics/README.md) - Script statistics support , 🟢 **stable**
 * [**STATUS_REPORT**](../../modules/status_report/README.md) - Script Status/Report identifiers support , 🟢 **stable**
+* [**HTTP_HEALTH**](../../modules-contrib/http_health/README.md) - HTTP liveness and readiness probes on the HTTPD listener, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
+* [**NATS_CONSUMER**](../../modules-contrib/nats_consumer/README.md) - Pull messages from a NATS JetStream stream, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
 
 ### Media Relays
 * [**MEDIAPROXY**](../../modules/mediaproxy/README.md) - NAT traversal module , 🟢 **stable**
@@ -228,11 +233,8 @@ description: ""
 ---
 
 ## OpenSIPS protocols and infrastructure
-* [**CLUSTERER**](../../modules/clusterer/README.md) - Define and configure an OpenSIPS cluster, 🟢 **stable**
-* [**TLS_MGM**](../../modules/tls_mgm/README.md) - TLS management module , 🟢 **stable**
-* [**TLS_OPENSSL**](../../modules/tls_openssl/README.md) - TLS operations implemented using the openSSL library , 🟢 **stable**
-* [**TLS_WOLFSSL**](../../modules/tls_wolfssl/README.md) - TLS operations implemented using the wolfSSL library , 🟢 **stable**
-* [**TCP_MGM**](../../modules/tcp_mgm/README.md) - TCP connections management module , 🟢 **stable**
+
+### Protocols
 * [**PROTO_BIN**](../../modules/proto_bin/README.md) - Binary INterface protocol module - implements inter-OPENSIPS communication , 🟢 **stable**
 * [**PROTO_BINS**](../../modules/proto_bins/README.md) - Binary INterface over TLS protocol module - implements Secure inter-OPENSIPS communication , 🟢 **stable**
 * [**PROTO_HEP**](../../modules/proto_hep/README.md) - HEP protocol module - implements HEP transport for SIP , 🟢 **stable**
@@ -245,4 +247,13 @@ description: ""
 * [**PROTO_WS**](../../modules/proto_ws/README.md) - WebSocket protocol module - implements WS transport for SIP , 🟢 **stable**
 * [**PROTO_WSS**](../../modules/proto_wss/README.md) - WebSocket Secure protocol module - implements WSS transport for SIP , 🟢 **stable**
 * [**PROTO_SMPP**](../../modules/proto_smpp/README.md) - SMPP (Short Message Peer-to-Peer) protocol module - implements transport for SMPP messages, 🟢 **stable**
+
+### Infrastructure
+* [**CLUSTERER**](../../modules/clusterer/README.md) - Define and configure an OpenSIPS cluster, 🟢 **stable**
+* [**TLS_MGM**](../../modules/tls_mgm/README.md) - TLS management module , 🟢 **stable**
+* [**TLS_OPENSSL**](../../modules/tls_openssl/README.md) - TLS operations implemented using the openSSL library , 🟢 **stable**
+* [**TLS_WOLFSSL**](../../modules/tls_wolfssl/README.md) - TLS operations implemented using the wolfSSL library , 🟢 **stable**
+* [**TCP_MGM**](../../modules/tcp_mgm/README.md) - TCP connections management module , 🟢 **stable**
 * [**SOCKETS_MGM**](../../modules/sockets_mgm/README.md) - Dynamic SIP Sockets Management at runtime, alpha / 🔵 **NEW**
+* [**NATS**](../../modules-contrib/nats/README.md) - NATS connection shared by the other NATS modules, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
+* [**DRAIN**](../../modules-contrib/drain/README.md) - Gracefully remove an OpenSIPS node from service without dropping in-dialog traffic, 🔵 **NEW**, 🟣 [**contrib**](../../modules-contrib/README.md)
