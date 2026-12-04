@@ -12,10 +12,12 @@ on:
     paths:
       - 'examples/**'
       - 'modules/*/samples/**'
+      - 'modules-contrib/*/samples/**'
       - 'net/*/samples/**'
       - 'docs/manual/**'
       - 'net/*/README.md'
       - 'modules/*/README.md'
+      - 'modules-contrib/*/README.md'
 
   workflow_dispatch:
     inputs:
@@ -86,7 +88,7 @@ jobs:
                     module="${module#"${module%%[![:space:]]*}"}"
                     module="${module%"${module##*[![:space:]]}"}"
                     [[ -z "$module" ]] && continue
-                    changed_files+="$(printf 'modules/%s/README.md\nnet/%s/README.md\n' "$module" "$module")"
+                    changed_files+="$(printf 'modules/%s/README.md\nmodules-contrib/%s/README.md\nnet/%s/README.md' "$module" "$module" "$module")"$'\n'
                   done
                 fi
                 ;;
@@ -104,9 +106,9 @@ jobs:
           while IFS= read -r path; do
             [[ "$path" =~ ^examples/ ]] && components+=(samples)
             [[ "$path" =~ ^docs/manual/ ]] && components+=(manual)
-            if [[ "$path" =~ ^(net|modules)/([^/]+)/README\.md$ ]]; then
+            if [[ "$path" =~ ^(net|modules|modules-contrib)/([^/]+)/README\.md$ ]]; then
               module_names["${BASH_REMATCH[2]}"]=1
-            elif [[ "$path" =~ ^(modules|net)/([^/]+)/samples/ ]]; then
+            elif [[ "$path" =~ ^(modules|modules-contrib|net)/([^/]+)/samples/ ]]; then
               module_names["${BASH_REMATCH[2]}"]=1
             fi
           done <<< "$changed_files"
