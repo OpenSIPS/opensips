@@ -502,10 +502,10 @@ struct module_exports exports = {
 	"cachedb_nats",             /* module name */
 	MOD_TYPE_CACHEDB,           /* class of this module */
 	MODULE_VERSION,
-	RTLD_NOW | RTLD_GLOBAL,     /* dlopen flags: GLOBAL so the optional
-	                             * cachedb_nats_fts module (loaded after
-	                             * us) resolves the shared JSON walkers
-	                             * this module defines */
+	DEFAULT_DLFLAGS,            /* dlopen flags: never RTLD_GLOBAL, which
+	                             * would let this module's symbols, its
+	                             * exports included, stand in for those
+	                             * of modules loaded after it */
 	0,                          /* load function */
 	&deps,                      /* OpenSIPS module dependencies */
 	cmds,                       /* exported functions */

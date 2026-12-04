@@ -29,8 +29,7 @@ own. The three modules that talk to NATS (*event_nats*, *cachedb_nats*,
 Load `nats.so` and the modules you need. *event_nats*, *cachedb_nats*
 and *nats_consumer* each run on their own, and any combination shares
 the same connection; *cachedb_nats_fts* needs *cachedb_nats*. Load
-order does not matter, except that *cachedb_nats_fts* must be loaded
-after *cachedb_nats*: each NATS module declares a dependency on *nats*,
+order does not matter: each NATS module declares a dependency on *nats*,
 so OpenSIPS initializes *nats* first, and a configuration that loads a
 NATS module without `nats.so` does not start:
 

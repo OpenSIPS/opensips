@@ -94,6 +94,10 @@ struct nats_binds nats_api;
 static const param_export_t params[] = {
 	{"index_buckets",   INT_PARAM, &nats_idx_buckets},
 	{"fts_max_results", INT_PARAM, &fts_max_results},
+	{"json_max_depth",  INT_PARAM|USE_FUNC_PARAM,
+		(void *)fts_json_set_max_depth},
+	{"json_max_bytes",  INT_PARAM|USE_FUNC_PARAM,
+		(void *)fts_json_set_max_bytes},
 	{0, 0, 0}
 };
 
@@ -135,6 +139,8 @@ static int mod_init(void)
 {
 	LM_INFO("initializing cachedb_nats_fts (SHM search index)\n");
 
+	if (fts_json_check_limits() < 0)
+		return -1;
 	if (nats_bind_api("cachedb_nats_fts") < 0)
 		return -1;
 	if (nats_intern_init(nats_idx_buckets) < 0) {
