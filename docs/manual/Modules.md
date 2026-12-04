@@ -246,3 +246,19 @@ description: ""
 * [**PROTO_WSS**](../../modules/proto_wss/README.md) - WebSocket Secure protocol module - implements WSS transport for SIP , 🟢 **stable**
 * [**PROTO_SMPP**](../../modules/proto_smpp/README.md) - SMPP (Short Message Peer-to-Peer) protocol module - implements transport for SMPP messages, 🟢 **stable**
 * [**SOCKETS_MGM**](../../modules/sockets_mgm/README.md) - Dynamic SIP Sockets Management at runtime, alpha / 🔵 **NEW**
+
+---
+
+## Community-contributed modules
+These modules live in [modules-contrib](https://github.com/OpenSIPS/opensips/tree/master/modules-contrib) and are maintained by their authors, not by the OpenSIPS core team. They are not built by default; build them with `make modules-contrib` (see the [modules-contrib README](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/README.md)).
+
+### NATS modules
+Each NATS module needs the NATS module loaded.
+* [**NATS**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/nats/README.md) - NATS connection shared by the other NATS modules, 🔵 **NEW**
+* [**EVENT_NATS**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/event_nats/README.md) - Publish events to NATS (Event Interface transport), 🔵 **NEW**
+* [**CACHEDB_NATS**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/cachedb_nats/README.md) - NATS JetStream Key-Value implementation of CacheDB, 🔵 **NEW**
+* [**CACHEDB_NATS_FTS**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/cachedb_nats_fts/README.md) - Search index for JSON documents stored through CACHEDB_NATS, 🔵 **NEW**
+* [**NATS_CONSUMER**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/nats_consumer/README.md) - Pull messages from a NATS JetStream stream, 🔵 **NEW**
+
+### Other modules
+* [**DRAIN**](https://github.com/OpenSIPS/opensips/blob/master/modules-contrib/drain/README.md) - Gracefully remove an OpenSIPS node from service without dropping in-dialog traffic, 🔵 **NEW**
