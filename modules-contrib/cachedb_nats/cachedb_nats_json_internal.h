@@ -33,6 +33,7 @@
 #include <time.h>
 
 #include "../../cachedb/cachedb.h"
+#include "../../sr_module.h"   /* modparam_t */
 #include "cachedb_nats_json.h"
 #include "../../locking.h"
 
@@ -139,6 +140,46 @@ const char *cdbn_parse_json_string(const char *p, const char *end,
  * worker read path (query) and the nats_reg_show MI handler.
  */
 int cdbn_safe_json_to_dict(const char *data, int data_len, cdb_dict_t *out);
+
+/*
+ * Limits json_parse_guard() applies before cJSON parses a broker-supplied
+ * document (modparams json_max_depth and json_max_bytes): a document
+ * nested deeper, or larger, is refused.  cJSON recurses once per nesting
+ * level, hence the depth ceiling.
+ */
+#define CDBN_JSON_DEFAULT_MAX_DEPTH  64
+#define CDBN_JSON_DEFAULT_MAX_BYTES  (1 * 1024 * 1024)
+#define CDBN_JSON_DEPTH_CEILING      1024
+extern int cdbn_json_max_depth;
+extern int cdbn_json_max_bytes;
+
+/*
+ * The json_max_depth / json_max_bytes modparam setters (INT_PARAM): check
+ * the value as the config is read, so that "opensips -C" reports a bad
+ * one, and store it.
+ *
+ * @return 0 when stored; -1, with an error logged and the value
+ *         unchanged, when out of range (depth 1..CDBN_JSON_DEPTH_CEILING,
+ *         bytes at least 2, the size of "{}").
+ */
+int cdbn_json_set_max_depth(modparam_t type, void *val);
+int cdbn_json_set_max_bytes(modparam_t type, void *val);
+
+/*
+ * Check both limits again (mod_init).
+ *
+ * @return 0 when valid; -1, with an error logged, otherwise.
+ */
+int cdbn_json_check_limits(void);
+
+/*
+ * Warn when json_max_bytes is below @max_value_size (the usrloc row write
+ * cap; <= 0 means none): such a row is written, then refused on every
+ * read.
+ *
+ * @return 1 when it warned, 0 otherwise.
+ */
+int cdbn_json_check_row_size(int max_value_size);
 
 /* --- JSON sink / serializer (cachedb_nats_json_ser.c) -------------- */
 

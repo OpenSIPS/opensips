@@ -28,6 +28,7 @@ void cn_ut_index_stale_recovery(void);
 void cn_ut_insecure_url_warn(void);
 void cn_ut_json_escape(void);
 void cn_ut_json_foreach(void);
+void cn_ut_json_limits(void);
 void cn_ut_json_name_passthrough(void);
 void cn_ut_json_parse_guard(void);
 void cn_ut_kv_epoch_refresh(void);

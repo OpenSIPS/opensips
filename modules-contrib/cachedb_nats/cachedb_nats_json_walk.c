@@ -42,12 +42,68 @@
  * the recursive cJSON_Parse() (see json_parse_guard).  cJSON recurses
  * one C stack frame per nesting level with no internal cap, so an
  * attacker who can publish to the KV bucket could otherwise crash a SIP
- * worker with a deeply nested value.  Depth 64 is far beyond any real
- * usrloc/cachedb document; the byte cap matches NATS's default
- * max_payload (1 MiB).
+ * worker with a deeply nested value.  The json_max_depth / json_max_bytes
+ * modparams; the defaults (depth 64, NATS's default max_payload of 1 MiB)
+ * are far beyond any real usrloc/cachedb document.
  */
-#define NATS_JSON_MAX_DEPTH  64
-#define NATS_JSON_MAX_BYTES  (1 * 1024 * 1024)
+int cdbn_json_max_depth = CDBN_JSON_DEFAULT_MAX_DEPTH;
+int cdbn_json_max_bytes = CDBN_JSON_DEFAULT_MAX_BYTES;
+
+static int valid_max_depth(int v)
+{
+	if (v < 1 || v > CDBN_JSON_DEPTH_CEILING) {
+		LM_ERR("json_max_depth %d out of range: 1 (the top-level object) "
+			"to %d (deeper risks the stack in the recursive parser)\n",
+			v, CDBN_JSON_DEPTH_CEILING);
+		return 0;
+	}
+	return 1;
+}
+
+static int valid_max_bytes(int v)
+{
+	if (v < 2) {
+		LM_ERR("json_max_bytes %d out of range: at least 2 (\"{}\")\n", v);
+		return 0;
+	}
+	return 1;
+}
+
+int cdbn_json_set_max_depth(modparam_t type, void *val)
+{
+	int v = (int)(long)val;
+
+	if (!valid_max_depth(v))
+		return -1;
+	cdbn_json_max_depth = v;
+	return 0;
+}
+
+int cdbn_json_set_max_bytes(modparam_t type, void *val)
+{
+	int v = (int)(long)val;
+
+	if (!valid_max_bytes(v))
+		return -1;
+	cdbn_json_max_bytes = v;
+	return 0;
+}
+
+int cdbn_json_check_limits(void)
+{
+	return valid_max_depth(cdbn_json_max_depth)
+		&& valid_max_bytes(cdbn_json_max_bytes) ? 0 : -1;
+}
+
+int cdbn_json_check_row_size(int max_value_size)
+{
+	if (max_value_size <= 0 || cdbn_json_max_bytes >= max_value_size)
+		return 0;
+	LM_WARN("json_max_bytes (%d) is below max_value_size (%d): a usrloc "
+		"row larger than json_max_bytes is written, then refused on "
+		"every read\n", cdbn_json_max_bytes, max_value_size);
+	return 1;
+}
 
 /**
  * cdbn_skip_ws() — Advance past JSON whitespace characters.
@@ -235,7 +291,7 @@ int cdbn_safe_json_to_dict(const char *data, int data_len, cdb_dict_t *out)
 	int rc;
 
 	if (json_parse_guard(data, data_len,
-			NATS_JSON_MAX_DEPTH, NATS_JSON_MAX_BYTES) != 0) {
+			cdbn_json_max_depth, cdbn_json_max_bytes) != 0) {
 		LM_WARN("rejecting broker JSON document (%d bytes): failed "
 			"depth/size/NUL guard before parse\n", data_len);
 		return -1;
@@ -244,7 +300,7 @@ int cdbn_safe_json_to_dict(const char *data, int data_len, cdb_dict_t *out)
 	if (data_len < (int)sizeof(stackbuf)) {
 		buf = stackbuf;
 	} else {
-		buf = pkg_malloc(data_len + 1);
+		buf = pkg_malloc((size_t)data_len + 1);
 		if (!buf) {
 			LM_ERR("no pkg memory for %d-byte JSON parse copy\n",
 				data_len);

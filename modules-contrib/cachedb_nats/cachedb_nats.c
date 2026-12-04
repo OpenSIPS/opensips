@@ -71,6 +71,7 @@
 #include "cachedb_nats.h"
 #include "cachedb_nats_dbase.h"
 #include "cachedb_nats_json.h"
+#include "cachedb_nats_json_internal.h" /* json_max_* modparams */
 #include "../cachedb_nats_fts/cachedb_nats_fts_api.h"
 #include "cachedb_nats_watch.h"
 #include "cachedb_nats_native.h"
@@ -352,6 +353,10 @@ static const param_export_t params[] = {
 	{"reap_interval",           INT_PARAM,         &nats_reap_interval},
 	{"expired_linger",          INT_PARAM,         &nats_expired_linger},
 	{"max_value_size",          INT_PARAM,         &nats_max_value_size},
+	{"json_max_depth",          INT_PARAM|USE_FUNC_PARAM,
+		(void *)cdbn_json_set_max_depth},
+	{"json_max_bytes",          INT_PARAM|USE_FUNC_PARAM,
+		(void *)cdbn_json_set_max_bytes},
 	{"kv_watch",        STR_PARAM|USE_FUNC_PARAM, (void *)&set_watch_pattern},
 	{"reconnect_wait_ms",   INT_PARAM,             &nats_cdb_reconnect_wait_ms},
 	{"max_reconnect",       INT_PARAM,             &nats_cdb_max_reconnect},
@@ -561,6 +566,10 @@ static int init_check_params(void)
 	/* cache the prefix length (config constant; consumed on
 	 * every usrloc read/write, watch event and reap pass). */
 	fts_json_prefix_len = fts_json_prefix ? (int)strlen(fts_json_prefix) : 0;
+
+	if (cdbn_json_check_limits() < 0)
+		return -1;
+	cdbn_json_check_row_size(nats_max_value_size);
 
 	/* Kv_ttl becomes the KV bucket's
 	 * MaxAge (nats_pool.c: kvCfg.TTL).  Stream MaxAge takes precedence over
