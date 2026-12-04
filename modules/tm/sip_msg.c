@@ -1199,6 +1199,22 @@ struct sip_msg*  sip_msg_cloner( struct sip_msg *org_msg, int *sip_msg_len,
 	}while(0)
 
 
+static inline int lump_list_has(struct lump *list, struct lump *l)
+{
+	for ( ; list ; list = list->next)
+		if (list == l)
+			return 1;
+	return 0;
+}
+
+static inline int lump_rpl_list_has(struct lump_rpl *list, struct lump_rpl *l)
+{
+	for ( ; list ; list = list->next)
+		if (list == l)
+			return 1;
+	return 0;
+}
+
 /**
  * Parameters:
  *		c_msg - Currently saved SIP request in its initial form (Shared memory)
@@ -1330,12 +1346,15 @@ int update_cloned_msg_from_msg(struct sip_msg *c_msg, struct sip_msg *msg)
 	 * the lump lumps. So we need to be carefully what we free here. We free
 	 * the lump chunk from the old cloned request ONLY if they are not shared
 	 * with the "msg", otherwise just let them attached to the "msg" and
-	 * the "free_faked_req) will take care of them */
-	if (add_rm_aux && add_rm_aux != msg->add_rm)
+	 * the "free_faked_req) will take care of them.
+	 * A lump added by the script (pkg) may now be the head of the "msg"
+	 * list, in front of the shared chunk, so search the whole list and
+	 * do not only compare the heads. */
+	if (add_rm_aux && !lump_list_has(msg->add_rm, add_rm_aux))
 		shm_free(add_rm_aux);
-	if (body_lumps_aux && body_lumps_aux != msg->body_lumps)
+	if (body_lumps_aux && !lump_list_has(msg->body_lumps, body_lumps_aux))
 		shm_free(body_lumps_aux);
-	if (reply_lump_aux && reply_lump_aux != msg->reply_lump)
+	if (reply_lump_aux && !lump_rpl_list_has(msg->reply_lump, reply_lump_aux))
 		shm_free(reply_lump_aux);
 
 	c_msg->msg_flags |= FL_SHM_UPDATED;
