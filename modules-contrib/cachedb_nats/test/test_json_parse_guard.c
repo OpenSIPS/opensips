@@ -43,9 +43,10 @@
  * input that would blow the stack.
  *
  * Through the exported read-path parser cdbn_safe_json_to_dict(), which
- * runs the static guard (depth 64, 1 MiB, no NUL) with the production
- * limits before cdb_json_to_dict; the guard's log line tells a guard
- * refusal from a parse failure.  The "synced copy" of the guard, the
+ * runs the static guard (the json_max_depth / json_max_bytes modparams,
+ * at their defaults here: depth 64, 1 MiB; no NUL) before
+ * cdb_json_to_dict; the guard's log line tells a guard refusal from a
+ * parse failure.  The "synced copy" of the guard, the
  * recursion model and the copied limits are gone; nesting is built from
  * objects (an array is refused by the parser anyway).
  *                                     "deep nesting rejected" assertions

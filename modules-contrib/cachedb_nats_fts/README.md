@@ -155,6 +155,12 @@ when it is read (`opensips -C` included), and OpenSIPS does not
 start.
 
 
+This limit applies to the documents this module indexes.
+*cachedb_nats* has its own
+[json_max_depth](../cachedb_nats/README.md#json_max_depth-integer)
+for the documents it reads.
+
+
 *Default value is "64".*
 
 
@@ -175,6 +181,12 @@ read (`opensips -C` included), and OpenSIPS does not start.  Keep
 it at or above the largest document stored under
 [fts_json_prefix](../cachedb_nats/README.md#fts_json_prefix-string),
 which NATS bounds by the server's `max_payload`.
+
+
+This limit applies to the documents this module indexes.
+*cachedb_nats* has its own
+[json_max_bytes](../cachedb_nats/README.md#json_max_bytes-integer)
+for the documents it reads.
 
 
 *Default value is "1048576" (1 MiB, the NATS `max_payload`

@@ -320,6 +320,10 @@ Values are indexed decoded, and a malformed document, or one over the
 [json_max_bytes](../cachedb_nats_fts/README.md#json_max_bytes-integer)
 limits, is not indexed (see the
 [cachedb_nats_fts overview](../cachedb_nats_fts/README.md#overview)).
+These are separate from this module's own
+[json_max_depth](#json_max_depth-integer) and
+[json_max_bytes](#json_max_bytes-integer), which apply to the documents
+it reads.
 
 
 The index answers the CacheDB `query()` and `update()` calls that
@@ -801,8 +805,11 @@ ignored.**  Only usrloc rows expire.
 and `.` `_` `-` `/` `\` `=` (see [KV Key Validation](#kv-key-validation)).
 - **Values:** usrloc rows are limited by
 [max_value_size](#max_value_size-integer) (1 MiB by
-default); JSON documents over 1 MiB or nested deeper than 64 levels are
-rejected.
+default) when written.  A JSON document read back that is larger than
+[json_max_bytes](#json_max_bytes-integer) (1 MiB by default), nested
+deeper than [json_max_depth](#json_max_depth-integer) (64 levels by
+default) or holding a NUL byte is refused: a query skips it and logs
+an error.
 - **Revisions are 32-bit in the script.**
 [nats_kv_update()](#nats_kv_updatebucket-key-value-expected_rev) compares
 against a revision truncated to 32 bits, so a compare-and-swap fails
@@ -1674,7 +1681,10 @@ oversize row is detected before the CAS write and the offending
 contact's save fails cleanly — never a silent truncation or
 corruption.  Set this to the deployment's real per-message cap
 (and no larger than the stream's `max_msg_size`).
-A value **<= 0** disables the guard.
+A value **<= 0** disables the guard.  Keep
+[json_max_bytes](#json_max_bytes-integer) at or above this value: a
+larger row is written, then refused on every read (a warning is logged
+at startup).
 
 
 *Default value is "1048576" (1 MiB, the
@@ -1684,6 +1694,67 @@ NATS `max_payload` default).*
 ```opensips title="Set max_value_size parameter"
 ...
 modparam("cachedb_nats", "max_value_size", 65536)
+...
+```
+
+
+#### json_max_depth (integer)
+
+
+Maximum nesting depth, counting the top-level object as 1, of a JSON
+document read from the bucket (usrloc rows and documents returned by
+CacheDB queries, and the
+[nats_reg_show](#cachedb_natsnats_reg_show) MI command).  A deeper
+document is refused before it is parsed: a query skips it and logs an
+error.  The JSON parser recurses once per level, so this bounds the
+stack a document written to the bucket can use.  The value must be
+between 1 and 1024; any other value is an error in the configuration,
+reported when it is read (`opensips -C` included), and OpenSIPS does
+not start.
+
+
+This limit applies to what *cachedb_nats* reads.  The
+[cachedb_nats_fts](../cachedb_nats_fts/README.md) module has its own
+[json_max_depth](../cachedb_nats_fts/README.md#json_max_depth-integer)
+for the documents it indexes.
+
+
+*Default value is "64".*
+
+
+```opensips title="Set json_max_depth parameter"
+...
+modparam("cachedb_nats", "json_max_depth", 16)
+...
+```
+
+
+#### json_max_bytes (integer)
+
+
+Maximum size, in bytes, of a JSON document read from the bucket (as
+for [json_max_depth](#json_max_depth-integer)).  A larger document is
+refused before it is parsed: a query skips it and logs an error.  The
+value must be at least 2 (the size of `{}`); a smaller value is an
+error in the configuration, reported when it is read (`opensips -C`
+included), and OpenSIPS does not start.  Keep it at or above
+[max_value_size](#max_value_size-integer); otherwise a warning is
+logged at startup.
+
+
+This limit applies to what *cachedb_nats* reads.  The
+[cachedb_nats_fts](../cachedb_nats_fts/README.md) module has its own
+[json_max_bytes](../cachedb_nats_fts/README.md#json_max_bytes-integer)
+for the documents it indexes.
+
+
+*Default value is "1048576" (1 MiB, the NATS `max_payload`
+default).*
+
+
+```opensips title="Set json_max_bytes parameter"
+...
+modparam("cachedb_nats", "json_max_bytes", 2097152)
 ...
 ```
 
