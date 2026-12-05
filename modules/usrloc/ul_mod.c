@@ -193,6 +193,7 @@ int latency_event_min_us;
  */
 static const cmd_export_t cmds[] = {
 	{"ul_bind_usrloc", (cmd_function)bind_usrloc, {{0,0,0}},0},
+	{"ul_put_ucontact_keys", (cmd_function)put_ucontact_keys, {{0,0,0}},0},
         {"ul_add_key", (cmd_function)w_add_key, {
                 {CMD_PARAM_STR|CMD_PARAM_STATIC, domain_fixup, 0},
                 {CMD_PARAM_STR, 0, 0},

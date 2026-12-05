@@ -40,6 +40,7 @@ enum ipsec_state {
 	IPSEC_STATE_TMP,
 	IPSEC_STATE_OK,
 	IPSEC_STATE_INVALID,
+	IPSEC_STATE_DETACHED, /* no contacts; an existing owner may reattach */
 };
 
 #define ipsec_socket mnl_socket
@@ -70,6 +71,10 @@ struct ipsec_ctx {
 	enum ipsec_state state;
 	struct list_head list;
 	int ref;
+	unsigned int sa_mask, policy_mask;
+	unsigned int uncertain_mask; /* sent but no conclusive kernel ACK */
+	struct list_head cleanup_list;
+	unsigned int contacts; /* each usrloc attachment owns one reference */
 };
 
 #define IPSEC_CTX_REF_COUNT_UNSAFE(_ctx, _c) \
@@ -108,7 +113,7 @@ struct ipsec_socket *ipsec_sock_new(void);
 void ipsec_sock_close(struct ipsec_socket *sock);
 int ipsec_sa_add(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 		enum ipsec_dir dir, int client);
-void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
+int ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 		enum ipsec_dir dir, int client);
 int ipsec_sa_add_all(struct ipsec_socket *sock, struct ipsec_ctx *ctx);
 void ipsec_sa_rm_all(struct ipsec_socket *sock, struct ipsec_ctx *ctx);
@@ -117,18 +122,20 @@ void ipsec_sa_rm_all(struct ipsec_socket *sock, struct ipsec_ctx *ctx);
 struct ipsec_ctx *ipsec_ctx_new(sec_agree_body_t *sa, struct ip_addr *ip,
 		struct socket_info *ss, struct socket_info *sc, str *ck, str *ik,
 		unsigned int spi_pc, unsigned int spi_ps);
-/* unlinks the ctx of the UE client port from the user, dropping the
- * reference of the user's list; returns 0 if the user has none */
-int ipsec_ctx_unlink(struct ipsec_user *user, unsigned short port);
+/* All find/get-by-user helpers return an owned reference. */
+struct ipsec_ctx *ipsec_ctx_find_spi(struct ipsec_user *user,
+		unsigned int spi_c, unsigned int spi_s);
 void ipsec_ctx_push(struct ipsec_ctx *ctx);
 struct ipsec_ctx *ipsec_ctx_get(void);
-void ipsec_ctx_push_user(struct ipsec_user *user, struct ipsec_ctx *ctx, enum ipsec_state state);
-void ipsec_ctx_push_tmp_user(struct ipsec_user *user, struct ipsec_ctx *ctx);
+int ipsec_ctx_push_user(struct ipsec_user *user, struct ipsec_ctx *ctx, enum ipsec_state state);
+/* Caller owns a reference. publish runs under lifecycle locks and must leave
+ * its data unchanged on failure; it must not re-enter the context API. */
+int ipsec_ctx_bind(struct ipsec_ctx *ctx,
+		int (*publish)(struct ipsec_ctx *, void *), void *param);
+void ipsec_ctx_unbind(struct ipsec_ctx *ctx);
 void ipsec_ctx_release_tmp_user(struct ipsec_user *user);
-void ipsec_ctx_release_user(struct ipsec_ctx *ctx);
 void ipsec_ctx_release(struct ipsec_ctx *ctx);
 int ipsec_ctx_release_unsafe(struct ipsec_ctx *ctx);
-void ipsec_ctx_remove_tmp(struct ipsec_ctx *ctx);
 void ipsec_ctx_extend_tmp(struct ipsec_ctx *ctx);
 
 #endif /* _IPSEC_H_ */
