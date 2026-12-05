@@ -483,11 +483,13 @@ int hg_arena_reclaim_locked(struct hg_block *hb, unsigned long bytes)
 }
 
 /* carve a new chunk for class @c; hb->lock held, may be dropped and re-taken.
- * Every cell's class byte is stamped here, before the chunk is reachable */
+ * Every cell's class byte is stamped here, with the lock let go, before the
+ * chunk is reachable */
 static int carve_chunk(struct hg_block *hb, int c, struct hg_palloc *pl)
 {
 	struct hg_chunk *ch;
 	unsigned int size = chunk_size_for(hb, c), i;
+	enum hg_lock_reason r;
 	char *cells;
 	int ord;
 
@@ -544,6 +546,11 @@ static int carve_chunk(struct hg_block *hb, int c, struct hg_palloc *pl)
 	}
 	memset(ch->gfree, 0, sizeof ch->gfree);
 
+	/* the block is this thread's until it is linked below: the headers
+	 * are stamped with the lock let go, as a fresh block's pages may
+	 * fault on the first touch */
+	r = (enum hg_lock_reason)hb->lk_cur;
+	hg_lock_leave(hb);
 	cells = (char *)ch + sizeof(struct hg_chunk);
 	for (i = 0; i < ch->cells; i++) {
 		struct hg_cell_hdr *h =
@@ -562,6 +569,7 @@ static int carve_chunk(struct hg_block *hb, int c, struct hg_palloc *pl)
 #endif
 		hg_san_take(hb, h, cell_sizes[c] - HG_CELL_HDR);
 	}
+	hg_lock_enter(hb, r);
 
 	ch->next = hb->chunks;
 	ch->prev = NULL;
