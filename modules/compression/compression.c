@@ -166,7 +166,7 @@ static const cmd_export_t cmds[]={
 		{CMD_PARAM_STR|CMD_PARAM_OPT|CMD_PARAM_FIX_NULL,
 			 fixup_mc_compact_flags, 0},
 		{0, 0, 0}},
-		REQUEST_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
+		REQUEST_ROUTE|BRANCH_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
 	{"mc_compress",	  (cmd_function)mc_compress, {
 		{CMD_PARAM_INT|CMD_PARAM_OPT, 0, 0},
 		{CMD_PARAM_STR, fixup_compression_flags,
@@ -174,7 +174,7 @@ static const cmd_export_t cmds[]={
 		{CMD_PARAM_STR|CMD_PARAM_OPT,
 			fixup_whitelist_compress, fixup_whitelist_free},
 		{0, 0, 0}},
-		REQUEST_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
+		REQUEST_ROUTE|BRANCH_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
 	{"mc_decompress",	(cmd_function)mc_decompress, {
 		{0, 0, 0}},
 		REQUEST_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
@@ -529,10 +529,11 @@ static int mc_is_in_whitelist(struct hdr_field* hf, mc_whitelist_p wh_list)
 {
 	if (!wh_list)
 		return 0;
-	if (hf->type != HDR_OTHER_T) {
-		return ((1 << (hf->type%MC_BYTE_SIZE))&
-			(wh_list->hdr_mask[hf->type/MC_BYTE_SIZE]));
-	} else {
+	/* The HDR_OTHER_T bit matches all custom headers for "*". */
+	if (wh_list->hdr_mask[hf->type/MC_BYTE_SIZE] &
+			(1 << (hf->type%MC_BYTE_SIZE)))
+		return 1;
+	if (hf->type == HDR_OTHER_T) {
 		mc_other_hdr_lst_p other_hdr = wh_list->other_hdr;
 
 		for ( ; other_hdr; other_hdr=other_hdr->next) {
@@ -566,8 +567,9 @@ static int append_hf2lst(struct hdr_field** lst, struct hdr_field* hf,
 		/* OTHER hdr type */
 		while (temp) {
 			/* Header already exists */
-			if (!strncasecmp(temp->name.s, hf->name.s,
-							temp->name.len)) {
+			if (temp->name.len == hf->name.len &&
+					!strncasecmp(temp->name.s, hf->name.s,
+						hf->name.len)) {
 				while (temp->sibling)
 					temp = temp->sibling;
 
@@ -1053,8 +1055,6 @@ static int mc_compress(struct sip_msg* msg, int *algo_p, int *flags_p,
 	if (wh_list)
 		wh_list = mc_dup_whitelist(wh_list);
 
-	/* Simulate a whitelist which will contain only the Content-Length
-		header in case BODY_COMP_FLG is set */
 	if (flags&HDR_COMP_FLG && wh_list) {
 		/* Remove mandatory headers if they have been set */
 		for (index=0; index < veclen(mnd_hdrs, int); index++) {
@@ -1066,15 +1066,18 @@ static int mc_compress(struct sip_msg* msg, int *algo_p, int *flags_p,
 		}
 	}
 
-
-	/* Content Length must be encoded if asked for body to be encoded*/
 	if (flags&BODY_COMP_FLG) {
+		/* Body compression replaces the original Content-Length on the wire. */
 		if (!wh_list && parse_whitelist(NULL, &wh_list, NULL) < 0) {
 			LM_ERR("could not allocate new list!\n");
 			goto end;
 		}
 		wh_list->hdr_mask[HDR_CONTENTLENGTH_T/MC_BYTE_SIZE] |=
 					1 << (HDR_CONTENTLENGTH_T%MC_BYTE_SIZE);
+	} else if (wh_list) {
+		/* Keep Content-Length alongside the uncompressed body. */
+		wh_list->hdr_mask[HDR_CONTENTLENGTH_T/MC_BYTE_SIZE] &=
+					~(1 << (HDR_CONTENTLENGTH_T%MC_BYTE_SIZE));
 	}
 
 	args=pkg_malloc(sizeof(struct mc_comp_args));

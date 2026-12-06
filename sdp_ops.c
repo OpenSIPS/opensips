@@ -551,14 +551,135 @@ static inline int sdp_ops_find_line(struct sip_msg *msg, struct sdp_body_part_op
 }
 
 
+static int sdp_ops_find_token(str *line, int idx, str *pfx, str *tok)
+{
+	char *p, *lim, *start;
+
+	if (idx < 0 || line->len <= 0 || pfx->len < 0)
+		return -1;
+
+	p = line->s;
+	lim = line->s + line->len;
+	while (p < lim) {
+		while (p < lim && is_ws(*p))
+			p++;
+		if (p == lim)
+			break;
+
+		start = p;
+		while (p < lim && !is_ws(*p))
+			p++;
+		if (pfx->len && (pfx->len > p - start ||
+				strncasecmp(pfx->s, start, pfx->len)))
+			continue;
+
+		if (idx > 0) {
+			idx--;
+			continue;
+		}
+
+		tok->s = start;
+		tok->len = p - start;
+		return 0;
+	}
+
+	return -1;
+}
+
+
+static int sdp_ops_set_token(struct sdp_body_part_ops *ops, int line_idx,
+		int tok_idx, str *pfx, str *val)
+{
+	str line, token, new_line, new_tok = STR_NULL;
+	char *p, *del_start, *del_end;
+
+	if (line_idx < 0 || line_idx >= ops->lines_sz) {
+		LM_ERR("index out of bounds (editing SDP line %d, have %d lines)\n",
+		        line_idx, ops->lines_sz);
+		return -1;
+	}
+
+	line = ops->lines[line_idx].line;
+	if (sdp_ops_find_token(&line, tok_idx, pfx, &token) != 0) {
+		LM_ERR("no token %d (prefix: '%.*s') in SDP line '%.*s'\n",
+		        tok_idx, pfx->len, pfx->s, line.len, line.s);
+		return -1;
+	}
+
+	del_start = token.s;
+	del_end = token.s + token.len;
+
+	if (val) {
+		del_start += pfx->len;
+
+		new_tok = *val;
+
+		if (new_tok.len > 0 && (new_tok.s[new_tok.len-1] == '\n'
+		|| new_tok.s[new_tok.len-1] == '\r')) {
+			new_tok.len--;
+			if (new_tok.len > 0 && new_tok.s[new_tok.len] == '\n'
+			&& new_tok.s[new_tok.len-1] == '\r')
+				new_tok.len--;
+		}
+
+		if (new_tok.len && (memchr(new_tok.s, '\n', new_tok.len) ||
+				memchr(new_tok.s, '\r', new_tok.len))) {
+			LM_ERR("refusing to set an SDP token to a value holding an EOL\n");
+			return -1;
+		}
+	} else {
+		while (del_start > line.s && is_ws(del_start[-1]))
+			del_start--;
+		if (del_start == line.s)
+			while (del_end < line.s + line.len && is_ws(*del_end))
+				del_end++;
+	}
+
+	new_line.len = (del_start - line.s) + new_tok.len
+	                + (line.s + line.len - del_end);
+
+	if (new_line.len == 0) {
+		if (ops->lines[line_idx].newbuf)
+			pkg_free(ops->lines[line_idx].line.s);
+
+		memmove(&ops->lines[line_idx], &ops->lines[line_idx+1],
+		        (ops->lines_sz-line_idx-1)*sizeof *ops->lines);
+		ops->lines[line_idx].have_gap = 1;
+		ops->lines_sz--;
+		return 0;
+	}
+
+	new_line.s = pkg_malloc(new_line.len);
+	if (!new_line.s) {
+		LM_ERR("oom\n");
+		return -1;
+	}
+
+	p = new_line.s;
+	memcpy(p, line.s, del_start - line.s);
+	p += del_start - line.s;
+	if (new_tok.len) {
+		memcpy(p, new_tok.s, new_tok.len);
+		p += new_tok.len;
+	}
+	memcpy(p, del_end, line.s + line.len - del_end);
+
+	if (ops->lines[line_idx].newbuf)
+		pkg_free(ops->lines[line_idx].line.s);
+
+	ops->lines[line_idx].line = new_line;
+	ops->lines[line_idx].newbuf = 1;
+	return 0;
+}
+
+
 int pv_get_sdp_line(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 {
 	struct sdp_pv_param *pvp = (struct sdp_pv_param *)param->pvn.u.dname;
 	struct sdp_body_part_ops *ops;
 	struct sip_msg_body *sbody;
 	struct body_part *body_part;
-	str body, line = STR_NULL, pfx, token = STR_NULL;
-	char *p, *lim, *start;
+	str body, line = STR_NULL, token = STR_NULL;
 	int idx;
 
 	if (!msg || !res)
@@ -606,42 +727,8 @@ int pv_get_sdp_line(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	if (!pvp->match_token.prefix.s)
 		return pv_get_strval(msg, param, res, &line);
 
-	idx = IDX(msg, &pvp->match_token.idx);
-	pfx = pvp->match_token.prefix;
-	start = line.s;
-	lim = line.s + line.len;
-	while (start < lim && is_ws(*start))
-		start++;
-
-	for (p = start; p <= lim; p++) {
-		if (p < lim && !is_ws(*p))
-			continue;
-
-		/* have prefix and doesn't match current token => skip token */
-		if (pfx.len && (pfx.len > (p-start) || strncasecmp(pfx.s, start, pfx.len))) {
-			while (p < lim && is_ws(*p))
-				p++;
-			start = p;
-			continue;
-		}
-
-		if (idx > 0) {
-			idx--;
-			start = p;
-			while (start < lim && is_ws(*start))
-				start++;
-			if (start >= lim)
-				break;
-			p = start - 1;
-			continue;
-		}
-
-		token.s = start;
-		token.len = p - start;
-		break;
-	}
-
-	if (!token.s)
+	if (sdp_ops_find_token(&line, IDX(msg, &pvp->match_token.idx),
+	                       &pvp->match_token.prefix, &token) != 0)
 		return pv_get_null(msg, param, res);
 
 	return pv_get_strval(msg, param, res, &token);
@@ -783,7 +870,16 @@ int pv_set_sdp_line(struct sip_msg *msg, pv_param_t *param,
 	goto out_success;
 
 handle_token_edit:
-	
+	if (insert) {
+		LM_ERR("[insert] and [insertAfter] only apply to whole SDP lines, "
+		        "not to tokens\n");
+		return -1;
+	}
+
+	if (sdp_ops_set_token(ops, idx, IDX(msg, &pvp->match_token.idx),
+	                      &pvp->match_token.prefix, val ? &val->rs : NULL) != 0)
+		return -1;
+
 out_success:
 	ops->flags |= SDP_OPS_FL_DIRTY;
 	return 0;
@@ -855,8 +951,8 @@ int pv_parse_sdp_line_name(pv_spec_p sp, const str *_in)
 
 				p = q_memchr(p, '/', in.s + in.len - p);
 				if (!p) {
-					matches[midx++]->prefix = tok;
-					break;
+					matches[midx]->prefix = tok;
+					goto parsed;
 				}
 			} else {
 				p = in.s + i;
@@ -868,13 +964,15 @@ int pv_parse_sdp_line_name(pv_spec_p sp, const str *_in)
 			tok.s = in.s + i+1;
 		}
 
-		if ((i+1) == in.len) {
-			tok.len = i+1 - (tok.s - in.s);
-			trim_leading(&tok);
-			matches[midx++]->prefix = tok;
-		}
+	}
+	/* Unescaping can shorten the input on the last iteration. */
+	if (matches[midx]) {
+		tok.len = in.s + in.len - tok.s;
+		trim_leading(&tok);
+		matches[midx]->prefix = tok;
 	}
 
+parsed:
 	LM_DBG("parse sdp.line name: '%.*s', c1: '%.*s/%p'[%s], c2: '%.*s/%p'[%s], c3: '%.*s/%p'[%s]\n",
 	        in.len, in.s,
 			param->match_stream.prefix.len, param->match_stream.prefix.s, param->match_stream.prefix.s, IDX_STR(&param->match_stream.idx),
@@ -955,8 +1053,8 @@ int pv_parse_sdp_stream_name(pv_spec_p sp, const str *_in)
 
 				p = q_memchr(p, '/', in.s + in.len - p);
 				if (!p) {
-					matches[midx++]->prefix = tok;
-					break;
+					matches[midx]->prefix = tok;
+					goto parsed;
 				}
 			} else {
 				p = in.s + i;
@@ -968,13 +1066,14 @@ int pv_parse_sdp_stream_name(pv_spec_p sp, const str *_in)
 			tok.s = in.s + i+1;
 		}
 
-		if ((i+1) == in.len) {
-			tok.len = i+1 - (tok.s - in.s);
-			trim_leading(&tok);
-			matches[midx++]->prefix = tok;
-		}
+	}
+	if (matches[midx]) {
+		tok.len = in.s + in.len - tok.s;
+		trim_leading(&tok);
+		matches[midx]->prefix = tok;
 	}
 
+parsed:
 	LM_DBG("parse sdp.stream name: '%.*s',"
 	            " c1: '%.*s/%p'[%s], c2: '%.*s/%p'[%s], c3: '%.*s/%p'[%s]\n",
 	        in.len, in.s,
@@ -999,8 +1098,7 @@ int pv_get_sdp_stream(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	struct sdp_body_part_ops *ops;
 	struct sip_msg_body *sbody;
 	struct body_part *body_part;
-	str body, line = STR_NULL, pfx, token = STR_NULL;
-	char *p, *lim, *start;
+	str body, line = STR_NULL, token = STR_NULL;
 	int idx;
 
 	if (!msg || !res)
@@ -1049,42 +1147,8 @@ int pv_get_sdp_stream(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	if (!pvp->match_token.prefix.s)
 		return pv_get_strval(msg, param, res, &line);
 
-	idx = IDX(msg, &pvp->match_token.idx);
-	pfx = pvp->match_token.prefix;
-	start = line.s;
-	lim = line.s + line.len;
-	while (start < lim && is_ws(*start))
-		start++;
-
-	for (p = start; p <= lim; p++) {
-		if (p < lim && !is_ws(*p))
-			continue;
-
-		/* have prefix and doesn't match current token => skip token */
-		if (pfx.len && (pfx.len > (p-start) || strncasecmp(pfx.s, start, pfx.len))) {
-			while (p < lim && is_ws(*p))
-				p++;
-			start = p;
-			continue;
-		}
-
-		if (idx > 0) {
-			idx--;
-			start = p;
-			while (start < lim && is_ws(*start))
-				start++;
-			if (start >= lim)
-				break;
-			p = start - 1;
-			continue;
-		}
-
-		token.s = start;
-		token.len = p - start;
-		break;
-	}
-
-	if (!token.s)
+	if (sdp_ops_find_token(&line, IDX(msg, &pvp->match_token.idx),
+	                       &pvp->match_token.prefix, &token) != 0)
 		return pv_get_null(msg, param, res);
 
 	return pv_get_strval(msg, param, res, &token);
@@ -1228,7 +1292,16 @@ int pv_set_sdp_stream(struct sip_msg *msg, pv_param_t *param,
 	goto out_success;
 
 handle_token_edit:
-	
+	if (insert) {
+		LM_ERR("[insert] and [insertAfter] only apply to whole SDP lines, "
+		        "not to tokens\n");
+		return -1;
+	}
+
+	if (sdp_ops_set_token(ops, idx, IDX(msg, &pvp->match_token.idx),
+	                      &pvp->match_token.prefix, val ? &val->rs : NULL) != 0)
+		return -1;
+
 out_success:
 	ops->flags |= SDP_OPS_FL_DIRTY;
 	return 0;
@@ -1295,8 +1368,7 @@ int pv_get_sdp_session(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	struct sdp_body_part_ops *ops;
 	struct sip_msg_body *sbody;
 	struct body_part *body_part;
-	str body, line = STR_NULL, pfx, token = STR_NULL;
-	char *p, *lim, *start;
+	str body, line = STR_NULL, token = STR_NULL;
 	int idx;
 
 	if (!msg || !res)
@@ -1344,42 +1416,8 @@ int pv_get_sdp_session(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	if (!pvp->match_token.prefix.s)
 		return pv_get_strval(msg, param, res, &line);
 
-	idx = IDX(msg, &pvp->match_token.idx);
-	pfx = pvp->match_token.prefix;
-	start = line.s;
-	lim = line.s + line.len;
-	while (start < lim && is_ws(*start))
-		start++;
-
-	for (p = start; p <= lim; p++) {
-		if (p < lim && !is_ws(*p))
-			continue;
-
-		/* have prefix and doesn't match current token => skip token */
-		if (pfx.len && (pfx.len > (p-start) || strncasecmp(pfx.s, start, pfx.len))) {
-			while (p < lim && is_ws(*p))
-				p++;
-			start = p;
-			continue;
-		}
-
-		if (idx > 0) {
-			idx--;
-			start = p;
-			while (start < lim && is_ws(*start))
-				start++;
-			if (start >= lim)
-				break;
-			p = start - 1;
-			continue;
-		}
-
-		token.s = start;
-		token.len = p - start;
-		break;
-	}
-
-	if (!token.s)
+	if (sdp_ops_find_token(&line, IDX(msg, &pvp->match_token.idx),
+	                       &pvp->match_token.prefix, &token) != 0)
 		return pv_get_null(msg, param, res);
 
 	return pv_get_strval(msg, param, res, &token);
@@ -1521,7 +1559,16 @@ int pv_set_sdp_session(struct sip_msg *msg, pv_param_t *param,
 	goto out_success;
 
 handle_token_edit:
-	
+	if (insert) {
+		LM_ERR("[insert] and [insertAfter] only apply to whole SDP lines, "
+		        "not to tokens\n");
+		return -1;
+	}
+
+	if (sdp_ops_set_token(ops, idx, IDX(msg, &pvp->match_token.idx),
+	                      &pvp->match_token.prefix, val ? &val->rs : NULL) != 0)
+		return -1;
+
 out_success:
 	ops->flags |= SDP_OPS_FL_DIRTY;
 	return 0;
@@ -1728,4 +1775,58 @@ void free_sdp_ops(struct sdp_body_part_ops *ops)
 	pkg_free(ops->sdp.s);
 	pkg_free(ops->rebuilt_sdp.s);
 	pkg_free(ops);
+}
+
+int replace_custom_sdp(struct sip_msg *msg, const str *body)
+{
+	struct sdp_body_part_ops *ops = msg->sdp_ops;
+	sdp_info_t parsed = {0};
+	str candidate = *body;
+	int ret;
+
+	if (!candidate.s || candidate.len <= 0)
+		return -1;
+
+	/* Validate the replacement before touching the current body or its cache. */
+	ret = parse_sdp_session(&candidate, 0, NULL, &parsed);
+	free_sdp_content(&parsed);
+	if (ret < 0)
+		return -1;
+
+	free_sip_body(msg->body);
+	msg->body = NULL;
+	free_sdp_ops_lines(ops);
+	pkg_free(ops->sdp.s);
+	pkg_free(ops->rebuilt_sdp.s);
+	ops->rebuilt_sdp = STR_NULL;
+	ops->sdp = *body;
+	ops->flags = 0;
+	return 0;
+}
+
+int clone_sdp_ops(struct sip_msg *msg, struct sdp_body_part_ops **clone)
+{
+	struct sdp_body_part_ops *ops;
+	str body;
+
+	*clone = NULL;
+	if (!have_sdp_ops(msg))
+		return 0;
+
+	if (sdp_get_custom_body(msg, &body) < 0)
+		return -1;
+	ops = mk_sdp_ops();
+	if (!ops)
+		return -1;
+
+	/* Start the branch with the effective SDP. Its lines can be parsed lazily. */
+	if (msg->sdp_ops->flags & SDP_OPS_FL_NULL) {
+		ops->flags = SDP_OPS_FL_NULL;
+	} else if (pkg_str_dup(&ops->sdp, &body) < 0) {
+		free_sdp_ops(ops);
+		return -1;
+	}
+
+	*clone = ops;
+	return 0;
 }

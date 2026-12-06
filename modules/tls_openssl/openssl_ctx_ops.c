@@ -35,17 +35,32 @@
 
 #include <openssl/ssl.h>
 #include <openssl/err.h>
+#include <string.h>
 
 #include "../../dprint.h"
+#include "openssl_api.h"
 
 void tls_print_errstack(void);
+int openssl_init_tls_dom(struct tls_domain *d, int init_flags);
+void openssl_destroy_tls_dom(struct tls_domain *tls_dom);
+int openssl_load_priv_key(struct tls_domain *tls_dom, int from_file);
 
 void tls_ctx_set_cert_store(void *ctx, void *src_ctx)
 {
 	X509_STORE *store;
 
-	if ((store = SSL_CTX_get_cert_store(src_ctx)))
-		SSL_CTX_set_cert_store(ctx, store);
+	if (!(store = SSL_CTX_get_cert_store(src_ctx)))
+		return;
+
+	/* SSL_CTX_set_cert_store() takes over the caller's reference, but the
+	 * store still belongs to @src_ctx - share it instead of giving it away,
+	 * otherwise it gets freed along with @ctx */
+#if OPENSSL_VERSION_NUMBER < 0x10100000L
+	CRYPTO_add(&store->references, 1, CRYPTO_LOCK_X509_STORE);
+#else
+	X509_STORE_up_ref(store);
+#endif
+	SSL_CTX_set_cert_store(ctx, store);
 }
 
 int tls_ctx_set_cert_chain(void *ctx, void *src_ctx)
@@ -66,8 +81,26 @@ int tls_ctx_set_cert_chain(void *ctx, void *src_ctx)
 		LM_ERR("Failed to get certificate chain from context\n");
 		return -1;
 	}
-	if (sk && SSL_CTX_set0_chain(ctx, sk) != 1) {
+	/* the chain is still owned by @src_ctx, so take our own references */
+	if (sk && SSL_CTX_set1_chain(ctx, sk) != 1) {
 		LM_ERR("Failed to set certificate chain in context\n");
+		return -1;
+	}
+
+	return 0;
+}
+
+int tls_ctx_set_pkey(void *ctx, void *src_ctx)
+{
+	EVP_PKEY *pkey;
+
+	pkey = SSL_CTX_get0_privatekey(src_ctx);
+	if (!pkey)
+		return 0;
+
+	if (SSL_CTX_use_PrivateKey(ctx, pkey) != 1) {
+		tls_print_errstack();
+		LM_ERR("Failed to load private key\n");
 		return -1;
 	}
 
@@ -84,4 +117,36 @@ int tls_ctx_set_pkey_file(void *ctx, char *pkey_file)
 	}
 
 	return 0;
+}
+
+void *tls_ctx_new(struct tls_domain *tls_dom)
+{
+	struct tls_domain local_dom;
+
+	if (!tls_dom) {
+		LM_ERR("invalid TLS domain\n");
+		return NULL;
+	}
+
+	local_dom = *tls_dom;
+	local_dom.ctx = NULL;
+
+	if (openssl_init_tls_dom(&local_dom, 0) < 0)
+		goto error;
+
+	if (local_dom.pkey.s && openssl_load_priv_key(&local_dom, 0) < 0)
+		goto error;
+
+	return local_dom.ctx;
+
+error:
+	if (local_dom.ctx)
+		openssl_destroy_tls_dom(&local_dom);
+	return NULL;
+}
+
+void tls_ctx_free(void *ctx)
+{
+	if (ctx)
+		SSL_CTX_free(ctx);
 }

@@ -35,88 +35,7 @@
 
 #define VERIFY_DEPTH_S 3
 
-struct {
-	char *name;
-	enum tls_method method;
-} ssl_versions_struct[SSL_VERSIONS_SIZE] = {
-	{ "SSLv23",  TLS_USE_SSLv23  },
-	{ "TLSv1",   TLS_USE_TLSv1   },
-	{ "TLSv1_2", TLS_USE_TLSv1_2 },
-	{ "TLSv1_3", TLS_USE_TLSv1_3 },
-};
-
 tls_sni_cb_f mod_sni_cb;
-
-enum tls_method get_ssl_min_method(void)
-{
-	return ssl_versions_struct[1].method;  // skip SSLv23
-}
-
-enum tls_method get_ssl_max_method(void)
-{
-	return ssl_versions_struct[SSL_VERSIONS_SIZE-1].method;
-}
-
-int parse_ssl_method(str *name)
-{
-	int i;
-
-	for (i = 0; i < SSL_VERSIONS_SIZE; i++)
-		if (!strncasecmp(ssl_versions_struct[i].name, name->s, name->len))
-			return ssl_versions_struct[i].method;
-
-	return -1;
-}
-
-int tls_get_method(str *method_str,
-	enum tls_method *method, enum tls_method *method_max)
-{
-	str val = *method_str;
-	str val_max;
-	int m;
-	char *s;
-
-	/* search for a '-' to denote an interval */
-	s = q_memchr(val.s, '-', val.len);
-	if (s) {
-		val_max.s = s + 1;
-		val_max.len = val.len - (s - val.s) - 1;
-		val.len = s - val.s;
-		trim(&val_max);
-	}
-	trim(&val);
-	if (val.len == 0)
-		m = get_ssl_min_method();
-	else
-		m = parse_ssl_method(&val);
-	if (m < 0) {
-		LM_ERR("unsupported method [%s]\n",val.s);
-		return -1;
-	}
-
-	*method = m;
-
-	if (s) {
-		if (m == TLS_USE_SSLv23)
-			LM_WARN("Using SSLv23 as the lower value for the method range makes no sense\n");
-
-		if (val_max.len == 0)
-			m = get_ssl_max_method();
-		else
-			m = parse_ssl_method(&val_max);
-		if (m < 0) {
-			LM_ERR("unsupported method [%s]\n",val_max.s);
-			return -1;
-		}
-
-		if (m == TLS_USE_SSLv23)
-			LM_WARN("Using SSLv23 as the higher value for the method range makes no sense\n");
-	}
-
-	*method_max = m;
-
-	return 0;
-}
 
 static int get_wolfssl_verify_mode(struct tls_domain *d)
 {
@@ -479,9 +398,12 @@ int _wolfssl_init_tls_dom(struct tls_domain *d, int init_flags)
 	int verify_mode = 0;
 	int ret = -1;
 
-	if (d->method_str.s && tls_get_method(&d->method_str, &d->method,
-		&d->method_max) < 0)
+	if (d->method < TLS_USE_SSLv23 || d->method_max < TLS_USE_SSLv23 ||
+		d->method > TLS_USE_TLSv1_3 || d->method_max > TLS_USE_TLSv1_3) {
+		LM_ERR("unsupported TLS method range for domain '%.*s'\n",
+				d->name.len, ZSW(d->name.s));
 		return -1;
+	}
 
 	d->ctx = wolfSSL_CTX_new(wolfSSLv23_method());
 	if (!d->ctx) {

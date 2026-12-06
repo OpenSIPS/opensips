@@ -148,7 +148,7 @@ int rmq_error(char const *context, amqp_rpc_reply_t x)
 					break;
 				case AMQP_CHANNEL_CLOSE_METHOD:
 						mchan = (amqp_channel_close_t *)x.reply.decoded;
-					LM_ERR("%s: server channel error %d, message: %.*s",
+						LM_ERR("%s: server channel error %d, message: %.*s",
 							context, mchan->reply_code,
 							(int)mchan->reply_text.len,
 							(char *)mchan->reply_text.bytes);
@@ -208,36 +208,40 @@ int rmq_server_reconnect(rmq_connection_t *conn, char *address, int port, int ma
 				return -1;
 			}
 
-			if (amqp_ssl_socket_set_key(amqp_sock, conn->tls_dom->cert.s,
-				conn->tls_dom->pkey.s) != AMQP_STATUS_OK) {
-				LM_ERR("Failed to set certificate and private key\n");
-				lock_release(ssl_lock);
-				return -1;
+			if (conn->tls_dom->cert.s || conn->tls_dom->pkey.s) {
+				if (!conn->tls_dom->cert.s || !conn->tls_dom->pkey.s ||
+						amqp_ssl_socket_set_key(amqp_sock, conn->tls_dom->cert.s,
+						conn->tls_dom->pkey.s) != AMQP_STATUS_OK) {
+					LM_ERR("Failed to set certificate and private key\n");
+					lock_release(ssl_lock);
+					return -1;
+				}
 			}
 			lock_release(ssl_lock);
 			#else
-			/* point the CA, cert and key from librabbitmq's SSL_CTX to
-			 * the info loaded through the tls_mgm's SSL_CTX, in order to
-			 * prevent openssl multiprocess issues */
-			void *ssl_ctx;
-			ssl_ctx = amqp_ssl_socket_get_context(amqp_sock);
+			void *tls_ctx, *amqp_ctx;
 
-			/* set CA in AMQP's SSL_CTX  */
-			openssl_api.ctx_set_cert_store(ssl_ctx,
-				((void**)conn->tls_dom->ctx)[process_no]);
+			tls_ctx = openssl_api.ctx_new(conn->tls_dom);
+			if (!tls_ctx) {
+				LM_ERR("Failed to create TLS context\n");
+				return -1;
+			}
 
-			/* set certificate in AMQP's SSL_CTX */
-			if (openssl_api.ctx_set_cert_chain(ssl_ctx,
-				((void**)conn->tls_dom->ctx)[process_no]) < 0) {
+			amqp_ctx = amqp_ssl_socket_get_context(amqp_sock);
+			openssl_api.ctx_set_cert_store(amqp_ctx, tls_ctx);
+			if (conn->tls_dom->cert.s &&
+					openssl_api.ctx_set_cert_chain(amqp_ctx, tls_ctx) < 0) {
 				LM_ERR("Failed to set certificate\n");
+				openssl_api.ctx_free(tls_ctx);
 				return -1;
 			}
-
-			/* set private key in AMQP's SSL_CTX */
-			if (openssl_api.ctx_set_pkey_file(ssl_ctx, conn->tls_dom->pkey.s) < 0) {
+			if (conn->tls_dom->pkey.s &&
+					openssl_api.ctx_set_pkey(amqp_ctx, tls_ctx) < 0) {
 				LM_ERR("Failed to set private key\n");
+				openssl_api.ctx_free(tls_ctx);
 				return -1;
 			}
+			openssl_api.ctx_free(tls_ctx);
 			#endif
 
 			#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 8, 0, 0)
@@ -258,9 +262,14 @@ int rmq_server_reconnect(rmq_connection_t *conn, char *address, int port, int ma
 				case TLS_USE_TLSv1_2:
 					method_min = AMQP_TLSv1_2;
 					break;
+				#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 12, 0, 0)
+				case TLS_USE_TLSv1_3:
+					method_min = AMQP_TLSv1_3;
+					break;
+				#endif
 				default:
 					LM_NOTICE("Unsupported TLS minimum method for AMQP, using TLSv1\n");
-					method_min = AMQP_TLSv1;
+					method_min = AMQP_TLSvLATEST;
 				}
 			} else {
 				LM_DBG("Minimum TLS method unspecified, using TLSv1\n");
@@ -275,20 +284,25 @@ int rmq_server_reconnect(rmq_connection_t *conn, char *address, int port, int ma
 				case TLS_USE_TLSv1_2:
 					method_max = AMQP_TLSv1_2;
 					break;
+				#if AMQP_VERSION >= AMQP_VERSION_CODE(0, 12, 0, 0)
+				case TLS_USE_TLSv1_3:
+					method_max = AMQP_TLSv1_3;
+					break;
+				#endif
 				default:
 					LM_NOTICE("Unsupported TLS maximum method for AMQP, using latest"
 						" supported by librabbitmq\n");
 					method_max = AMQP_TLSvLATEST;
 				}
 			} else {
-				method_max = AMQP_TLSvLATEST;
 				LM_DBG("Maximum TLS method unspecified, using latest supported by"
 					" librabbitmq\n");
+				method_max = AMQP_TLSvLATEST;
 			}
 
 			if (amqp_ssl_socket_set_ssl_versions(amqp_sock, method_min, method_max) !=
 				AMQP_STATUS_OK) {
-				LM_ERR("Failed to set TLS method range\n");
+				LM_ERR("Failed to set TLS method range[%d-%d]\n", method_min, method_max);
 				return -1;
 			}
 			#endif
