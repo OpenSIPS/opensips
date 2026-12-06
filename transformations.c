@@ -469,6 +469,10 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 		case TR_S_DATE2UNIX:
 			if(!(val->flags&PV_VAL_STR))
 				goto error;
+			if(val->rs.len>TR_BUFFER_SIZE-1) {
+				LM_ERR("date2unix value larger than buffer\n");
+				goto error;
+			}
 
 			struct tm date_tm;
 
@@ -1090,6 +1094,12 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 
 			if (pv_printf_s(msg,el,&st) != 0) {
 				LM_ERR("Failed to print input \n");
+				pv_elem_free_all(el);
+				goto error;
+			}
+
+			if (st.len>TR_BUFFER_SIZE-1) {
+				LM_ERR("eval result larger than buffer\n");
 				pv_elem_free_all(el);
 				goto error;
 			}
