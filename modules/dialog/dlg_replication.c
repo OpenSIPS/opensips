@@ -821,7 +821,7 @@ malformed:
  */
 int dlg_replicated_cseq_updated(bin_packet_t *packet)
 {
-	str call_id, from_tag, to_tag, *ftag;
+	str call_id = str_init(""), from_tag, to_tag, *ftag;
 	unsigned int dir, dst_leg = -1;
 	unsigned int cseq;
 	struct dlg_cell *dlg;
@@ -891,7 +891,7 @@ malformed:
 
 int dlg_replicated_value(bin_packet_t *packet)
 {
-	str call_id, name;
+	str call_id = str_init(""), name;
 	struct dlg_cell *dlg;
 	unsigned int h_id, inst;
 	unsigned int h_entry;
@@ -957,7 +957,7 @@ int dlg_replicated_value(bin_packet_t *packet)
 
 	return 0;
 malformed:
-	LM_ERR("malformed cseq update packet for %.*s\n", call_id.len, call_id.s);
+	LM_ERR("malformed value packet for %.*s\n", call_id.len, call_id.s);
 	return -1;
 }
 #undef DLG_BIN_POP
