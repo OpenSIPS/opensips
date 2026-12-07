@@ -108,6 +108,13 @@ static int nats_msg_id_param(modparam_t type, void *val);
 static nats_msg_id_rule msg_id_rules[NATS_MSG_ID_MAX_RULES];
 static int msg_id_rule_cnt = 0;
 
+/* core_subjects modparam: subject prefixes always published as core NATS
+ * (never JetStream, never resent), whatever the jetstream value. */
+#define NATS_MAX_CORE_SUBJECTS 32
+static int nats_core_subjects_param(modparam_t type, void *val);
+static str core_subjects[NATS_MAX_CORE_SUBJECTS];
+static int core_subject_cnt = 0;
+
 /* module parameters (non-static, accessed by nats_stats.c) */
 char *nats_url = NULL;   /* unset: NATS_DEFAULT_URL, unless another
                           * NATS module configures servers */
@@ -165,6 +172,8 @@ static const param_export_t mod_params[] = {
 	 * pool's ack handler reads the two ints; nats_js_retry.h). */
 	{"msg_id",              STR_PARAM|USE_FUNC_PARAM,
 	      (void *)nats_msg_id_param},
+	{"core_subjects",       STR_PARAM|USE_FUNC_PARAM,
+	      (void *)nats_core_subjects_param},
 	{"js_ack_timeout_ms",   INT_PARAM|USE_FUNC_PARAM, (void *)nats_alias_js_ack_timeout_ms},
 	{"js_publish_retries",  INT_PARAM|USE_FUNC_PARAM, (void *)nats_alias_js_publish_retries},
 	/* Credentials of the shared connection (ONE pool value each; see
@@ -356,6 +365,8 @@ static const evi_export_t trans_export_nats = {
  */
 static int mod_init(void)
 {
+	int i;
+
 	LM_NOTICE("initializing event_nats module ...\n");
 
 	if (nats_bind_api("event_nats") < 0)
@@ -386,6 +397,14 @@ static int mod_init(void)
 			(long)(nats_pool_js_publish_retries + 1) *
 			nats_pool_js_ack_timeout_ms,
 			NATS_JS_DEFAULT_DUPLICATE_WINDOW_MS);
+	for (i = 0; i < core_subject_cnt; i++)
+		if (nats_validate_publish_subject(core_subjects[i].s,
+		    core_subjects[i].len) < 0) {
+			LM_ERR("core_subjects: '%.*s' is not a subject prefix (no "
+				"wildcards, no empty tokens)\n",
+				core_subjects[i].len, core_subjects[i].s);
+			return -1;
+		}
 	if (msg_id_rule_cnt > 0 && !nats_jetstream)
 		LM_WARN("msg_id is set but jetstream=0: message ids are only "
 			"sent with JetStream publishes\n");
@@ -567,6 +586,67 @@ static evi_reply_sock *nats_evi_parse(str socket)
  * path; a longer subject is rejected rather than truncated. */
 #define NATS_MAX_SUBJECT_LEN  512
 
+/* Whether @subj is one of the core_subjects: equal to an entry or below
+ * it (the entry followed by a dot). */
+static int nats_subject_is_core(const char *subj, int len)
+{
+	int i;
+
+	for (i = 0; i < core_subject_cnt; i++)
+		if (len >= core_subjects[i].len &&
+		    memcmp(subj, core_subjects[i].s, core_subjects[i].len) == 0 &&
+		    (len == core_subjects[i].len ||
+		     subj[core_subjects[i].len] == '.'))
+			return 1;
+	return 0;
+}
+
+/* core_subjects modparam: a comma-separated list of subject prefixes;
+ * may be set more than once. */
+static int nats_core_subjects_param(modparam_t type, void *val)
+{
+	const char *p = (const char *)val, *e;
+	str *c;
+
+	if (!p) {
+		LM_ERR("core_subjects: empty value\n");
+		return -1;
+	}
+	while (*p) {
+		while (*p == ' ' || *p == '\t' || *p == ',')
+			p++;
+		if (!*p)
+			break;
+		for (e = p; *e && *e != ','; e++)
+			;
+		while (e > p && (e[-1] == ' ' || e[-1] == '\t'))
+			e--;
+		if (core_subject_cnt >= NATS_MAX_CORE_SUBJECTS) {
+			LM_ERR("core_subjects: at most %d entries\n",
+				NATS_MAX_CORE_SUBJECTS);
+			return -1;
+		}
+		if (e - p >= NATS_MAX_SUBJECT_LEN) {
+			LM_ERR("core_subjects: entry longer than %d bytes\n",
+				NATS_MAX_SUBJECT_LEN - 1);
+			return -1;
+		}
+		c = &core_subjects[core_subject_cnt];
+		c->s = pkg_malloc(e - p);
+		if (!c->s) {
+			LM_ERR("core_subjects: no memory\n");
+			return -1;
+		}
+		memcpy(c->s, p, e - p);
+		c->len = e - p;
+		core_subject_cnt++;
+		p = e;
+		while (*p && *p != ',')
+			p++;
+	}
+	return 0;
+}
+
 /* Validate a subject and publish (subject + payload).  @ctx is a short
  * label used in log messages.  The subject is NUL-terminated into a stack
  * buffer (rejected if too long) and validated before publish.  While the
@@ -574,7 +654,9 @@ static evi_reply_sock *nats_evi_parse(str socket)
  * and sends it after the reconnect; a full buffer refuses it and the
  * producer counts it (failed, reconnect_buf_dropped).  @msg_id is the
  * JetStream Nats-Msg-Id (NUL-terminated), or NULL for a generated one;
- * core publishes carry none.  Shared by nats_evi_raise() (EVI transport)
+ * core publishes carry none.  A subject under the core_subjects is
+ * published core even when jetstream is 1: once, no ack, no js_*
+ * statistics.  Shared by nats_evi_raise() (EVI transport)
  * and w_nats_publish() (script).  Returns 0 on publish success, -1
  * otherwise; the caller bumps the per-type success counter. */
 static int nats_publish_checked(const char *subj, int subj_len,
@@ -597,7 +679,7 @@ static int nats_publish_checked(const char *subj, int subj_len,
 	memcpy(subj_buf, subj, subj_len);
 	subj_buf[subj_len] = '\0';
 
-	if (nats_jetstream)
+	if (nats_jetstream && !nats_subject_is_core(subj_buf, subj_len))
 		return nats_js_publish_async(subj_buf, payload, payload_len, msg_id);
 	return nats_publish(subj_buf, payload, payload_len);
 }
@@ -790,7 +872,8 @@ static str nats_evi_print(evi_reply_sock *sock)
  * with an error (not silently truncated).
  *
  * Uses JetStream async publish when the jetstream module parameter is
- * enabled, otherwise uses core NATS publish.
+ * enabled and the subject is not under core_subjects, otherwise uses
+ * core NATS publish.
  *
  * @param msg      Current SIP message context.
  * @param subject  NATS subject to publish to.

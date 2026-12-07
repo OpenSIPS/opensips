@@ -329,6 +329,24 @@ static int js_core_ignores_id(void)
 		&& ef.n_publish == 1 && ef.n_js_publish == 0;
 }
 
+static int js_core_subjects(void)
+{
+	struct en_ut_counters c = en_ut_counters_now();
+
+	connect_js();
+	/* under a core_subjects entry: core publish, no id, no js_* counter */
+	if (script_publish("ut.core", "{}", 2, "id-1") != 1 ||
+	    script_publish("ut.core.a.b", "{}", 2, NULL) != 1 ||
+	    ef.n_publish != 2 || ef.n_js_publish != 0 ||
+	    strcmp(ef.pub_subject, "ut.core.a.b") != 0)
+		return 0;
+	/* not under it: still JetStream */
+	return script_publish("ut.corex", "{}", 2, NULL) == 1
+		&& script_publish("ut.cor", "{}", 2, NULL) == 1
+		&& ef.n_publish == 2 && ef.n_js_publish == 2
+		&& en_ut_counters_added(c, 4, 0, 0, 4, 0, 0, 0, 0, 0, 0);
+}
+
 /* ── the EVI transport ──────────────────────────────────────────── */
 
 static int status_calls, last_status;
@@ -598,6 +616,8 @@ void en_ut_publish(void)
 	js_run("JetStream: refused by the pending cap: js_pending_dropped",
 		js_refused_pending_full);
 	js_run("JetStream: refused by a full reconnect buffer", js_refused_buffer_full);
+	js_run("JetStream: a subject under core_subjects is published core",
+		js_core_subjects);
 	js_run("jetstream=0: a msg_id is checked but not sent", js_core_ignores_id);
 
 	/* the EVI transport */
