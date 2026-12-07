@@ -1997,13 +1997,15 @@ static int sync_dlg_db_mem(void)
 					continue;
 				}
 
-				/*link the dialog*/
-				link_dlg(dlg, 0);
+				/* link the dialog; ids are set under the lock, it is visible */
+				dlg_lock(d_table, d_entry);
+				link_dlg_unsafe(d_entry, dlg);
 
 				dlg->h_entry = hash_entry;
 				dlg->h_id = hash_id;
 
 				dlg_follow_id(d_entry, hash_entry, hash_id);
+				dlg_unlock(d_table, d_entry);
 
 				dlg->start_ts	= VAL_INT(values+6);
 
