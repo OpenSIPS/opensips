@@ -140,9 +140,16 @@ static void pack_entity(b2bl_tuple_t* tuple, enum b2b_entity_type entity_type,
 		bin_push_str(storage, &entity->hdrs);
 		bin_push_str(storage, &entity->in_sdp);
 
-		bin_push_str(storage, &entity->dlginfo->callid);
-		bin_push_str(storage, &entity->dlginfo->fromtag);
-		bin_push_str(storage, &entity->dlginfo->totag);
+		/* a client entity has no dialog info until it is confirmed */
+		if (entity->dlginfo) {
+			bin_push_str(storage, &entity->dlginfo->callid);
+			bin_push_str(storage, &entity->dlginfo->fromtag);
+			bin_push_str(storage, &entity->dlginfo->totag);
+		} else {
+			bin_push_str(storage, NULL);
+			bin_push_str(storage, NULL);
+			bin_push_str(storage, NULL);
+		}
 	}
 
 	bin_push_str(storage, &entity->out_sdp);
@@ -152,6 +159,10 @@ static void pack_entity(b2bl_tuple_t* tuple, enum b2b_entity_type entity_type,
 	bin_push_int(storage, entity->stats.call_time);
 
 	bin_push_int(storage, entity_no);
+
+	if (event_type == B2B_EVENT_CREATE)
+		/* a client entity is replicated while it rings, too */
+		bin_push_int(storage, entity->state);
 }
 
 void entity_event_trigger(enum b2b_entity_type etype, str *entity_key,
@@ -242,6 +253,7 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	b2bl_entity_id_t *entity = NULL, **entity_head = NULL;
 	str entity_sid, to_uri, proxy, from_uri, from_dname, hdrs;
 	struct b2b_params init_params;
+	int entity_state, confirming = 0;
 
 	LM_DBG("Received CREATE event for entity [%.*s]\n",
 		entity_key->len, entity_key->s);
@@ -324,11 +336,13 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	}
 
 	entity = b2bl_search_entity(tuple, entity_key, entity_type, &entity_head);
-	if (entity) {
+	if (entity && entity->state != B2BL_ENT_NEW) {
 		LM_DBG("Entity [%.*s] already exists\n", entity_key->len, entity_key->s);
 		B2BL_LOCK_RELEASE(hash_index);
 		return;
 	}
+	/* otherwise an entity received while it rang is now confirmed */
+	confirming = entity != NULL;
 
 	if (b2b_api.restore_logic_info(entity_type, entity_key,
 		entity_type == B2B_SERVER ? b2b_server_notify : b2b_client_notify, NULL, NULL) < 0) {
@@ -344,22 +358,28 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	bin_pop_str(storage, &hdrs);
 	bin_pop_str(storage, &sdp);
 
-	entity = b2bl_create_new_entity(entity_type, entity_key, &to_uri, &proxy,
-		&from_uri, &from_dname, &entity_sid, &hdrs, NULL, NULL);
-	if (!entity) {
-		LM_ERR("Failed to create entity\n");
-		goto error;
-	}
+	if (!confirming) {
+		entity = b2bl_create_new_entity(entity_type, entity_key, &to_uri,
+			&proxy, &from_uri, &from_dname, &entity_sid, &hdrs, NULL, NULL);
+		if (!entity) {
+			LM_ERR("Failed to create entity\n");
+			goto error;
+		}
 
-	if (shm_str_sync(&entity->in_sdp, &sdp) < 0)
-		goto error;
+		if (shm_str_sync(&entity->in_sdp, &sdp) < 0)
+			goto error;
+	}
 
 	memset(&dlginfo, 0, sizeof dlginfo);
 	bin_pop_str(storage, &dlginfo.callid);
 	bin_pop_str(storage, &dlginfo.fromtag);
 	bin_pop_str(storage, &dlginfo.totag);
 
-	if (entity_add_dlginfo(entity, &dlginfo) < 0) {
+	if (confirming && entity->dlginfo) {
+		shm_free(entity->dlginfo);
+		entity->dlginfo = NULL;
+	}
+	if (dlginfo.callid.s && entity_add_dlginfo(entity, &dlginfo) < 0) {
 		LM_ERR("Failed to add entity dialoginfo\n");
 		goto error;
 	}
@@ -370,6 +390,7 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	bin_pop_int(storage, &entity->stats.call_time);
 
 	bin_pop_int(storage, &entity->no);
+	bin_pop_int(storage, &entity_state);
 
 	if (entity->no > 1) {
 		LM_ERR("Bad entity bridge no [%d] for tuple [%.*s]\n",
@@ -399,19 +420,21 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	if (tuple->bridge_entities[0])
 		tuple->bridge_entities[0]->peer = tuple->bridge_entities[1];
 
-	if (entity_type == B2B_SERVER) {
-		if (b2bl_add_server(tuple, entity) < 0) {
-			LM_ERR("Failed to add entity [%.*s]\n", entity_key->len, entity_key->s);
-			goto error;
-		}
-	} else {
-		if (b2bl_add_client(tuple, entity) < 0) {
-			LM_ERR("Failed to add entity [%.*s]\n", entity_key->len, entity_key->s);
-			goto error;
+	if (!confirming) {
+		if (entity_type == B2B_SERVER) {
+			if (b2bl_add_server(tuple, entity) < 0) {
+				LM_ERR("Failed to add entity [%.*s]\n", entity_key->len, entity_key->s);
+				goto error;
+			}
+		} else {
+			if (b2bl_add_client(tuple, entity) < 0) {
+				LM_ERR("Failed to add entity [%.*s]\n", entity_key->len, entity_key->s);
+				goto error;
+			}
 		}
 	}
 
-	entity->state = B2BL_ENT_CONFIRMED;
+	entity->state = entity_state;
 
 	if (b2bl_db_mode == WRITE_THROUGH) {
 		if (old_tuple)
@@ -430,7 +453,7 @@ error:
 	if (tuple && !old_tuple)
 		b2bl_delete(tuple, hash_index, 0, 0);
 	B2BL_LOCK_RELEASE(hash_index);
-	if (entity)
+	if (entity && !confirming)
 		b2bl_free_entity(entity);
 
 	LM_ERR("Failed to process received entity [%.*s]\n",

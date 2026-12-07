@@ -112,6 +112,11 @@ typedef struct b2b_dlg
 	str                  storage;
 	str                  mod_name;
 	str                  ack_sdp;
+	/* replicated early client entity: the CANCEL of the INVITE (same R-URI,
+	 * top Via branch, Call-ID, From, To, CSeq number) and where to send it;
+	 * separate shm allocations, see early.c */
+	str                  early_cancel;
+	str                  early_dst;
 	struct cell*         uac_tran;
 	struct cell*         uas_tran;
 	struct cell*         update_tran;
@@ -198,6 +203,7 @@ b2b_dlg_t* b2b_search_htable(b2b_table table,
 		unsigned int hash_index, unsigned int local_index);
 
 void b2b_tm_cback(struct cell* t, b2b_table htable, struct tmcb_params *ps);
+int b2b_handle_orphan_reply(struct sip_msg *msg);
 
 void print_b2b_entities(void);
 

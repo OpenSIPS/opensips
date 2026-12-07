@@ -35,6 +35,7 @@
 
 #include "../presence/hash.h"
 #include "b2be_clustering.h"
+#include "early.h"
 #include "b2b_entities.h"
 #include "b2be_db.h"
 #include "../../pt.h"
@@ -143,6 +144,12 @@ void replicate_entity_create(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	}
 
 	bin_pack_entity(&packet, dlg, etype);
+
+	if (dlg->state < B2B_CONFIRMED) {
+		/* an early client entity: what the other node needs to CANCEL it */
+		bin_push_str(&packet, &dlg->early_cancel);
+		bin_push_str(&packet, &dlg->early_dst);
+	}
 
 	if (storage->buffer.s) {  /* the callback was called */
 		bin_get_content_start(storage, &storage_cnt_buf);
@@ -354,7 +361,9 @@ static inline void unpack_update_fields(bin_packet_t *packet, b2b_dlg_t *dlg)
 int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	b2b_table htable, unsigned int hash_index, unsigned int local_index)
 {
-	b2b_dlg_t tmp_dlg, *new_dlg = NULL;
+	b2b_dlg_t tmp_dlg, *new_dlg = NULL, *old_dlg;
+	int promote = 0;
+	str early_cancel = {NULL, 0}, early_dst = {NULL, 0};
 	unsigned int h_idx, l_idx;
 	int rcv_type;
 	str sock_str;
@@ -394,14 +403,20 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 			if (packet->type == SYNC_PACKET_TYPE)
 				/* treat this as an UPDATE */
 				unpack_update_fields(packet, dlg);
+			else if (dlg->state < B2B_CONFIRMED)
+				/* an early replica: if this is the confirmed dialog, it
+				 * replaces the early one */
+				promote = 1;
 			else
 				LM_DBG("Entity [%.*s] already created\n",
 					b2be_key.len, b2be_key.s);
 
 			B2BE_LOCK_RELEASE(htable, h_idx);
-			return 0;
+			if (!promote)
+				return 0;
+		} else {
+			B2BE_LOCK_RELEASE(htable, h_idx);
 		}
-		B2BE_LOCK_RELEASE(htable, h_idx);
 
 		hash_index = h_idx;
 		local_index = l_idx;
@@ -460,6 +475,17 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		}
 	}
 
+	if (dlg->state < B2B_CONFIRMED) {
+		bin_pop_str(packet, &early_cancel);
+		bin_pop_str(packet, &early_dst);
+		if (promote) {
+			/* the early replica is already here, nothing new */
+			if (new_leg)
+				shm_free(new_leg);
+			return 0;
+		}
+	}
+
 	new_dlg = b2b_dlg_copy(dlg);
 	if (!new_dlg) {
 		LM_ERR("Failed to create new dialog structure\n");
@@ -469,7 +495,32 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	if (leg.tag.s)
 		new_dlg->legs = new_leg;
 
+	if (dlg->state < B2B_CONFIRMED &&
+		b2b_early_set(new_dlg, &early_cancel, &early_dst) < 0) {
+		LM_ERR("Failed to store the early entity\n");
+		b2b_early_free(new_dlg);
+		goto error;
+	}
+
 	B2BE_LOCK_GET(htable, hash_index);
+
+	if (promote) {
+		old_dlg = b2b_search_htable(htable, hash_index, local_index);
+		if (old_dlg && old_dlg->state < B2B_CONFIRMED) {
+			if (old_dlg->ref) {
+				LM_WARN("Early entity [%.*s] is in use, not replacing it\n",
+					b2be_key.len, b2be_key.s);
+				B2BE_LOCK_RELEASE(htable, hash_index);
+				goto error;
+			}
+			/* the logic stays attached to the entity */
+			new_dlg->b2b_cback = old_dlg->b2b_cback;
+			new_dlg->param = old_dlg->param;
+			new_dlg->free_param = old_dlg->free_param;
+			old_dlg->free_param = NULL;
+			b2b_delete_record(old_dlg, htable, hash_index);
+		}
+	}
 
 	if (!b2b_htable_insert(htable, new_dlg, hash_index, &b2be_key,
 		type, 1, 1, 0)) {
@@ -490,8 +541,10 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 error:
 	if (new_leg)
 		shm_free(new_leg);
-	if (new_dlg)
+	if (new_dlg) {
+		b2b_early_free(new_dlg);
 		shm_free(new_dlg);
+	}
 	return -1;
 }
 
