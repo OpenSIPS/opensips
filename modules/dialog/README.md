@@ -209,7 +209,8 @@ modparam("dialog", "enable_stats", 0)
 
 The size of the hash table internally used to keep the dialogs. A
 larger table is much faster but consumes more memory. The hash size
-must be a power of 2 number, at most 16777216.
+must be a power of 2 number, at most 16777216: OpenSIPS refuses to
+start with a larger value.
 
 
 IMPORTANT: If dialogs' information should be stored in a database,
@@ -1056,11 +1057,31 @@ Consult the [clusterer - Capabilities](../clusterer/README.md#capabilities-layer
 chapter for more details.
 
 
-Nodes without the *instance_id* parameter drop the replication packets
-of the nodes that have it. While a cluster is half upgraded, the old
-nodes get none of the dialogs created on upgraded nodes, and a dialog
-created on an old node stays there until its timeout if it ends through
-an upgraded node. Upgrade a cluster as a whole, or drain each node first.
+OpenSIPS versions that do not have the *instance_id* parameter drop all
+the dialog replication packets of the versions that have it (dialog
+creation, update, deletion, CSeq and value updates, sync data), with only
+an INFO log line for each. The versions that have it accept all the
+packets of the older ones. While a cluster is half upgraded:
+
+
+- the old nodes get none of the dialogs created on upgraded nodes;
+- a dialog created on an old node keeps its last state, CSeq and values
+there once an upgraded node handles it, and stays there until its timeout
+if it ends through an upgraded node;
+- an old node that asks an upgraded node for a sync gets none of its
+dialogs; if that node has any, the sync only ends by the *sync_timeout*
+of the *clusterer* module, as not synced;
+- an upgraded node that syncs from an old node gets the dialogs of the
+old node only, and drops the dialogs it restored from the database that
+the old node does not have: the ones created since the upgrade.
+
+
+Upgrade a cluster as a whole, or drain each node first. The profile
+replication is not affected.
+
+
+IMPORTANT: a node with a *clusterer* node id above 127 does not start
+after the upgrade until its *instance_id* parameter is set.
 
 
 *Default value is "0" (no replication).*
@@ -1082,16 +1103,37 @@ get the same id. Each node replicating dialogs to the others must use a
 different instance.
 
 
-The value must be between 0 and 127; 0 leaves the dialog ids as they were
-before. OpenSIPS refuses to start with an invalid value.
+This is not checked. Dialogs created by nodes with the same instance (0
+included) may get the same id, as before; the replication packets that
+name the id of another call are then ignored, with an error in the log.
+
+
+A dialog keeps the instance that created it, also on the other nodes,
+in the database and after this parameter or the node id changes: do not
+give the previous value to another node while such dialogs are alive.
+Dialogs created before the upgrade stay instance 0 on all nodes, and
+their ids remain valid.
+
+
+The value must be between 0 and 127, as the database id of a dialog is a
+signed number; 0 leaves the dialog ids as they were before. -1, the
+default, takes the node id in the *dialog_replication_cluster* if that
+is set, else 0. OpenSIPS refuses to start with any other value.
+
+
+IMPORTANT: when upgrading a node with a *clusterer* node id above 127
+from a version without this parameter, set it explicitly: the default
+would be the node id, and OpenSIPS refuses to start with it.
 
 
 Do not downgrade to an OpenSIPS version without this parameter while
-the database holds dialogs created with an instance.
+the database holds dialogs created with an instance other than 0: at
+startup such a version takes the stored value, unchecked, as an index in
+its hash table, far outside it. Let these dialogs end or empty the dialog
+table first. The ids of such dialogs are not found after a downgrade.
 
 
-*Default value is the node id in the *dialog_replication_cluster*,
-if set, else "0".*
+*Default value is "-1" (the node id if dialogs are replicated, else 0).*
 
 
 ```opensips title="Set instance_id parameter"
@@ -3117,6 +3159,7 @@ Returns the id of the dialog corresponding to
 the processed sequential request. The output format is a string
 identical to the one returned by the dialog:list MI function. This PV will be
 available only for sequential requests, after doing loose_route().
+The id is up to 17 characters long and includes the *instance_id*.
 
 
 NULL will be returned if there is no dialog for the request.
