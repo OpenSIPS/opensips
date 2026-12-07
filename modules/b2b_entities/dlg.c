@@ -1825,6 +1825,10 @@ end:
 	if (b2b_ev != -1 && storage.buffer.s)
 		bin_free_packet(&storage);
 scb_drop_msg:
+	/* the message is dropped, so tm's post-script cleanup never resets the
+	 * current transaction; do it here, or a timer job this worker runs
+	 * before its next SIP request sees a transaction tm may have freed */
+	tmb.t_sett(T_UNDEFINED);
 	profiling_proc_exit( LEVEL_SIP, "B2BE_request_prescript", 1 );
 	return SCB_DROP_MSG;
 scb_run_all:
