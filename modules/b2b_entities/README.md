@@ -271,6 +271,25 @@ Consult the [clusterer - Capabilities](../clusterer/README.md#capabilities-layer
 chapter for more details.
 
 
+An entity is replicated as soon as the first provisional reply is
+received (client entity) or sent (server entity), not only when the
+call is answered. The other nodes then hold the entity while it rings.
+For a client entity they also hold the CANCEL that cancels it (same
+Request-URI, top Via branch, Call-ID, From, To and CSeq number as the
+INVITE) and its destination; when the logic on a node that took over
+ends such an entity, the CANCEL is sent from that node without a
+transaction. The replies of the destination that follow reach the node
+outside any transaction: call
+[b2b_handle_orphan_reply()](#b2b_handle_orphan_reply) from the
+*onreply_route* to process them. For a server entity they hold the
+headers a reply to the caller needs and the address of the INVITE's
+sender; when the logic on a node that took over answers the caller, the
+reply is sent from that node without a transaction (it is not
+retransmitted by a transaction: a lost 2xx is retransmitted only if the
+caller retransmits its request). An entity that has not seen a
+provisional reply yet is not replicated.
+
+
 *Default value is "0" (clustering disabled)*
 
 
@@ -490,6 +509,42 @@ This function can be used from REQUEST_ROUTE, EVENT_ROUTE.
 ua_session_terminate($var(b2b_key));
 ...
 		
+```
+
+
+#### b2b_handle_orphan_reply()
+
+
+Processes a reply to an INVITE sent by a client entity when this
+instance has no transaction for it, which is what happens on a
+cluster node that took over from the one that sent the INVITE (see
+[cluster_id](#cluster_id-int)). It returns *1* when it handled the reply
+(the script should *drop* it) and *-1* when the reply is not for
+b2b_entities, in which case nothing was done. It can be called for every
+reply: a reply that has a transaction here is left alone.
+
+
+- If the client entity was replicated to this node, the reply is
+processed as if the transaction had matched it: provisional replies and a
+final answer reach the B2B logic (a late 200 OK completes a bridge in
+progress, a negative final reply ends the leg), and a final negative
+reply is acknowledged first.
+- If there is no entity (the INVITE was sent before the entity could
+be replicated), a 2xx reply is acknowledged and the call is ended with a
+BYE; a negative final reply is acknowledged only when this node sent the
+CANCEL it answers.
+
+
+This function can be used from ONREPLY_ROUTE.
+
+
+```opensips title="b2b_handle_orphan_reply usage"
+...
+onreply_route {
+	if (b2b_handle_orphan_reply())
+		drop;
+}
+...
 ```
 
 
