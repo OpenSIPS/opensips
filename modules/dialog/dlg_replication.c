@@ -913,8 +913,11 @@ int dlg_replicated_value(bin_packet_t *packet)
 		case DLG_VAL_TYPE_BOOL:
 			DLG_BIN_POP(int, packet, val.n, malformed);
 			break;
-		default:
+		case DLG_VAL_TYPE_NONE:
 			break;
+		default:
+			LM_WARN("unknown dialog value type %d\n", type);
+			goto malformed;
 	}
 
 	LM_DBG("Updating value for dialog with callid: %.*s\n", call_id.len, call_id.s);
@@ -945,7 +948,9 @@ int dlg_replicated_value(bin_packet_t *packet)
 		return 0;
 	}
 	lock_start_write(dlg->vals_lock);
-	ret = store_dlg_value_unsafe(dlg, &name, &val, type);
+	/* no type, no value: the value was deleted */
+	ret = store_dlg_value_unsafe(dlg, &name,
+		type == DLG_VAL_TYPE_NONE ? NULL : &val, type);
 	lock_stop_write(dlg->vals_lock);
 	if (ret < 0)
 		LM_ERR("cannot store dlg value\n");
