@@ -778,6 +778,7 @@ int dlg_replicated_delete(bin_packet_t *packet)
 	if (old_state == new_state) {
 		LM_ERR("duplicate dialog delete request (callid: |%.*s|"
 			"ftag: |%.*s|\n", call_id.len, call_id.s, from_tag.len, from_tag.s);
+		unref_dlg(dlg, 1);
 		return -1;
 	}
 
