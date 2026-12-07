@@ -1386,6 +1386,44 @@ modparam("cachedb_nats", "no_randomize", 1)
 ```
 
 
+#### ping_interval_ms (integer)
+
+
+Interval, in milliseconds, between the PINGs libnats sends on the
+shared connection.  The *nats* module's parameter; this module passes it
+there, and the last value set wins.  A value below `1` refuses startup.
+See [ping_interval_ms](../nats/README.md#ping_interval_ms-integer).
+
+
+*Default value is "10000".*
+
+
+```opensips title="Set ping_interval_ms parameter"
+...
+modparam("cachedb_nats", "ping_interval_ms", 2000)
+...
+```
+
+
+#### max_pings_out (integer)
+
+
+Number of unanswered PINGs after which libnats declares the shared
+connection lost.  The *nats* module's parameter; this module passes it
+there, and the last value set wins.  A value below `1` refuses startup.
+See [max_pings_out](../nats/README.md#max_pings_out-integer).
+
+
+*Default value is "2".*
+
+
+```opensips title="Set max_pings_out parameter"
+...
+modparam("cachedb_nats", "max_pings_out", 2)
+...
+```
+
+
 #### reconnect_buf_size (integer)
 
 

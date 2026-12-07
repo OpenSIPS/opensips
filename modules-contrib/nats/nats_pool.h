@@ -510,6 +510,20 @@ extern int nats_pool_kv_op_timeout_ms;
 #endif
 
 /*
+ * Liveness probing of every connection of the pool: libnats sends a PING
+ * every nats_pool_ping_interval_ms (natsOptions_SetPingInterval) and
+ * declares the connection lost once nats_pool_max_pings_out PINGs are
+ * unanswered (natsOptions_SetMaxPingsOut), so a black-holed broker is
+ * detected after about interval x (max + 1).  Defaults 10000 and 2; set
+ * pre-fork by the `ping_interval_ms` and `max_pings_out` modparams of the
+ * nats module (both >= 1), read at connect time.
+ */
+#ifndef NATS_POOL_NO_PROTOTYPES
+extern int nats_pool_ping_interval_ms;
+extern int nats_pool_max_pings_out;
+#endif
+
+/*
  * Size, in bytes, of the libnats buffer that keeps what is published
  * while the connection is reconnecting (natsOptions_SetReconnectBufSize);
  * it is sent once the connection is back.  When it is full, a publish

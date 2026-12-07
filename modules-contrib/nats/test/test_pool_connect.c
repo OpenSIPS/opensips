@@ -174,6 +174,15 @@ static int s_ping_liveness(void)
 		&& nf.last_ping_interval == 10000 && nf.last_max_pings_out == 2;
 }
 
+static int s_ping_settings(void)
+{
+	/* the modparams of the nats module reach libnats */
+	nats_pool_ping_interval_ms = 1500;
+	nats_pool_max_pings_out = 3;
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_ping_interval == 1500 && nf.last_max_pings_out == 3;
+}
+
 static int s_reconnect_jitter(void)
 {
 	/* up to one reconnect_wait of jitter, with and without TLS */
@@ -261,6 +270,7 @@ void nats_ut_pool_connect(void)
 
 	/* liveness and reconnects */
 	nats_ut_run("ping interval 10 s, 2 pings out", s_ping_liveness);
+	nats_ut_run("ping interval and pings out are settable", s_ping_settings);
 	nats_ut_run("reconnect wait and jitter reach libnats", s_reconnect_jitter);
 	nats_ut_run("reconnects after the first connect are unlimited",
 		s_reconnect_unlimited);

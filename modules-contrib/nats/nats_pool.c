@@ -112,9 +112,13 @@
 
 /* Connection liveness probing so a black-holed broker is declared dead in
  * ~20 s (vs cnats's ~4-minute default) -- shrinks the window where inline
- * publishes block/buffer in SIP workers before the fast-fail trips. */
-#define NATS_POOL_PING_INTERVAL_MS  10000
-#define NATS_POOL_MAX_PINGS_OUT     2
+ * publishes block/buffer in SIP workers before the fast-fail trips.
+ * The defaults; the `ping_interval_ms` and `max_pings_out` modparams of
+ * the nats module change them (see nats_pool.h). */
+#define NATS_POOL_PING_INTERVAL_MS_DEFAULT  10000
+#define NATS_POOL_MAX_PINGS_OUT_DEFAULT     2
+int nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
+int nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 
 /**
  * Pool configuration structure, allocated in shared memory.
@@ -1433,9 +1437,10 @@ natsConnection *nats_pool_get(void)
 	 * cnats's ping mechanism declares the connection DISCONNECTED.  The
 	 * default 2-minute ping interval x 2 missed pings means ~4 minutes of
 	 * workers blocking/buffering before fast-fail trips.  Shorten it: a
-	 * 10 s ping with 2 missed pings detects the dead link in ~20 s. */
-	nats_dl.natsOptions_SetPingInterval(opts, (int64_t)NATS_POOL_PING_INTERVAL_MS);
-	nats_dl.natsOptions_SetMaxPingsOut(opts, NATS_POOL_MAX_PINGS_OUT);
+	 * 10 s ping with 2 missed pings detects the dead link in ~20 s
+	 * (ping_interval_ms and max_pings_out change that). */
+	nats_dl.natsOptions_SetPingInterval(opts, (int64_t)nats_pool_ping_interval_ms);
+	nats_dl.natsOptions_SetMaxPingsOut(opts, nats_pool_max_pings_out);
 	nats_dl.natsOptions_SetDisconnectedCB(opts, pool_disconnected_cb, NULL);
 	nats_dl.natsOptions_SetReconnectedCB(opts, pool_reconnected_cb, NULL);
 
@@ -2077,6 +2082,8 @@ void nats_pool_test_reset(void)
 	nats_pool_js_ack_timeout_ms = NATS_JS_ACK_TIMEOUT_MS_DEFAULT;
 	nats_pool_js_publish_retries = NATS_JS_PUBLISH_RETRIES_DEFAULT;
 	nats_pool_kv_op_timeout_ms = 1000;
+	nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
+	nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 	nats_pool_srv_retry_s = 5;
 }
 #endif
