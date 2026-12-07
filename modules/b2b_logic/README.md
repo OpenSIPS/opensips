@@ -433,6 +433,13 @@ The B2B modules have support for the 3 type of database storage
 - WRITE BACK (update in db from time to time) - set this parameter to 2
 
 
+> [!NOTE]
+> When the stored calls are loaded at startup, a record that lacks required
+> fields (for example one written only partially) is skipped and an error is
+> logged; it no longer prevents OpenSIPS from starting. Calls restored this
+> way can be bridged with *b2b_bridge*.
+
+
 *Default value is "2" (WRITE BACK).*
 
 
