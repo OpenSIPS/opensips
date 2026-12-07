@@ -844,7 +844,8 @@ int b2b_entities_restore_db(void)
 			}
 
 			if (load_entity(vals) < 0)
-				goto error;
+				LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
+					vals[2].s.len, vals[2].s.s);
 		}
 
 		/* any more data to be fetched ?*/
@@ -913,6 +914,7 @@ int b2b_entities_restore_cdb(void)
 	struct list_head *_;
 	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
+	int bad;
 
 	if (b2be_cdbf.map_get(b2be_cdb, NULL, &res) != 0)
 		LM_ERR("Failed to retrieve map keys\n");
@@ -929,42 +931,49 @@ int b2b_entities_restore_cdb(void)
 
 		memset(vals, 0, sizeof vals);
 
-		get_val_from_dict(0, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(2, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(3, 1, &pair->val.val.dict, vals);
+#define GET_VAL(_idx, _is_str) \
+	do { \
+		if (get_val_from_dict(_idx, _is_str, &pair->val.val.dict, vals) < 0) \
+			bad = 1; \
+	} while (0)
 
-		get_val_from_dict(15, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(4, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(5, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(6, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(7, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(8, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(1, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(16, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(17, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(9, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(10, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(21, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(22, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(18, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(19, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(20, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(12, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(13, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(11, 1, &pair->val.val.dict, vals);
+		bad = 0;
+		GET_VAL(0, 0);
+		GET_VAL(2, 1);
+		GET_VAL(3, 1);
 
-		get_val_from_dict(14, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(23, 1, &pair->val.val.dict, vals);
+		GET_VAL(15, 0);
+		GET_VAL(4, 1);
+		GET_VAL(5, 1);
+		GET_VAL(6, 1);
+		GET_VAL(7, 1);
+		GET_VAL(8, 1);
+		GET_VAL(1, 1);
+		GET_VAL(16, 0);
+		GET_VAL(17, 0);
+		GET_VAL(9, 1);
+		GET_VAL(10, 1);
+		GET_VAL(21, 1);
+		GET_VAL(22, 1);
+		GET_VAL(18, 0);
+		GET_VAL(19, 0);
+		GET_VAL(20, 0);
+		GET_VAL(12, 1);
+		GET_VAL(13, 1);
+		GET_VAL(11, 1);
 
-		get_val_from_dict(24, 0, &pair->val.val.dict, vals);
+		GET_VAL(14, 1);
+		GET_VAL(23, 1);
 
-		get_val_from_dict(25, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(26, 1, &pair->val.val.dict, vals);
+		GET_VAL(24, 0);
 
-		if (load_entity(vals) < 0) {
-			cdb_free_rows(&res);
-			return -1;
-		}
+		GET_VAL(25, 1);
+		GET_VAL(26, 1);
+#undef GET_VAL
+
+		if (bad || load_entity(vals) < 0)
+			LM_ERR("skipping malformed b2b_entities record [%.*s]\n",
+				pair->key.name.len, pair->key.name.s);
 	}
 
 	cdb_free_rows(&res);
