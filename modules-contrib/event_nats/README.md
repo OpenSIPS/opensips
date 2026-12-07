@@ -824,6 +824,43 @@ modparam("event_nats", "msg_id", "E_UL_CONTACT_INSERT: aor, callid")
 ```
 
 
+#### core_subjects (string)
+
+
+Subjects that are always published as core NATS, even when
+[jetstream](#jetstream-integer) is `1`: a comma-separated list of subject
+prefixes.  A subject is published core when it equals an entry or lies
+below it (the entry followed by `.`): with the entry `voice.state`, the
+subjects `voice.state` and `voice.state.us-east.rollcall` are core
+publishes, `voice.stateful` is not.  The parameter applies to
+[nats_publish()](#nats_publishsubject-payload-msg_id) and to events
+alike (the subject of an event is the one of its `nats:` socket).
+
+
+A core publish is sent once, gets no acknowledgement, is never resent,
+carries no `Nats-Msg-Id` (a *msg_id* is ignored), and does not touch the
+`js_*` statistics.  Use it for subjects that no stream covers: a
+JetStream publish to such a subject never receives an acknowledgement,
+so it is resent *js_publish_retries* times and each copy reaches the
+core subscribers of the subject.
+
+
+Entries are concrete subjects without wildcards.  The parameter may be
+set more than once; at most 32 entries.  Without a `core_subjects` entry
+for it, a publish follows [jetstream](#jetstream-integer) as before.
+
+
+*Default value is "NULL" (no core subjects).*
+
+
+```opensips title="Set core_subjects parameter"
+...
+modparam("event_nats", "jetstream", 1)
+modparam("event_nats", "core_subjects", "voice.state, voice.presence")
+...
+```
+
+
 #### js_ack_timeout_ms (integer)
 
 
@@ -984,12 +1021,14 @@ text content is valid; an empty payload returns `-1`.
 
 
 When the [jetstream](#jetstream-integer) module parameter is
-`1`, the publish uses the nats.c
+`1` and the subject is not under
+[core_subjects](#core_subjects-string), the publish uses the nats.c
 JetStream async API
 (`js_PublishAsync()`), with *msg_id* (or a
 generated id) as its `Nats-Msg-Id` header; otherwise core NATS
 publish (`natsConnection_Publish()`) is
-used and *msg_id* is not sent.
+used and *msg_id* is not sent (a core publish is sent once and is
+not resent).
 
 
 Both *subject* and
