@@ -488,8 +488,15 @@ error:
 	dlg_unlock(d_table, d_entry);
 	if (dlg)
 		unref_dlg(dlg, 1);
+	return -1;
 
 malformed:
+	/* a cell from the update handler comes with its entry locked */
+	if (cell) {
+		if (safe)
+			dlg_unlock(d_table, &d_table->entries[dlg_h_idx(cell->h_entry)]);
+		destroy_dlg(cell);
+	}
 	return -1;
 }
 
