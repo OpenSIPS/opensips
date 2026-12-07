@@ -1757,7 +1757,7 @@ static int rtp_relay_sess_success(struct rtp_relay_ctx *ctx,
 	rtp_sess_set_success(sess);
 	ctx->established = sess;
 
-	dlg = rtp_relay_dlg.get_dlg();
+	dlg = rtp_relay_dlg_ctx_idx != -1 ? rtp_relay_dlg.get_dlg() : NULL;
 	if (!dlg) {
 		LM_ERR("could not find dialog!\n");
 		return -1;
@@ -2582,8 +2582,23 @@ static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 	struct dlg_cell *dlg;
 	int success = 0;
 
+	/* updating a session sends re-INVITEs through the dialog module */
+	if (rtp_relay_dlg_ctx_idx == -1) {
+		LM_ERR("cannot update sessions without the dialog module!\n");
+		list_for_each_safe(it, safe, &p->contexts) {
+			tmp = list_entry(it, struct rtp_relay_tmp, list);
+			tmp->param = p;
+			rtp_relay_release_tmp(tmp, 0);
+		}
+		shm_free(p);
+		return init_mi_error(501, MI_SSTR("RTP Relay update requires the "
+				"dialog module"));
+	}
+
 	list_for_each_safe(it, safe, &p->contexts) {
 		tmp = list_entry(it, struct rtp_relay_tmp, list);
+		/* rtp_relay_release_tmp() accounts the release in tmp->param */
+		tmp->param = p;
 		dlg = rtp_relay_dlg.get_dlg_by_ids(tmp->ctx->dlg_entry, tmp->ctx->dlg_id, 0);
 		if (!dlg) {
 			LM_BUG("could not find dialog!\n");
@@ -2595,7 +2610,6 @@ static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 			rtp_relay_release_tmp(tmp, 0);
 			continue;
 		}
-		tmp->param = p;
 		tmp->dlg = dlg;
 		if (rtp_relay_update_reinvites(tmp) < 0) {
 			rtp_relay_release_tmp(tmp, 0);
@@ -3063,7 +3077,12 @@ str *rtp_relay_get_sdp(struct rtp_relay_session *sess, int type)
 {
 	/* fetch the dialog */
 	int leg;
-	struct dlg_cell *dlg = rtp_relay_dlg.get_dlg();
+	struct dlg_cell *dlg;
+
+	if (rtp_relay_dlg_ctx_idx == -1)
+		return NULL;
+
+	dlg = rtp_relay_dlg.get_dlg();
 	if (!dlg)
 		dlg = rtp_relay_dlg.get_dlg_by_callid(sess->callid, 0);
 
