@@ -548,6 +548,11 @@ static int load_tuple(int_str_t *vals)
 		bridge_entities[2].key = vals[20].s;
 	}
 
+	if (!bridge_entities[0].to_uri.len || !bridge_entities[1].to_uri.len) {
+		LM_ERR("record [%.*s] has no entities\n", b2bl_key.len, b2bl_key.s);
+		return -1;
+	}
+
 	tuple.bridge_entities[0] = &bridge_entities[0];
 	tuple.bridge_entities[1] = &bridge_entities[1];
 	tuple.bridge_entities[2] = &bridge_entities[2];
@@ -668,7 +673,8 @@ int b2b_logic_restore_db(void)
 			}
 
 			if (load_tuple(vals) < 0)
-				goto error;
+				LM_ERR("skipping malformed b2b_logic record [%.*s]\n",
+					vals[0].s.len, vals[0].s.s);
 		}
 		/* any more data to be fetched ?*/
 		if (DB_CAPABILITY(b2bl_dbf, DB_CAP_FETCH)) {
@@ -737,6 +743,7 @@ int b2b_logic_restore_cdb(void)
 	struct list_head *_;
 	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
+	int bad;
 
 	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0)
 		LM_ERR("Failed to retrieve map keys\n");
@@ -753,35 +760,42 @@ int b2b_logic_restore_cdb(void)
 
 		memset(vals, 0, sizeof vals);
 
-		get_val_from_dict(0, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(1, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(2, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(3, 0, &pair->val.val.dict, vals);
+#define GET_VAL(_idx, _is_str) \
+	do { \
+		if (get_val_from_dict(_idx, _is_str, &pair->val.val.dict, vals) < 0) \
+			bad = 1; \
+	} while (0)
 
-		get_val_from_dict(4, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(5, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(6, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(7, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(8, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(9, 1, &pair->val.val.dict, vals);
+		bad = 0;
+		GET_VAL(0, 1);
+		GET_VAL(1, 1);
+		GET_VAL(2, 0);
+		GET_VAL(3, 0);
 
-		get_val_from_dict(10, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(11, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(12, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(13, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(14, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(15, 1, &pair->val.val.dict, vals);
+		GET_VAL(4, 0);
+		GET_VAL(5, 1);
+		GET_VAL(6, 1);
+		GET_VAL(7, 1);
+		GET_VAL(8, 1);
+		GET_VAL(9, 1);
 
-		get_val_from_dict(16, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(17, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(18, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(19, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(20, 1, &pair->val.val.dict, vals);
+		GET_VAL(10, 0);
+		GET_VAL(11, 1);
+		GET_VAL(12, 1);
+		GET_VAL(13, 1);
+		GET_VAL(14, 1);
+		GET_VAL(15, 1);
 
-		if (load_tuple(vals) < 0) {
-			cdb_free_rows(&res);
-			return -1;
-		}
+		GET_VAL(16, 0);
+		GET_VAL(17, 1);
+		GET_VAL(18, 1);
+		GET_VAL(19, 1);
+		GET_VAL(20, 1);
+#undef GET_VAL
+
+		if (bad || load_tuple(vals) < 0)
+			LM_ERR("skipping malformed b2b_logic record [%.*s]\n",
+				pair->key.name.len, pair->key.name.s);
 	}
 
 	cdb_free_rows(&res);
@@ -870,6 +884,8 @@ void b2bl_db_insert(b2bl_tuple_t* tuple)
 			LM_ERR("Sql insert failed\n");
 		}
 	}
+
+	tuple->db_flag = NO_UPDATEDB_FLAG;
 }
 
 void b2bl_db_update(b2bl_tuple_t* tuple)
@@ -881,6 +897,15 @@ void b2bl_db_update(b2bl_tuple_t* tuple)
 
 	if(!tuple->key) {
 		LM_ERR("No key found\n");
+		return;
+	}
+
+	/* never stored yet (e.g. a tuple started by trigger_scenario, whose
+	 * first write is the update of its first reply): write all the fields
+	 * once both legs exist, a partial record cannot be loaded back */
+	if (tuple->db_flag == INSERTDB_FLAG) {
+		if (tuple->bridge_entities[0] && tuple->bridge_entities[1])
+			b2bl_db_insert(tuple);
 		return;
 	}
 	LM_DBG("key= %.*s\n", tuple->key->len, tuple->key->s);
