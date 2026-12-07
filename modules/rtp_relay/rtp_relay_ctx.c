@@ -345,7 +345,10 @@ static void rtp_relay_b2b_end(void *param)
 		return;
 	RTP_RELAY_CTX_LOCK(ctx);
 	if (rtp_relay_ctx_established(ctx)) {
-		rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
+		/* the established session is gone if a re-INVITE that reused it
+		 * (a bridge) failed: its media was deleted along with it */
+		if (ctx->established)
+			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_start_write(rtp_relay_contexts_lock);
 		list_del(&ctx->list);
