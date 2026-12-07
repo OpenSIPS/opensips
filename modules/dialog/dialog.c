@@ -984,6 +984,12 @@ static int mod_init(void)
 		return -1;
 	}
 
+	if (dlg_hash_size > (int)DLG_HASH_SIZE_MAX) {
+		LM_ERR("hash_size %d is too big, max is %u\n",
+			dlg_hash_size, DLG_HASH_SIZE_MAX);
+		return -1;
+	}
+
 	/* initialized the hash table */
 	for( n=0 ; n<(8*sizeof(n)) ; n++) {
 		if (dlg_hash_size==(1<<n))
@@ -1012,12 +1018,6 @@ static int mod_init(void)
 	} else if (dlg_instance_id < 0 || dlg_instance_id > DLG_INSTANCE_MAX) {
 		LM_ERR("invalid instance_id %d, must be 0-%d\n",
 			dlg_instance_id, DLG_INSTANCE_MAX);
-		return -1;
-	}
-
-	if ((unsigned int)dlg_hash_size > DLG_HASH_SIZE_MAX) {
-		LM_ERR("hash_size %d is too big, max is %u\n",
-			dlg_hash_size, DLG_HASH_SIZE_MAX);
 		return -1;
 	}
 
