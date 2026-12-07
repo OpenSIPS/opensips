@@ -1822,6 +1822,9 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 	int i;
 	int locked = 0;
 
+	memset(&dummy_entity, 0, sizeof dummy_entity);
+	memset(&dummy_dlginfo, 0, sizeof dummy_dlginfo);
+
 	tuple = get_ctx_tuple(&locked);
 	if (!tuple) {
 		LM_ERR("Failed to get the tuple from the current context\n");
@@ -1936,6 +1939,12 @@ int pv_get_entity(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 		}
 		break;
 	case PV_ENTITY_ID:
+		if (entity == &dummy_entity) {
+			/* the entity is not created yet, its id is not known */
+			LM_DBG("Entity id not known yet for tuple: [%.*s]\n",
+				tuple->key->len, tuple->key->s);
+			goto ret_null;
+		}
 		res->rs = entity->scenario_id;
 		break;
 	case PV_ENTITIY_FROMTAG:
