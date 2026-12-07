@@ -19,6 +19,7 @@
  */
 
 #include "dlg_hash.h"
+#include "dlg_handlers.h"
 #include "dlg_db_handler.h"
 #include "dlg_profile.h"
 
@@ -115,7 +116,7 @@ not_found:
 	return 0;
 }
 
-/* the instance follows h_id since DLG_BIN_V6; older packets carry none */
+/* on the wire the instance follows h_id */
 static int dlg_bin_pop_instance(bin_packet_t *packet, unsigned int *inst)
 {
 	*inst = 0;
@@ -129,31 +130,29 @@ static int dlg_bin_pop_instance(bin_packet_t *packet, unsigned int *inst)
 	return 0;
 }
 
-/* a dialog found by id must also be the call the packet describes, else two
- * nodes share an instance; call with the dialog's entry locked */
+/* a dialog found by id must also be the call the packet describes;
+ * call with the dialog's entry locked */
 static int dlg_repl_id_collision(struct dlg_cell *dlg, str *callid,
 		str *ftag, const char *what)
 {
-	str *loc_ftag = &dlg->legs[DLG_CALLER_LEG].tag;
+	static str no_tag = str_init("-");
+	/* dlg_db_sync links a dialog before it has legs: not our call yet */
+	str *loc_ftag = dlg->legs ? &dlg->legs[DLG_CALLER_LEG].tag : &no_tag;
+	str *did;
 
-	if (str_match(&dlg->callid, callid) &&
+	if (dlg->legs && str_match(&dlg->callid, callid) &&
 	(!ftag || str_match(loc_ftag, ftag)))
 		return 0;
 
 	/* value packets carry no From tag */
-	if (ftag)
-		LM_ERR("dialog id collision [%u:%u], same instance_id on two nodes?: "
-			"ignoring replicated %s for "
-			"callid |%.*s| ftag |%.*s|, local dialog has callid |%.*s| "
-			"ftag |%.*s|\n", dlg->h_entry, dlg->h_id, what,
-			callid->len, callid->s, ftag->len, ftag->s,
-			dlg->callid.len, dlg->callid.s, loc_ftag->len, ZSW(loc_ftag->s));
-	else
-		LM_ERR("dialog id collision [%u:%u], same instance_id on two nodes?: "
-			"ignoring replicated %s for "
-			"callid |%.*s|, local dialog has callid |%.*s|\n",
-			dlg->h_entry, dlg->h_id, what, callid->len, callid->s,
-			dlg->callid.len, dlg->callid.s);
+	if (!ftag)
+		ftag = &no_tag;
+	did = dlg_get_did(dlg);
+	LM_ERR("dialog id collision on %.*s: ignoring replicated %s for "
+		"callid |%.*s| ftag |%.*s|, the id is held here by "
+		"callid |%.*s| ftag |%.*s|\n", did ? did->len : 0, did ? did->s : "",
+		what, callid->len, callid->s, ftag->len, ftag->s,
+		dlg->callid.len, dlg->callid.s, loc_ftag->len, ZSW(loc_ftag->s));
 	return 1;
 }
 
@@ -264,17 +263,17 @@ int dlg_replicated_create(bin_packet_t *packet, struct dlg_cell *cell,
 			get_dlg_unsafe(d_entry, &callid, &from_tag, &to_tag, &dlg);
 
 		if (dlg) {
-			/* another call with this id: only log it; the local dialog still
-			 * gets the sync flags below, or SYNC_DONE would drop it */
-			if (pkg_ver >= DLG_BIN_V4)
-				dlg_repl_id_collision(dlg, &callid, &from_tag, "create");
-
 			LM_DBG("Dialog with ci '%.*s' is already created\n",
 			       callid.len, callid.s);
 			/* unmark dlg as loaded from DB (otherwise it would have been
 			 * dropped later when syncing from cluster is done) */
-			dlg->flags &= ~DLG_FLAG_FROM_DB;
-			if (from_sync || *dlg_sync_in_progress)
+			if (pkg_ver < DLG_BIN_V4 ||
+			!dlg_repl_id_collision(dlg, &callid, &from_tag, "create"))
+				dlg->flags &= ~DLG_FLAG_FROM_DB;
+			/* a live local dialog is kept over SYNC_DONE, a DB one only
+			 * when the packet was for it */
+			if (!(dlg->flags & DLG_FLAG_FROM_DB) &&
+			(from_sync || *dlg_sync_in_progress))
 				dlg->flags |= DLG_FLAG_SYNCED;
 
 			dlg_unlock(d_table, d_entry);
@@ -305,9 +304,7 @@ int dlg_replicated_create(bin_packet_t *packet, struct dlg_cell *cell,
 	dlg->start_ts = start_ts;
 	dlg->state = state;
 
-	/* next_id follows the max value of all replicated ids */
-	if (d_table->entries[dlg_h_idx(dlg->h_entry)].next_id <= dlg->h_id)
-		d_table->entries[dlg_h_idx(dlg->h_entry)].next_id = dlg->h_id + 1;
+	dlg_follow_id(d_entry, dlg->h_entry, dlg->h_id);
 
 	DLG_BIN_POP(str, packet, sock, pre_linking_error);
 
@@ -542,7 +539,6 @@ int dlg_replicated_update(bin_packet_t *packet)
 	else
 		get_dlg_unsafe(d_entry, &call_id, &from_tag, &to_tag, &dlg);
 
-	/* the id is taken by another call: do not build a duplicate either */
 	if (dlg && pkg_ver >= DLG_BIN_V4 &&
 	dlg_repl_id_collision(dlg, &call_id, &from_tag, "update")) {
 		dlg_unlock(d_table, d_entry);
@@ -810,7 +806,7 @@ malformed:
  */
 int dlg_replicated_cseq_updated(bin_packet_t *packet)
 {
-	str call_id, from_tag, to_tag;
+	str call_id, from_tag, to_tag, *ftag;
 	unsigned int dir, dst_leg = -1;
 	unsigned int cseq;
 	struct dlg_cell *dlg;
@@ -846,6 +842,13 @@ int dlg_replicated_cseq_updated(bin_packet_t *packet)
 			call_id.len, call_id.s, from_tag.len, from_tag.s);
 		goto unlock;
 	}
+
+	/* the caller's tag comes second when the cseq is the caller leg's */
+	ftag = dlg->legs && str_match(&dlg->legs[DLG_CALLER_LEG].tag, &to_tag) ?
+		&to_tag : &from_tag;
+	if (pkg_ver >= DLG_BIN_V4 &&
+	dlg_repl_id_collision(dlg, &call_id, ftag, "cseq"))
+		goto unlock;
 
 	if (dlg->state == DLG_STATE_DELETED) {
 		LM_DBG("dialog already deleted (callid: |%.*s| ftag: |%.*s|\n",
@@ -951,6 +954,18 @@ do { \
 		bin_push_str(_packet, NULL); \
 	} \
 } while(0)
+
+/* the receivers refuse an instance above DLG_INSTANCE_MAX (bad DB row) */
+static int dlg_repl_bad_instance(struct dlg_cell *dlg)
+{
+	if (dlg_h_inst(dlg->h_entry) <= DLG_INSTANCE_MAX)
+		return 0;
+
+	LM_WARN("not replicating dialog [%x:%x] callid |%.*s|: instance %u "
+		"is above %d\n", dlg->h_entry, dlg->h_id, dlg->callid.len,
+		dlg->callid.s, dlg_h_inst(dlg->h_entry), DLG_INSTANCE_MAX);
+	return 1;
+}
 
 void bin_push_dlg(bin_packet_t *packet, struct dlg_cell *dlg)
 {
@@ -1071,6 +1086,9 @@ void replicate_dialog_created(struct dlg_cell *dlg)
 		goto no_send;
 	}
 
+	if (dlg_repl_bad_instance(dlg))
+		goto no_send;
+
 	if (bin_init(&packet, &dlg_repl_cap, REPLICATION_DLG_CREATED, BIN_VERSION, 0) != 0)
 		goto init_error;
 
@@ -1121,6 +1139,9 @@ void replicate_dialog_updated(struct dlg_cell *dlg)
 		goto end;
 	}
 
+	if (dlg_repl_bad_instance(dlg))
+		goto end;
+
 	if (bin_init(&packet, &dlg_repl_cap, REPLICATION_DLG_UPDATED, BIN_VERSION, 0) != 0)
 		goto init_error;
 
@@ -1158,6 +1179,9 @@ void replicate_dialog_deleted(struct dlg_cell *dlg)
 {
 	bin_packet_t packet;
 
+	if (dlg_repl_bad_instance(dlg))
+		return;
+
 	if (bin_init(&packet, &dlg_repl_cap, REPLICATION_DLG_DELETED, BIN_VERSION, 1024) != 0)
 		goto error;
 
@@ -1186,6 +1210,9 @@ void replicate_dialog_cseq_updated(struct dlg_cell *dlg, int leg)
 {
 	bin_packet_t packet;
 
+	if (dlg_repl_bad_instance(dlg))
+		return;
+
 	if (bin_init(&packet, &dlg_repl_cap, REPLICATION_DLG_CSEQ,
 			BIN_VERSION, 512) != 0)
 		goto error;
@@ -1213,7 +1240,7 @@ void replicate_dialog_value(struct dlg_cell *dlg, str *name, int_str *val, int t
 {
 	bin_packet_t packet;
 
-	if (dlg_event_is_replicated)
+	if (dlg_event_is_replicated || dlg_repl_bad_instance(dlg))
 		return;
 
 	if (bin_init(&packet, &dlg_repl_cap, REPLICATION_DLG_VALUE,
@@ -1331,6 +1358,9 @@ static int receive_sync_request(int node_id)
 		for (dlg = d_table->entries[i].first; dlg; dlg = dlg->next) {
 			if (dlg->state != DLG_STATE_CONFIRMED_NA &&
 			        dlg->state != DLG_STATE_CONFIRMED)
+				continue;
+
+			if (dlg_repl_bad_instance(dlg))
 				continue;
 
 			sync_packet = clusterer_api.sync_chunk_start(&dlg_repl_cap,

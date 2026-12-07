@@ -249,6 +249,16 @@ struct dlg_cell *get_current_dialog();
 
 extern int dlg_instance_id;
 
+/* keep next_id above a learned id of our own instance, as only those can
+ * meet the ids given by link_dlg_unsafe(); call with the entry locked */
+static inline void dlg_follow_id(struct dlg_entry *d_entry,
+		unsigned int h_entry, unsigned int h_id)
+{
+	if (dlg_h_inst(h_entry) == (unsigned int)dlg_instance_id &&
+	h_id != 0xFFFFFFFF && d_entry->next_id <= h_id)
+		d_entry->next_id = h_id + 1;
+}
+
 #define dlg_lock(_table, _entry) \
 		lock_set_get( (_table)->locks, (_entry)->lock_idx);
 #define dlg_unlock(_table, _entry) \

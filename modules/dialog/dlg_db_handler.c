@@ -633,9 +633,17 @@ static int load_dialog_info_from_db(int dlg_hash_size)
 			GET_STR_VALUE(from_tag, values, 3, 1, 0);
 			GET_STR_VALUE(to_tag, values, 5, 1, 0);
 
+			if (dlg_h_inst(hash_entry) > DLG_INSTANCE_MAX) {
+				LM_ERR("dialog instance %u is above %d (bucket %u, id %u) "
+					"-> skipping\n", dlg_h_inst(hash_entry), DLG_INSTANCE_MAX,
+					dlg_h_idx(hash_entry), hash_id);
+				continue;
+			}
+
 			if (dlg_h_idx(hash_entry) >= d_table->size) {
-				LM_ERR("dialog %u:%u does not fit hash_size %u -> skipping\n",
-					hash_entry, hash_id, d_table->size);
+				LM_ERR("dialog bucket %u (instance %u, id %u) does not fit "
+					"hash_size %u -> skipping\n", dlg_h_idx(hash_entry),
+					dlg_h_inst(hash_entry), hash_id, d_table->size);
 				continue;
 			}
 
@@ -656,7 +664,7 @@ static int load_dialog_info_from_db(int dlg_hash_size)
 				 *    creating different dialogs with different hash IDs - in
 				 *    this case we shall learn the new dialog (Ticket #2311)
 				 */
-				if (dlg->h_id == hash_id) {
+				if (dlg->h_id == hash_id && dlg->h_entry == hash_entry) {
 					dlg_unlock(d_table, d_entry);
 					LM_DBG("dialog already exists, skipping (ci: %.*s, did: %u.%u)\n",
 							callid.len, callid.s, hash_entry, hash_id);
@@ -677,9 +685,10 @@ static int load_dialog_info_from_db(int dlg_hash_size)
 				LM_ERR("inconsistent hash data in the dialog database: "
 					"you may have restarted opensips using a different "
 					"hash_size: please erase %.*s database and restart\n"
-					"dlg : %u, db : %u\n",
+					"dlg bucket : %u, db bucket : %u (instance %u)\n",
 					dialog_table_name.len, dialog_table_name.s,
-					dlg->h_entry,hash_entry);
+					dlg_h_idx(dlg->h_entry), dlg_h_idx(hash_entry),
+					dlg_h_inst(hash_entry));
 				shm_free(dlg);
 				continue;
 			}
@@ -690,9 +699,7 @@ static int load_dialog_info_from_db(int dlg_hash_size)
 			dlg->h_entry = hash_entry;
 			dlg->h_id = hash_id;
 
-			/* next_id follows the max value of all loaded ids */
-			if (d_table->entries[dlg_h_idx(dlg->h_entry)].next_id <= dlg->h_id)
-				d_table->entries[dlg_h_idx(dlg->h_entry)].next_id = dlg->h_id + 1;
+			dlg_follow_id(d_entry, hash_entry, hash_id);
 
 			GET_STR_VALUE(to_tag, values, 5, 1, 1);
 
@@ -1941,9 +1948,17 @@ static int sync_dlg_db_mem(void)
 			GET_STR_VALUE(from_tag, values, 3, 1, 0);
 			GET_STR_VALUE(to_tag, values, 5, 1, 0);
 
+			if (dlg_h_inst(hash_entry) > DLG_INSTANCE_MAX) {
+				LM_ERR("dialog instance %u is above %d (bucket %u, id %u) "
+					"-> skipping\n", dlg_h_inst(hash_entry), DLG_INSTANCE_MAX,
+					dlg_h_idx(hash_entry), hash_id);
+				continue;
+			}
+
 			if (dlg_h_idx(hash_entry) >= d_table->size) {
-				LM_ERR("dialog %u:%u does not fit hash_size %u -> skipping\n",
-					hash_entry, hash_id, d_table->size);
+				LM_ERR("dialog bucket %u (instance %u, id %u) does not fit "
+					"hash_size %u -> skipping\n", dlg_h_idx(hash_entry),
+					dlg_h_inst(hash_entry), hash_id, d_table->size);
 				continue;
 			}
 
@@ -1988,9 +2003,7 @@ static int sync_dlg_db_mem(void)
 				dlg->h_entry = hash_entry;
 				dlg->h_id = hash_id;
 
-				/* next_id follows the max value of all loaded ids */
-				if (d_table->entries[dlg_h_idx(dlg->h_entry)].next_id <= dlg->h_id)
-					d_table->entries[dlg_h_idx(dlg->h_entry)].next_id = dlg->h_id + 1;
+				dlg_follow_id(d_entry, hash_entry, hash_id);
 
 				dlg->start_ts	= VAL_INT(values+6);
 

@@ -189,7 +189,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 		}
 	}
 	if (dlg_api.is_mod_flag_set(dlg,TOPOH_DID_IN_USER))
-		prefix_len += RR_DLG_PARAM_SIZE + 1;
+		prefix_len += RR_DLG_PARAM_SIZE + 2; /* the 'X' of no user, @ */
 
 	prefix = pkg_malloc(prefix_len);
 	if (!prefix) {
@@ -266,7 +266,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 		n = (prefix_len-1)/*len without @*/ - (p-prefix);
 		if (int2reverse_hex( &p, &n, dlg->h_entry)==-1) {
 			LM_ERR("int2reverse_hex on entry failed with buf size %d\n",n);
-			return -1;
+			goto error;
 		}
 		/* add '.' */
 		*(p++) = DLG_SEPARATOR;
@@ -274,7 +274,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 		n = (prefix_len-1)/*len without @*/ - (p-prefix);
 		if (int2reverse_hex( &p, &n, dlg->h_id)==-1) {
 			LM_ERR("int2reverse_hex on id failed with buf size %d\n",n);
-			return -1;
+			goto error;
 		}
 	}
 	if (p!=prefix+5)
@@ -292,13 +292,13 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 
 		n = RR_DLG_PARAM_SIZE - (p-p_init);
 		if (int2reverse_hex( &p, &n, dlg->h_entry)==-1)
-			return -1;
+			goto error;
 
 		*(p++) = DLG_SEPARATOR;
 
 		n = RR_DLG_PARAM_SIZE - (p-p_init);
 		if (int2reverse_hex( &p, &n, dlg->h_id)==-1)
-			return -1;
+			goto error;
 	}
 
 	if (th_param_list) {
