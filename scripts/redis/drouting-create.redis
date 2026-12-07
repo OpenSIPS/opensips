@@ -1,0 +1,13 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:dr_gateways __idxok "gwid"
+HSET schema:dr_gateways __format 2 __cols "id gwid type address strip pri_prefix attrs probe_mode state socket description" __pk id id int,auto,unsigned gwid string type int,unsigned address string strip int,unsigned pri_prefix string,null attrs string,null probe_mode int,unsigned state int,unsigned socket string,null description string,null __default:type "0" __default:strip "0" __default:probe_mode "0" __default:state "0" __index "gwid"
+HSET version:dr_gateways table_name dr_gateways table_version 6
+HSET schema:dr_rules __format 2 __cols "ruleid groupid prefix timerec priority routeid gwlist sort_alg sort_profile attrs description" __pk ruleid ruleid int,auto,unsigned groupid string prefix string timerec string,null priority int routeid string,null gwlist string,null sort_alg string sort_profile int,null,unsigned attrs string,null description string,null __default:priority "0" __default:sort_alg "N"
+HSET version:dr_rules table_name dr_rules table_version 4
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:dr_carriers __idxok "carrierid"
+HSET schema:dr_carriers __format 2 __cols "id carrierid gwlist flags sort_alg state attrs description" __pk id id int,auto,unsigned carrierid string gwlist string flags int,unsigned sort_alg string state int,unsigned attrs string,null description string,null __default:flags "0" __default:sort_alg "N" __default:state "0" __index "carrierid"
+HSET version:dr_carriers table_name dr_carriers table_version 3
+HSET schema:dr_groups __format 2 __cols "id username domain groupid description" __pk id id int,auto,unsigned username string domain string,null groupid int,unsigned description string,null __default:groupid "0"
+HSET version:dr_groups table_name dr_groups table_version 2
+HSET schema:dr_partitions __format 2 __cols "id partition_name db_url drd_table drr_table drg_table drc_table ruri_avp gw_id_avp gw_priprefix_avp gw_sock_avp rule_id_avp rule_prefix_avp carrier_id_avp" __pk id id int,auto,unsigned partition_name string db_url string drd_table string,null drr_table string,null drg_table string,null drc_table string,null ruri_avp string,null gw_id_avp string,null gw_priprefix_avp string,null gw_sock_avp string,null rule_id_avp string,null rule_prefix_avp string,null carrier_id_avp string,null
+HSET version:dr_partitions table_name dr_partitions table_version 1

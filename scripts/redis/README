@@ -1,0 +1,201 @@
+db_redis provisioning files
+===========================
+
+These files provision table schemas for the db_redis module. Load the
+ones for the modules you intend to back with Redis (add -c when talking
+to a Redis Cluster):
+
+    redis-cli [-c] < dialog-create.redis
+
+Note: redis-cli piped input does not support comment lines, so these
+files contain commands only. They use HSET with several fields, which
+needs Redis 4.0 or later, and one EVAL per table that has indexes (see
+"Indexes" and "Range indexes"), so the user needs the right to run
+scripts.
+
+Available files
+---------------
+
+There is one <group>-create.redis file for each schema group in
+db/schema (dialog-create.redis, usrloc-create.redis, ...). They are
+generated from the db/schema XML files by "make dbschema" (stylesheet
+docs/dbschema/xsl/redis.xsl), so edit the XML, not these files.
+
+Each file is self-contained: it also (re)creates the small "version"
+table schema, so loading any file on its own is enough.
+
+Data model
+----------
+
+A table schema is the hash "schema:<table>" holding:
+
+    __format           -> 2
+    __cols             -> ordered, space-separated column names
+    __pk               -> primary-key column name
+    <column>           -> type[,null][,auto][,unsigned]
+    __default:<column> -> default value of the column
+    __index            -> space-separated names of the indexed columns
+    __idxok            -> the indexed columns whose index may be used
+    __rindex           -> the columns with a range index
+    __ridxok           -> the "__rindex" columns whose index may be used
+
+A schema hash without "__format" is taken as the old format: the module
+then does not refuse a missing value for a NOT NULL column.
+
+where type is one of: int, bigint, double, string, blob, datetime.
+"null" marks a column that may be NULL, "unsigned" an int or bigint
+column that holds no negative values. The "auto" attribute marks an
+auto-increment primary key, emulated by the module through INCR on
+"seq:<table>".
+
+A "__default:<column>" field exists only for a column with a non-NULL
+default in db/schema; its value is the default exactly as written
+there ("" is the empty string, datetime defaults have the form
+"1900-01-01 00:00:01").
+
+Rows are stored as hashes at "<table>:<pk value>", one field per
+non-NULL column. The "version" table is provisioned like any other
+table, with one row per served table, e.g.:
+
+    HSET version:dialog table_name dialog table_version 12
+
+Provisioning rows
+-----------------
+
+Tables that OpenSIPS only reads (dispatcher, clusterer, ...) are filled
+by hand, one HSET per row. Take the value of an "auto" primary key from
+INCR on "seq:<table>" (an id written without it leaves the sequence
+behind, and a later insert through OpenSIPS then fails as a duplicate),
+store the primary key as a field as well, and give every column that is
+not marked "null" a value. A missing field reads as NULL, except for a
+column that is not "null" and has a default: that one reads as its
+default, but is not found through an index. Write numbers without
+leading zeros and a datetime as a Unix timestamp in seconds; a value
+that does not fit its column type is read as NULL and logged as an
+error once per process. If the
+table has indexes of either kind, add the entries of the row (see
+"Indexes" and "Range indexes"). For example:
+
+    INCR seq:dispatcher
+    HSET dispatcher:1 id 1 setid 1 destination sip:10.0.0.10:5060 state 0 probe_mode 0 weight 1 priority 0
+
+Indexes
+-------
+
+"__index" names the columns with an equality index: the first column of
+every <index> of the table in db/schema (not the primary key, not a blob
+or double column), plus the ones db_redis needs itself (the list is in
+redis.xsl: location.username). The insert-only log tables acc,
+missed_calls and sip_trace get no index (also listed in redis.xsl). Every
+write to an indexed table costs extra commands, so remove a column from
+"__index" before the first use of a table when OpenSIPS never looks rows
+up by it.
+
+An index is one Redis SET per column value, holding the primary keys of
+the rows with that value:
+
+    idx:<table>:<column>:<value>         value of up to 64 bytes
+    idx:<table>:<column>#<sha1 hex>      longer value: SHA1 of the value
+
+<value> is the text stored in the row hash (a datetime is a Unix
+timestamp). NULL (a missing field) is not indexed.
+
+The module keeps the sets up to date for every row it writes, but reads
+through an index only when "__idxok" names the column; otherwise it
+scans the table. It reads "__idxok" every 5 seconds; while the field
+cannot be read it goes on with what it read last. The files here set "__idxok" only when the schema hash
+does not exist yet (the EVAL line), that is for a new, empty table.
+Loading a file over an existing schema never changes "__idxok".
+
+Rows written by hand need their entries too:
+
+    HSET location:7 contact_id 7 username alice ...
+    SADD idx:location:username:alice 7
+
+To add an index to a table that already has rows (or to repair one):
+
+ 1. HSET schema:<table> __index "<all indexed columns>"
+    and make sure "__idxok" does not name the column yet.
+ 2. Restart every OpenSIPS that uses the table: a schema is read once
+    per process, and from now on every writer keeps the index.
+ 3. Build the entries of the existing rows (below).
+ 4. HSET schema:<table> __idxok "<all usable columns>"
+    The module reads this field every 5 seconds; no restart.
+
+Step 3 for one table T and column C, on a single server or, with -c
+and run once per master node (HOST:PORT), on a cluster:
+
+    T=location; C=username
+    S="local v=redis.call('HGET',KEYS[1],ARGV[2]) if not v then return '' end local p='idx:'..ARGV[1]..':'..ARGV[2] if #v>64 then return p..'#'..redis.sha1hex(v) end return p..':'..v"
+    redis-cli -c -h HOST -p PORT --scan --pattern "$T:*" | while IFS= read -r key; do
+        idx=$(redis-cli -c -h HOST -p PORT EVAL "$S" 1 "$key" "$T" "$C")
+        [ -n "$idx" ] && redis-cli -c -h HOST -p PORT SADD "$idx" "${key#$T:}" >/dev/null
+    done
+
+It can run while OpenSIPS works; entries it adds for rows that change
+meanwhile are removed by the module when it meets them. It does not
+handle keys or values with a newline, and it indexes the stored text as
+it is: a value must be stored the way the module writes it (no leading
+zeros, a datetime as a number), and a row without the field is not
+indexed even when the column has a default.
+
+To stop using an index: take the column out of "__idxok", wait 5
+seconds, take it out of "__index", restart OpenSIPS, then delete the
+keys "idx:<table>:<column>:*" and "idx:<table>:<column>#*".
+
+Range indexes
+-------------
+
+"__rindex" names the columns with a range index, which serves the
+conditions <, <=, > and >= on the column. Only an int, bigint or
+datetime column that is not the primary key can have one. The list is in
+redis.xsl: location.expires, which the usrloc expiry timer and the
+NAT-ping contact load filter on; without it both walk the whole database
+on every timer tick.
+
+A range index is one Redis sorted set per column:
+
+    zidx:<table>:<column>     member "<value>:<pk>", score <value>
+
+<value> is the number stored in the row hash (a datetime is a Unix
+timestamp), <pk> the primary key of the row. A row with a NULL (missing)
+value has no member. The module adds the member before it writes the
+row and removes the old one afterwards, as for the other indexes; every
+row found through the index is read and checked. Each write that changes
+the column costs four more commands (two for a new row).
+
+The module reads through a range index only when "__ridxok" names the
+column; the files here set it together with "__idxok", only when the
+schema hash does not exist yet. Loading a new file over the schema of a
+table that already has rows therefore adds "__rindex", but the index is
+not used before it is built and "__ridxok" is set by hand.
+
+Rows written by hand need their member:
+
+    HSET location:7 contact_id 7 username alice expires 1796658385 ...
+    ZADD zidx:location:expires 1796658385 1796658385:7
+
+To add a range index to a table that already has rows (or to repair
+one), follow the four steps of "Indexes" with "__rindex" and "__ridxok"
+in place of "__index" and "__idxok". Step 3 for one table T and column
+C, on a single server or, with -c and run once per master node
+(HOST:PORT), on a cluster:
+
+    T=location; C=expires
+    redis-cli -c -h HOST -p PORT --scan --pattern "$T:*" | while IFS= read -r key; do
+        v=$(redis-cli -c -h HOST -p PORT HGET "$key" "$C")
+        [ -n "$v" ] && redis-cli -c -h HOST -p PORT ZADD "zidx:$T:$C" "$v" "$v:${key#$T:}" >/dev/null
+    done
+
+It can run while OpenSIPS works; a member it adds for a row that
+changes meanwhile is removed by the module when it meets it. The value
+must be stored the way the module writes it: a whole number without
+leading zeros (a row with anything else gets no usable member).
+
+To stop using a range index: take the column out of "__ridxok", wait 5
+seconds, take it out of "__rindex", restart OpenSIPS, then delete the
+key "zidx:<table>:<column>".
+
+A query through a range index reads the members a page at a time (the
+scan_count parameter); all members with one and the same value are read
+in one reply.

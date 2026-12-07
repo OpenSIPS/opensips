@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:userblacklist __idxok "username"
+HSET schema:userblacklist __format 2 __cols "id username domain prefix whitelist" __pk id id int,auto,unsigned username string domain string prefix string whitelist int __default:username "" __default:domain "" __default:prefix "" __default:whitelist "0" __index "username"
+HSET version:userblacklist table_name userblacklist table_version 2
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:globalblacklist __idxok "prefix"
+HSET schema:globalblacklist __format 2 __cols "id prefix whitelist description" __pk id id int,auto,unsigned prefix string whitelist int description string,null __default:prefix "" __default:whitelist "0" __index "prefix"
+HSET version:globalblacklist table_name globalblacklist table_version 2

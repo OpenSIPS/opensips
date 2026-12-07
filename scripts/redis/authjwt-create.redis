@@ -1,0 +1,6 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:jwt_profiles __idxok "tag"
+HSET schema:jwt_profiles __format 2 __cols "id tag sip_username" __pk id id int,auto,unsigned tag string sip_username string __index "tag"
+HSET version:jwt_profiles table_name jwt_profiles table_version 1
+HSET schema:jwt_secrets __format 2 __cols "id corresponding_tag secret start_ts end_ts" __pk id id int,auto,unsigned corresponding_tag string secret string start_ts int end_ts int
+HSET version:jwt_secrets table_name jwt_secrets table_version 1

@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:imc_rooms __idxok "name"
+HSET schema:imc_rooms __format 2 __cols "id name domain flag" __pk id id int,auto,unsigned name string domain string flag int __index "name"
+HSET version:imc_rooms table_name imc_rooms table_version 2
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:imc_members __idxok "username"
+HSET schema:imc_members __format 2 __cols "id username domain room flag" __pk id id int,auto,unsigned username string domain string room string flag int __index "username"
+HSET version:imc_members table_name imc_members table_version 2
