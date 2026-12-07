@@ -83,10 +83,9 @@ typedef struct _nats_cachedb_con {
                                          * Obtained from nats_pool_get_kv()
                                          * and cached here.  Becomes stale
                                          * after a reconnection. */
-    char *bucket_name;                  /* KV bucket name string (heap
-                                         * allocated, freed on destroy).
-                                         * Corresponds to the "database"
-                                         * portion of the cachedb URL. */
+    char *bucket_name;                  /* KV bucket name: the "database"
+                                         * part of the cachedb URL (owned
+                                         * by id), else kv_bucket. */
     nats_epoch_t kv_epoch;              /* epoch tag of the kv
                                          * handle (modules-contrib/nats/nats_epoch.h);
                                          * see nats_con_refresh_kv(). */
