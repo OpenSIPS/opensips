@@ -374,6 +374,7 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 	str* client_id = NULL;
 	unsigned int logic_restored = 0;
 	struct b2b_params init_params;
+	int confirmed = 0;
 
 	LM_DBG("Add tuple key [%.*s]\n", tuple->key->len, tuple->key->s);
 	if(b2bl_parse_key(tuple->key, &hash_index, &local_index)< 0)
@@ -399,6 +400,11 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 	shm_tuple->lifetime = tuple->lifetime;
 	B2BL_LOCK_RELEASE(hash_index);
 	shm_tuple->state= tuple->state;
+
+	/* the entity state is not stored: the legs of a tuple that is not
+	 * in the middle of a bridge are established dialogs */
+	if (!IS_BRIDGING_STATE(tuple->state) && tuple->state != B2B_CANCEL_STATE)
+		confirmed = 1;
 
 	/* add entities */
 	for(i=0; i< MAX_BRIDGE_ENT; i++)
@@ -435,6 +441,9 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 			goto error;
 		}
 		
+		if (confirmed)
+			entity->state = B2BL_ENT_CONFIRMED;
+
 		shm_tuple->bridge_entities[i]= entity;
 
 		/* put the pointer in clients or servers array */
