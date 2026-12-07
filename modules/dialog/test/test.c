@@ -14,6 +14,7 @@
 #include "../dlg_vals.h"
 #include "../dlg_db_handler.h"
 #include "../dlg_hash.h"
+#include "../dlg_handlers.h"
 #include "../dlg_timer.h"
 
 #ifndef FAKE_DIALOG_TL
@@ -423,17 +424,221 @@ static void test_dlg_wheel_wrap(void)
 	w_teardown();
 }
 
-static void test_dlg_instance_id(void)
+static int did_round_trip(unsigned int idx, unsigned int inst,
+		unsigned int h_id)
 {
 	struct dlg_cell dlg = {0};
+	unsigned int h_entry = 0, id = 0;
+	str *did;
 
-	dlg.h_entry = dlg_h_entry(DLG_HASH_SIZE_MAX - 1, DLG_INSTANCE_MAX);
+	dlg.h_entry = dlg_h_entry(idx, inst);
+	dlg.h_id = h_id;
+	did = dlg_get_did(&dlg);
+	return did && did->len <= (int)DLG_DID_SIZE &&
+		parse_dlg_did(did, &h_entry, &id) == 0 &&
+		h_entry == dlg.h_entry && id == h_id &&
+		dlg_h_idx(h_entry) == idx && dlg_h_inst(h_entry) == inst;
+}
+
+static int did_parses(char *s, int len)
+{
+	unsigned int h_entry, h_id;
+	str did = {s, len};
+
+	return parse_dlg_did(&did, &h_entry, &h_id) == 0;
+}
+
+static int db_id_round_trip(unsigned int idx, unsigned int inst,
+		unsigned int h_id)
+{
+	struct dlg_cell dlg = {0};
+	unsigned int h_entry, id;
+	long long db_id;
+
+	dlg.h_entry = dlg_h_entry(idx, inst);
+	dlg.h_id = h_id;
+	db_id = (long long)dlg_get_db_id(&dlg);
+	dlg_parse_db_id(db_id, h_entry, id);
+	return db_id >= 0 && h_entry == dlg.h_entry && id == h_id;
+}
+
+static void test_dlg_instance_id(void)
+{
+	static const unsigned int insts[] = {0, 1, 127};
+	const unsigned int top = DLG_HASH_SIZE_MAX - 1;
+	struct dlg_cell dlg = {0};
+	unsigned int h_entry, h_id, i;
+	int did_ok = 1, db_ok = 1;
+	str *did;
+
+	dlg.h_entry = dlg_h_entry(top, DLG_INSTANCE_MAX);
 	dlg.h_id = 0xFFFFFFFF;
-	ok(dlg_h_idx(dlg.h_entry) == DLG_HASH_SIZE_MAX - 1 &&
+	ok(dlg_h_idx(dlg.h_entry) == top &&
 		dlg_h_inst(dlg.h_entry) == DLG_INSTANCE_MAX,
 		"split the hash index and the instance back from h_entry");
 	ok((long long)dlg_get_db_id(&dlg) > 0,
 		"dialog DB id of the top instance fits a signed bigint");
+
+	ok(dlg_h_entry(0, 0) == 0 && dlg_h_entry(0x2a, 0) == 0x2a &&
+		dlg_h_entry(top, 0) == top,
+		"dialog instance 0 leaves h_entry as the hash index");
+	ok(dlg_h_idx(dlg_h_entry(0, 1)) == 0 &&
+		dlg_h_inst(dlg_h_entry(0, 1)) == 1 &&
+		dlg_h_entry(0, 1) == DLG_HASH_SIZE_MAX,
+		"dialog instance 1 starts right above the top hash index");
+	ok(dlg_h_idx(0xFFFFFFFF) == top && dlg_h_inst(0xFFFFFFFF) == 255 &&
+		dlg_h_inst(0x80000000) > DLG_INSTANCE_MAX,
+		"an h_entry with the top bit set splits to a bounded index and "
+		"an instance above the maximum");
+
+	for (i = 0; i < sizeof insts / sizeof insts[0]; i++) {
+		did_ok &= did_round_trip(0, insts[i], 0) &&
+			did_round_trip(0, insts[i], 0xFFFFFFFF) &&
+			did_round_trip(top, insts[i], 0) &&
+			did_round_trip(top, insts[i], 0xFFFFFFFF) &&
+			did_round_trip(0x2a, insts[i], 0x1f3);
+		db_ok &= db_id_round_trip(0, insts[i], 0) &&
+			db_id_round_trip(0, insts[i], 0xFFFFFFFF) &&
+			db_id_round_trip(top, insts[i], 0) &&
+			db_id_round_trip(top, insts[i], 0xFFFFFFFF);
+	}
+	ok(did_ok, "dialog did round trip with instance 0, 1 and 127");
+	ok(db_ok, "dialog DB id round trip with instance 0, 1 and 127, "
+		"sign bit clear");
+
+	dlg.h_entry = dlg_h_entry(0x2a, 0);
+	dlg.h_id = 0x1f3;
+	did = dlg_get_did(&dlg);
+	ok(did && did->len == 6 && memcmp(did->s, "a2.3f1", 6) == 0,
+		"dialog did of instance 0 is the did without an instance");
+	ok(dlg_get_db_id(&dlg) == ((0x2aULL << 32) | 0x1f3),
+		"dialog DB id of instance 0 is the id without an instance");
+	dlg.h_entry = dlg_h_entry(top, DLG_INSTANCE_MAX);
+	dlg.h_id = 0xFFFFFFFF;
+	did = dlg_get_did(&dlg);
+	ok(did && did->len == 17 &&
+		memcmp(did->s, "fffffff7.ffffffff", 17) == 0,
+		"dialog did of the top instance, index and id is 17 characters");
+
+	dlg_parse_db_id(-1LL, h_entry, h_id);
+	ok(dlg_h_inst(h_entry) > DLG_INSTANCE_MAX && h_id == 0xFFFFFFFF,
+		"a negative dialog DB id splits to an instance above the maximum");
+}
+
+static void test_dlg_did_parse(void)
+{
+	unsigned int h_entry = 0, h_id = 0;
+	str did = str_init("12345678.9abcdef0");
+
+	ok(parse_dlg_did(&did, &h_entry, &h_id) == 0 &&
+		h_entry == 0x87654321 && h_id == 0x0fedcba9,
+		"parsed a did with 8 hex digits in each part");
+	ok(did_parses("0.0", 3) && did_parses("a2.3f1", 6),
+		"parsed short dids");
+	ok(!did_parses("", 0) && !did_parses(".", 1) && !did_parses("12.", 3) &&
+		!did_parses(".34", 3),
+		"rejected a did with an empty part");
+	ok(!did_parses("1234", 4) && !did_parses("12.34", 2),
+		"rejected a did with no separator inside its length");
+	ok(!did_parses("123456789.1", 11) && !did_parses("1.123456789", 11) &&
+		!did_parses("21000030ff.1", 12),
+		"rejected a did with more than 8 hex digits in a part");
+	ok(!did_parses("1g.1", 4) && !did_parses("1.-1", 4),
+		"rejected a did with a non hex digit");
+}
+
+static void test_dlg_follow_id(void)
+{
+	struct dlg_entry e = {0};
+	int saved = dlg_instance_id;
+
+	dlg_instance_id = 3;
+	e.next_id = 10;
+	dlg_follow_id(&e, dlg_h_entry(5, 3), 20);
+	ok(e.next_id == 21, "next_id follows an id of the own instance");
+	dlg_follow_id(&e, dlg_h_entry(5, 3), 7);
+	dlg_follow_id(&e, dlg_h_entry(5, 3), 20);
+	ok(e.next_id == 21, "next_id stays above the ids it followed");
+	dlg_follow_id(&e, dlg_h_entry(5, 4), 100);
+	dlg_follow_id(&e, dlg_h_entry(5, 0), 100);
+	ok(e.next_id == 21, "next_id ignores the ids of other instances");
+	dlg_follow_id(&e, dlg_h_entry(5, 3), 0xFFFFFFFF);
+	dlg_follow_id(&e, dlg_h_entry(5, 4), 0xFFFFFFFF);
+	ok(e.next_id == 21, "next_id does not wrap to 0 on id 0xFFFFFFFF");
+	dlg_follow_id(&e, dlg_h_entry(5, 3), 0xFFFFFFFE);
+	ok(e.next_id == 0xFFFFFFFF, "next_id follows up to the last id");
+
+	dlg_instance_id = 0;
+	e.next_id = 10;
+	dlg_follow_id(&e, 5, 20);
+	dlg_follow_id(&e, dlg_h_entry(5, 1), 30);
+	ok(e.next_id == 21,
+		"next_id of instance 0 follows the ids without an instance only");
+	dlg_instance_id = saved;
+}
+
+/* two dialogs in one bucket with the same h_id and another instance */
+static void test_dlg_instance_lookup(void)
+{
+	static str ci = str_init("dlg-instance-lookup-test");
+	static str uri = str_init("sip:test@localhost");
+	static str tag = str_init("ftag");
+	unsigned int other = (dlg_instance_id + 1) & DLG_INSTANCE_MAX;
+	unsigned int third = (dlg_instance_id + 2) & DLG_INSTANCE_MAX;
+	unsigned int idx, h_id;
+	struct dlg_cell *a, *b, *r;
+	char buf[DLG_DID_SIZE];
+	str did, *d;
+
+	a = build_new_dlg(&ci, &uri, &uri, &tag);
+	b = build_new_dlg(&ci, &uri, &uri, &tag);
+	ok(a && b, "built two dialogs for the instance lookup");
+	if (!a || !b)
+		return;
+
+	idx = dlg_h_idx(a->h_entry);
+	ok(dlg_h_inst(a->h_entry) == (unsigned int)dlg_instance_id &&
+		idx < d_table->size,
+		"a new dialog gets the instance of the node");
+	b->h_entry = dlg_h_entry(idx, other);
+	link_dlg(a, 0);
+	link_dlg(b, 0);
+	h_id = b->h_id = a->h_id;
+
+	r = lookup_dlg(a->h_entry, h_id, 0);
+	ok(r == a, "lookup by ids finds the dialog of the own instance");
+	if (r)
+		unref_dlg(r, 1);
+	r = lookup_dlg(b->h_entry, h_id, 0);
+	ok(r == b, "lookup by ids finds the dialog of the other instance");
+	if (r)
+		unref_dlg(r, 1);
+	r = lookup_dlg(dlg_h_entry(idx, third), h_id, 0);
+	ok(r == NULL, "lookup by ids finds nothing for a third instance");
+	if (r)
+		unref_dlg(r, 1);
+
+	d = dlg_get_did(b);
+	did.s = buf;
+	did.len = d ? d->len : 0;
+	memcpy(buf, d ? d->s : "", did.len);
+	r = get_dlg_by_did(&did, 0);
+	ok(r == b, "lookup by did finds the dialog of the other instance");
+	if (r)
+		unref_dlg(r, 1);
+	d = dlg_get_did(a);
+	did.len = d ? d->len : 0;
+	memcpy(buf, d ? d->s : "", did.len);
+	r = get_dlg_by_did(&did, 0);
+	ok(r == a, "lookup by did finds the dialog of the own instance");
+	if (r)
+		unref_dlg(r, 1);
+
+	unref_dlg(a, 1);
+	unref_dlg(b, 1);
+	ok(lookup_dlg(dlg_h_entry(idx, other), h_id, 0) == NULL &&
+		lookup_dlg(dlg_h_entry(idx, dlg_instance_id), h_id, 0) == NULL,
+		"both dialogs are gone after their last unref");
 }
 
 void mod_tests(void)
@@ -448,4 +653,7 @@ void mod_tests(void)
 	test_dlg_timer_deadline();
 	test_dlg_wheel_wrap();
 	test_dlg_instance_id();
+	test_dlg_did_parse();
+	test_dlg_follow_id();
+	test_dlg_instance_lookup();
 }
