@@ -109,6 +109,86 @@ static inline int find_dlist(str* _n, dlist_t** _d)
 }
 
 
+#ifdef REDIS_USRLOC
+/* a failed row returns through the error label, to free the DB result */
+#define ping_row_fail goto error
+
+/* column types of a structured ping query result: 5 strings + contact_id */
+static int db_ping_res_check(const db_res_t *res)
+{
+	int i;
+
+	if (RES_COL_N(res) != 6) {
+		LM_ERR("%d columns in the DB result, expected 6\n", RES_COL_N(res));
+		return -1;
+	}
+
+	for (i = 0; i < 6; i++) {
+		if (i < 5 ? (RES_TYPES(res)[i] == DB_STRING ||
+		             RES_TYPES(res)[i] == DB_STR) :
+		            RES_TYPES(res)[i] == DB_BIGINT)
+			continue;
+		LM_ERR("bad type %d for column %d of the DB result\n",
+		       RES_TYPES(res)[i], i);
+		return -1;
+	}
+
+	return 0;
+}
+
+/* the "contact_id % part_max = part_idx" condition of the raw query */
+static inline int db_ping_row_match(const db_row_t *row,
+		unsigned int part_idx, unsigned int part_max)
+{
+	const db_val_t *cid = ROW_VALUES(row) + 5;
+
+	return !VAL_NULL(cid) && part_max &&
+		(uint64_t)VAL_BIGINT(cid) % part_max == part_idx;
+}
+
+/* ping list of a domain, kept in this process for one pass over the partitions */
+struct db_ping_cache {
+	udomain_t *d;
+	db_res_t *res;
+	time_t loaded;
+	unsigned int first_idx, part_max;
+	struct db_ping_cache *next;
+};
+
+static struct db_ping_cache *db_ping_caches;
+
+static struct db_ping_cache *db_ping_cache_get(udomain_t *d)
+{
+	struct db_ping_cache *pc;
+
+	for (pc = db_ping_caches; pc; pc = pc->next)
+		if (pc->d == d)
+			return pc;
+
+	pc = pkg_malloc(sizeof *pc);
+	if (!pc)
+		return NULL;
+	memset(pc, 0, sizeof *pc);
+	pc->d = d;
+	pc->next = db_ping_caches;
+	db_ping_caches = pc;
+	return pc;
+}
+
+/* stale once its first partition is asked again, or after part_max seconds */
+static inline int db_ping_cache_valid(const struct db_ping_cache *pc,
+		time_t now, unsigned int part_idx, unsigned int part_max)
+{
+	if (!pc->res || pc->part_max != part_max || now < pc->loaded ||
+	now - pc->loaded >= (time_t)part_max)
+		return 0;
+
+	return part_idx != pc->first_idx || now == pc->loaded;
+}
+
+#else
+#define ping_row_fail return -1
+#endif
 static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 		unsigned int flags, unsigned int part_idx,
 		unsigned int part_max, char zero_end, int pack_coords)
@@ -129,6 +209,10 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 	unsigned int dbflags;
 	int needed;
 	int shortage = 0;
+#ifdef REDIS_USRLOC
+	int structured = 0;
+	struct db_ping_cache *pc = NULL;
+#endif
 	uint64_t contact_id;
 	void *record_start;
 
@@ -149,6 +233,56 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 		goto error;
 	}
 
+#ifdef REDIS_USRLOC
+	/* db_redis has no raw queries: plain query, rows filtered in the loop */
+	if (!DB_CAPABILITY(ul_dbf, DB_CAP_RAW_QUERY)) {
+		db_key_t cols[6];
+		db_key_t keys[1];
+		db_op_t ops[1];
+		db_val_t vals[1];
+
+		cols[0] = &received_col;
+		cols[1] = &contact_col;
+		cols[2] = &sock_col;
+		cols[3] = &cflags_col;
+		cols[4] = &path_col;
+		cols[5] = &contactid_col;
+
+		keys[0] = &expires_col;
+		ops[0]  = OP_GT;
+		memset(vals, 0, sizeof vals);
+		VAL_TYPE(vals) = DB_INT;
+		VAL_INT(vals) = (int)now;
+
+		structured = 1;
+
+		pc = db_ping_cache_get(d);
+		if (pc && db_ping_cache_valid(pc, now, part_idx, part_max)) {
+			res = pc->res;
+			goto have_rows;
+		}
+
+		if (pc && pc->res) {
+			ul_dbf.free_result(ul_dbh, pc->res);
+			pc->res = NULL;
+		}
+
+		if (ul_dbf.query(ul_dbh, keys, ops, vals, cols, 1, 6, 0, &res) < 0) {
+			LM_ERR("query failed\n");
+			goto error;
+		}
+
+		if (pc) {
+			pc->res = res;
+			pc->loaded = now;
+			pc->first_idx = part_idx;
+			pc->part_max = part_max;
+		}
+
+		goto have_rows;
+	}
+
+#endif
 	i = snprintf(query_buf, sizeof query_buf, "select %.*s, %.*s, %.*s,"
 #ifdef ORACLE_USRLOC
 	" %.*s, %.*s, %.*s from %s where %.*s > %lld and mod(contact_id, %u) = %u",
@@ -196,10 +330,21 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 		goto error;
 	}
 
+#ifdef REDIS_USRLOC
+have_rows:
+#endif
 	do {
+#ifdef REDIS_USRLOC
+		if (structured && RES_ROW_N(res) > 0 && db_ping_res_check(res) < 0)
+			goto error;
+#endif
 		for (i = 0; i < RES_ROW_N(res); i++) {
 			str_const flag_list;
 			row = RES_ROWS(res) + i;
+#ifdef REDIS_USRLOC
+			if (structured && !db_ping_row_match(row, part_idx, part_max))
+				continue;
+#endif
 			val = ROW_VALUES(row) + 3; /* cflags */
 			flag_list.s   = VAL_STRING(val);
 			flag_list.len = flag_list.s ? strlen(flag_list.s) : 0;
@@ -301,19 +446,19 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 				if (parse_uri(uri.s, uri.len, &puri) < 0) {
 					LM_ERR("failed to parse path URI of next hop: '%.*s'\n",
 					        p1_len, p1);
-					return -1;
+					ping_row_fail;
 				}
 			} else if (r_len > 0) { 
 				if (parse_uri(r, r_len, &puri) < 0) {
 					LM_ERR("failed to parse contact of next hop: '%.*s'\n",
 					        r_len, r);
-					return -1;
+					ping_row_fail;
 				}
 			} else {
 				if (parse_uri(p, p_len, &puri) < 0) {
 					LM_ERR("failed to parse contact of next hop: '%.*s'\n",
 					        p_len, p);
-					return -1;
+					ping_row_fail;
 				}
 			}
 
@@ -359,6 +504,10 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 			buf += sizeof contact_id;
 		}
 
+#ifdef REDIS_USRLOC
+		if (structured)
+			break;
+#endif
 		if (DB_CAPABILITY(ul_dbf, DB_CAP_FETCH)) {
 			if (ul_dbf.fetch_result(ul_dbh, &res, no_rows) < 0) {
 				LM_ERR("fetching rows (1)\n");
@@ -369,6 +518,9 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 
 	} while (RES_ROW_N(res) > 0);
 
+#ifdef REDIS_USRLOC
+	if (!pc)
+#endif
 	ul_dbf.free_result(ul_dbh, res);
 
 	/* len < 0 is possible, if size of the buffer < sizeof c->c.len */
@@ -384,6 +536,10 @@ static int get_domain_db_ucontacts(udomain_t *d, void *buf, int *len,
 	return shortage > 0 ? shortage : 0;
 
 error:
+#ifdef REDIS_USRLOC
+	if (pc && pc->res == res)
+		return -1;
+#endif
 	if (res)
 		ul_dbf.free_result(ul_dbh, res);
 	return -1;
@@ -987,7 +1143,13 @@ int register_udomain(const char* _n, udomain_t** _d)
 	/* Test tables from database if we are gonna
 	 * to use database
 	 */
+#ifdef REDIS_USRLOC
+	/* sql-only on db_redis: a missing or bad table schema fails startup */
+	if (sql_wmode != SQL_NO_WRITE || (cluster_mode == CM_SQL_ONLY &&
+	db_url.len > 6 && !strncasecmp(db_url.s, "redis:", 6))) {
+#else
 	if (sql_wmode != SQL_NO_WRITE) {
+#endif
 		con = ul_dbf.init(&db_url);
 		if (!con) {
 			LM_ERR("failed to open database connection\n");

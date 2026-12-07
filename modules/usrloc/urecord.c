@@ -122,6 +122,10 @@ void free_urecord(urecord_t* _r)
 		shm_free(_r);
 	} else {
 		_r->contacts = NULL;
+#ifdef REDIS_USRLOC
+		/* a static record is used again: it must not keep the freed map */
+		_r->kv_storage = NULL;
+#endif
 	}
 }
 
@@ -895,6 +899,26 @@ int insert_ucontact(urecord_t* _r, str* _contact, ucontact_info_t* _ci,
 		}
 	}
 
+#ifdef REDIS_USRLOC
+	/* sql-only: write now, so that a failed insert fails the caller */
+	if (cluster_mode == CM_SQL_ONLY && !((*_c)->flags & FL_MEM)) {
+		int id;
+
+		if (db_insert_ucontact(*_c, 0, 0) < 0) {
+			LM_ERR("failed to insert in database\n");
+			mem_delete_ucontact(_r, *_c);
+			*_c = NULL;
+			return -1;
+		}
+
+		/* a later write of this contact must name the generated id */
+		id = DB_CAPABILITY(ul_dbf, DB_CAP_LAST_INSERTED_ID) ?
+		        ul_dbf.last_inserted_id(ul_dbh) : 0;
+		(*_c)->contact_id = id > 0 ? id : 0;
+		(*_c)->state = CS_SYNC;
+	}
+
+#endif
 	return 0;
 }
 
@@ -931,6 +955,18 @@ int delete_ucontact(urecord_t* _r, struct ucontact* _c,
 				LM_ERR("failed to sync with db\n");
 		}
 	}
+#ifdef REDIS_USRLOC
+	/* sql-only: delete the row now, so that a failure fails the caller */
+	else if (cluster_mode == CM_SQL_ONLY && _c->expires == UL_EXPIRED_TIME) {
+		if (db_delete_ucontact(_c) < 0) {
+			LM_ERR("failed to remove contact from database\n");
+			return -1;
+		}
+
+		/* no longer in the DB: the flush only drops it from memory */
+		_c->state = CS_NEW;
+	}
+#endif
 
 	return 0;
 }

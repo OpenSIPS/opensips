@@ -884,7 +884,13 @@ int ul_check_db(void)
 		}
 
 		db_caps = DB_CAP_ALL;
+#ifdef REDIS_USRLOC
+		/* db_redis has no raw queries: contacts are loaded with a plain query */
+		if (cluster_mode == CM_SQL_ONLY &&
+		!(db_url.len > 6 && !strncasecmp(db_url.s, "redis:", 6)))
+#else
 		if (cluster_mode == CM_SQL_ONLY)
+#endif
 			db_caps |= DB_CAP_RAW_QUERY;
 
 		if (!DB_CAPABILITY(ul_dbf, db_caps)) {
