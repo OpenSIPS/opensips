@@ -55,6 +55,26 @@ static int set_int(int *dst, const char *name, modparam_t type, void *val)
 
 static int kv_op_timeout_setter(modparam_t type, void *val)
 { return set_int(&nats_pool_kv_op_timeout_ms, "kv_op_timeout_ms", type, val); }
+/* libnats treats an interval of 0 as "no PINGs" and a negative one as
+ * nonsense: both would leave a black-holed broker undetected. */
+static int set_int_min1(int *dst, const char *name, modparam_t type, void *val)
+{
+	if ((type & PARAM_TYPE_MASK(INT_PARAM)) == 0) {
+		LM_ERR("%s: must be an integer\n", name);
+		return -1;
+	}
+	if ((int)(long)val < 1) {
+		LM_ERR("%s: %d is below 1\n", name, (int)(long)val);
+		return -1;
+	}
+	*dst = (int)(long)val;
+	return 0;
+}
+
+static int ping_interval_setter(modparam_t type, void *val)
+{ return set_int_min1(&nats_pool_ping_interval_ms, "ping_interval_ms", type, val); }
+static int max_pings_out_setter(modparam_t type, void *val)
+{ return set_int_min1(&nats_pool_max_pings_out, "max_pings_out", type, val); }
 static int js_ack_timeout_setter(modparam_t type, void *val)
 { return set_int(&nats_pool_js_ack_timeout_ms, "js_ack_timeout_ms", type, val); }
 static int js_publish_retries_setter(modparam_t type, void *val)
@@ -76,6 +96,8 @@ static const struct {
 	{"nkey",               nats_pool_auth_nkey_setter,            STR_PARAM},
 	{"nkey_seed_file",     nats_pool_auth_nkey_seed_file_setter,  STR_PARAM},
 	{"kv_op_timeout_ms",   kv_op_timeout_setter,                  INT_PARAM},
+	{"ping_interval_ms",   ping_interval_setter,                  INT_PARAM},
+	{"max_pings_out",      max_pings_out_setter,                  INT_PARAM},
 	{"js_ack_timeout_ms",  js_ack_timeout_setter,                 INT_PARAM},
 	{"js_publish_retries", js_publish_retries_setter,             INT_PARAM},
 };
@@ -91,6 +113,8 @@ static const param_export_t params[] = {
 	{"creds_file",         STR_PARAM|USE_FUNC_PARAM, (void *)nats_pool_auth_creds_file_setter},
 	{"nkey",               STR_PARAM|USE_FUNC_PARAM, (void *)nats_pool_auth_nkey_setter},
 	{"nkey_seed_file",     STR_PARAM|USE_FUNC_PARAM, (void *)nats_pool_auth_nkey_seed_file_setter},
+	{"ping_interval_ms",   INT_PARAM|USE_FUNC_PARAM, (void *)ping_interval_setter},
+	{"max_pings_out",      INT_PARAM|USE_FUNC_PARAM, (void *)max_pings_out_setter},
 	{0, 0, 0}
 };
 

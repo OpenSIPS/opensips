@@ -129,8 +129,10 @@ NATS_ALIAS_SETTER(js_ack_timeout_ms)
 NATS_ALIAS_SETTER(js_publish_retries)
 NATS_ALIAS_SETTER(nkey)
 NATS_ALIAS_SETTER(nkey_seed_file)
+NATS_ALIAS_SETTER(max_pings_out)
 NATS_ALIAS_SETTER(no_randomize)
 NATS_ALIAS_SETTER(password)
+NATS_ALIAS_SETTER(ping_interval_ms)
 NATS_ALIAS_SETTER(reconnect_buf_size)
 NATS_ALIAS_SETTER(token)
 NATS_ALIAS_SETTER(user)
@@ -153,6 +155,12 @@ static const param_export_t mod_params[] = {
 	 * nats_pool_reconnect_buf_size_decide for the merge contract). */
 	{"reconnect_buf_size",  INT_PARAM|USE_FUNC_PARAM,
 	      (void *)nats_alias_reconnect_buf_size},
+	/* Liveness probing of the shared connection (ONE pool value each;
+	 * see nats_pool_ping_interval_ms in nats_pool.h). */
+	{"ping_interval_ms",    INT_PARAM|USE_FUNC_PARAM,
+	      (void *)nats_alias_ping_interval_ms},
+	{"max_pings_out",       INT_PARAM|USE_FUNC_PARAM,
+	      (void *)nats_alias_max_pings_out},
 	/* JetStream publishes: message ids, ack wait and resends (the
 	 * pool's ack handler reads the two ints; nats_js_retry.h). */
 	{"msg_id",              STR_PARAM|USE_FUNC_PARAM,

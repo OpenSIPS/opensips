@@ -245,7 +245,9 @@ forks. Registrations merge:
 The settings of the shared connection are the parameters of this
 module: [no_randomize](#no_randomize-integer),
 [reconnect_buf_size](#reconnect_buf_size-integer),
-[drain_timeout_ms](#drain_timeout_ms-integer) and the credentials
+[drain_timeout_ms](#drain_timeout_ms-integer),
+[ping_interval_ms](#ping_interval_ms-integer),
+[max_pings_out](#max_pings_out-integer) and the credentials
 ([user](#user-string), [password](#password-string),
 [token](#token-string), [creds_file](#creds_file-string),
 [nkey](#nkey-string), [nkey_seed_file](#nkey_seed_file-string)).
@@ -597,6 +599,62 @@ after that the largest value wins.  A negative value refuses startup.
 ```opensips title="Set drain_timeout_ms parameter"
 ...
 modparam("nats", "drain_timeout_ms", 15000)
+...
+```
+
+
+#### ping_interval_ms (integer)
+
+
+Interval, in milliseconds, at which libnats sends a PING on each
+connection (`natsOptions_SetPingInterval()`).  Together with
+[max_pings_out](#max_pings_out-integer) it sets how long a connection
+to a broker that has stopped answering without closing the socket (a
+black hole: a paused or partitioned node) is kept before libnats
+declares it lost and reconnects to another server: about
+`ping_interval_ms` x (`max_pings_out` + 1).  Until then a request on
+that connection waits for its own timeout (see
+[kv_op_timeout_ms](../cachedb_nats/README.md#kv_op_timeout_ms-integer)).
+Every process has its own connection and sends its own PINGs, so a
+shorter interval costs one small packet pair per connection per
+interval.
+
+
+*event_nats*, *cachedb_nats* and *nats_consumer* accept the same
+parameter and pass it here; the last value set wins.  A value below `1`
+refuses startup.
+
+
+*Default value is "10000" (10 seconds).*
+
+
+```opensips title="Set ping_interval_ms parameter"
+...
+modparam("nats", "ping_interval_ms", 2000)
+...
+```
+
+
+#### max_pings_out (integer)
+
+
+Number of PINGs that may be unanswered before libnats declares the
+connection lost (`natsOptions_SetMaxPingsOut()`); see
+[ping_interval_ms](#ping_interval_ms-integer).  A value of `1` is lost
+as soon as the next PING is due with one still unanswered.
+
+
+*event_nats*, *cachedb_nats* and *nats_consumer* accept the same
+parameter and pass it here; the last value set wins.  A value below `1`
+refuses startup.
+
+
+*Default value is "2".*
+
+
+```opensips title="Set max_pings_out parameter"
+...
+modparam("nats", "max_pings_out", 2)
 ...
 ```
 
