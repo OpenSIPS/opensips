@@ -156,6 +156,18 @@ static int dlg_repl_id_collision(struct dlg_cell *dlg, str *callid,
 	return 1;
 }
 
+#ifdef UNIT_TESTS
+int dlg_test_bin_pop_instance(bin_packet_t *packet, unsigned int *inst)
+{
+	return dlg_bin_pop_instance(packet, inst);
+}
+
+int dlg_test_repl_id_collision(struct dlg_cell *dlg, str *callid, str *ftag)
+{
+	return dlg_repl_id_collision(dlg, callid, ftag, "test");
+}
+#endif
+
 int dlg_init_clustering(void)
 {
 	/* check params and register to clusterer for dialogs and
