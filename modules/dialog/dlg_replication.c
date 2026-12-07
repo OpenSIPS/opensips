@@ -515,15 +515,15 @@ int dlg_replicated_update(bin_packet_t *packet)
 	short pkg_ver = get_bin_pkg_version(packet);
 	int state;
 
-	bin_pop_str(packet, &call_id);
-	bin_pop_str(packet, &from_tag);
-	bin_pop_str(packet, &to_tag);
-	bin_pop_str(packet, &from_uri);
-	bin_pop_str(packet, &to_uri);
+	DLG_BIN_POP(str, packet, call_id, malformed);
+	DLG_BIN_POP(str, packet, from_tag, malformed);
+	DLG_BIN_POP(str, packet, to_tag, malformed);
+	DLG_BIN_POP(str, packet, from_uri, malformed);
+	DLG_BIN_POP(str, packet, to_uri, malformed);
 
-	bin_pop_int(packet, &h_id);
+	DLG_BIN_POP(int, packet, h_id, malformed);
 	if (dlg_bin_pop_instance(packet, &inst) < 0)
-		return -1;
+		goto malformed;
 
 	LM_DBG("replicated update for ['%.*s' '%.*s' '%.*s' '%.*s' '%.*s']\n",
 		call_id.len, call_id.s, from_tag.len, from_tag.s, to_tag.len, to_tag.s,
@@ -564,9 +564,10 @@ int dlg_replicated_update(bin_packet_t *packet)
 		return 0;
 	}
 
-	bin_skip_int(packet, 1);
+	if (bin_skip_int(packet, 1) < 0)
+		goto error;
 	state = dlg->state;
-	bin_pop_int(packet, &new_state);
+	DLG_BIN_POP(int, packet, new_state, error);
 	/* Update stats when the dialog moves between confirmed, early, and other states. */
 	if ((state == DLG_STATE_CONFIRMED_NA || state == DLG_STATE_CONFIRMED) !=
 			(new_state == DLG_STATE_CONFIRMED_NA || new_state == DLG_STATE_CONFIRMED) ||
@@ -579,40 +580,43 @@ int dlg_replicated_update(bin_packet_t *packet)
 	}
 
 	/* sockets */
-	bin_skip_str(packet, 2);
+	if (bin_skip_str(packet, 2) < 0)
+		goto error;
 
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	if (dlg_update_cseq(dlg, DLG_CALLER_LEG, &st, 0) != 0) {
 		LM_ERR("failed to update caller cseq\n");
 		goto error;
 	}
 
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	if (dlg_update_cseq(dlg, callee_idx(dlg), &st, 0) != 0) {
 		LM_ERR("failed to update callee cseq\n");
 		goto error;
 	}
 
 	/* route set */
-	bin_skip_str(packet, 2);
+	if (bin_skip_str(packet, 2) < 0)
+		goto error;
 
 	/* sync caller and callee contact */
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[DLG_CALLER_LEG].contact, &st);
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[callee_idx(dlg)].contact, &st);
 
 	/* from & to URIs set */
-	bin_skip_str(packet, 2);
+	if (bin_skip_str(packet, 2) < 0)
+		goto error;
 
 	/* sync SDPs */
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[DLG_CALLER_LEG].in_sdp, &st);
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[DLG_CALLER_LEG].out_sdp, &st);
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[callee_idx(dlg)].in_sdp, &st);
-	bin_pop_str(packet, &st);
+	DLG_BIN_POP(str, packet, st, error);
 	shm_str_sync(&dlg->legs[callee_idx(dlg)].out_sdp, &st);
 
 	/*
@@ -621,14 +625,15 @@ int dlg_replicated_update(bin_packet_t *packet)
 	 * so we can't figure out the advertised contact to be used by this
 	 * instance, in case it is different than the other one
 	 */
-	bin_skip_str(packet, 2);
+	if (bin_skip_str(packet, 2) < 0)
+		goto error;
 
-	bin_pop_str(packet, &vars);
-	bin_pop_str(packet, &profiles);
-	bin_pop_int(packet, &dlg->user_flags);
-	bin_pop_int(packet, &dlg->mod_flags);
+	DLG_BIN_POP(str, packet, vars, error);
+	DLG_BIN_POP(str, packet, profiles, error);
+	DLG_BIN_POP(int, packet, dlg->user_flags, error);
+	DLG_BIN_POP(int, packet, dlg->mod_flags, error);
 
-	bin_pop_int(packet, &rcv_flags);
+	DLG_BIN_POP(int, packet, rcv_flags, error);
 	/* make sure an update received immediately after a create can't
 	 * incorrectly erase the DLG_FLAG_NEW before locally writing to DB */
 	save_new_flag = dlg->flags & DLG_FLAG_NEW;
@@ -638,8 +643,8 @@ int dlg_replicated_update(bin_packet_t *packet)
 		(save_sync_flag ? DLG_FLAG_SYNCED : 0) | DLG_FLAG_CHANGED);
 
 	if (pkg_ver >= DLG_BIN_V5) {
-		bin_pop_int(packet, &options_ping_interval_val);
-		bin_pop_int(packet, &reinvite_ping_interval_val);
+		DLG_BIN_POP(int, packet, options_ping_interval_val, error);
+		DLG_BIN_POP(int, packet, reinvite_ping_interval_val, error);
 
 		if (dlg->options_ping_interval != options_ping_interval_val) {
 			dlg->options_ping_interval = options_ping_interval_val;
@@ -655,8 +660,9 @@ int dlg_replicated_update(bin_packet_t *packet)
 		}
 	}
 
-	bin_pop_int(packet, &timeout);
-	bin_skip_int(packet, 2);
+	DLG_BIN_POP(int, packet, timeout, error);
+	if (bin_skip_int(packet, 2) < 0)
+		goto error;
 	DLG_BIN_POP_ROUTE( packet, dlg, on_answer, error);
 	DLG_BIN_POP_ROUTE( packet, dlg, on_timeout, error);
 	DLG_BIN_POP_ROUTE( packet, dlg, on_hangup, error);
@@ -704,6 +710,7 @@ int dlg_replicated_update(bin_packet_t *packet)
 
 error:
 	dlg_unlock(d_table, d_entry);
+malformed:
 	return -1;
 }
 
