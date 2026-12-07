@@ -93,7 +93,8 @@ void nats_cdb_disconnected_warn(const char *op)
  * Called indirectly by cachedb_do_init(), which passes this function as a
  * callback.  Allocates a nats_cachedb_con, copies the cachedb_id supplied
  * by the framework, and obtains a KV store handle from the shared
- * connection pool for the configured bucket (kv_bucket module parameter).
+ * connection pool for the bucket the URL names (its path, "nats://host/bucket"),
+ * or the kv_bucket module parameter when the URL has none.
  *
  * @param id   Parsed cachedb URL (scheme, host, group, etc.).  Ownership
  *             is retained by the cachedb framework — we just store a pointer.
@@ -118,7 +119,10 @@ static nats_cachedb_con *nats_new_connection(struct cachedb_id *id)
 
 	con->id = id;
 	con->ref = 1;
-	con->bucket_name = kv_bucket;
+	/* the bucket is the URL's database part; cachedb_id_cmp() keeps two
+	 * URLs that differ in it on two connections */
+	con->bucket_name = (id->database && id->database[0]) ?
+		id->database : kv_bucket;
 
 	/* Without a NATS connection (degraded start, see child_init), the
 	 * connection is created without a KV handle: the operations get it
@@ -128,21 +132,21 @@ static nats_cachedb_con *nats_new_connection(struct cachedb_id *id)
 	 * no child_init to do it. */
 	if (!nats_pool_get() || !nats_pool_is_connected()) {
 		LM_DBG("NATS unavailable; KV handle for bucket '%s' deferred\n",
-			kv_bucket);
+			con->bucket_name);
 		return con;
 	}
 
 	/* get/create KV store handle from the shared pool */
-	con->kv = nats_pool_get_kv(kv_bucket, kv_replicas, kv_history,
+	con->kv = nats_pool_get_kv(con->bucket_name, kv_replicas, kv_history,
 		(int64_t)kv_ttl);
 	if (!con->kv) {
-		LM_ERR("failed to get KV store for bucket '%s'\n", kv_bucket);
+		LM_ERR("failed to get KV store for bucket '%s'\n", con->bucket_name);
 		pkg_free(con);
 		return NULL;
 	}
 	nats_epoch_save(&con->kv_epoch);
 
-	LM_DBG("NATS cachedb connection created for bucket '%s'\n", kv_bucket);
+	LM_DBG("NATS cachedb connection created for bucket '%s'\n", con->bucket_name);
 	return con;
 }
 

@@ -895,7 +895,7 @@ in the OpenSIPS script.  The URL format follows the standard OpenSIPS
 CacheDB convention:
 
 
-**nats[:`<group>`]://[`<user>`:`<password>`@]`<host>`:`<port>`[,`<host>`:`<port>`...]/[?tls_domain=nats]**
+**nats[:`<group>`]://[`<user>`:`<password>`@]`<host>`:`<port>`[,`<host>`:`<port>`...]/[`<bucket>`][?tls_domain=nats]**
 
 
 The optional `<group>` label (e.g.
@@ -905,6 +905,19 @@ the first cachedb_url also gives the NATS servers: every host becomes a
 `nats://` URL (`tls://` with `?tls_domain=nats`), carrying the
 credentials if any.  When nats_url is set it takes precedence, and the
 URL is then used solely for group registration.
+
+
+The optional `<bucket>` (the path after the hosts) names the KV bucket
+the group's cache operations (`cache_store`, `cache_fetch`, `cache_add`,
+...) use; without it the group uses [kv_bucket](#kv_bucket-string).  Two
+groups with different buckets use two buckets, e.g. *nats:b2b://h:4222/b2b_state*
+and *nats:claims://h:4222/request_claims*.  A bucket named in a URL is opened
+like kv_bucket: if it does not exist it is created on first use with
+[kv_replicas](#kv_replicas-integer), [kv_history](#kv_history-integer) and
+[kv_ttl](#kv_ttl-integer) (so no maximum age: provision a bucket that needs
+one beforehand, e.g. with `nats kv add --ttl`); an existing bucket is used
+as it is.  The startup checks, the expiry reaper, the KV watcher and the
+registration index work on kv_bucket only.
 
 
 This parameter may be set more than once to register multiple cache

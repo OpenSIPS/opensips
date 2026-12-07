@@ -1194,7 +1194,7 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
 	 * conflict-classified).  CAS predicate is `rev` (the revision we read).
 	 * Index maintenance stays HERE: the reaper defers to the watcher, but
 	 * the registration worker keeps the index authoritative inline. */
-	rc = nats_kv_write_row_cas(ncon->kv, kv_bucket, target_key,
+	rc = nats_kv_write_row_cas(ncon->kv, ncon->bucket_name, target_key,
 		new_json, new_len, rev, &new_rev);
 	if (rc == 0) {
 		if (rev == 0)                 /* first-insert create landed */
