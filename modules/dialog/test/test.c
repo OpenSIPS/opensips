@@ -7,6 +7,7 @@
  * See the project's COPYING file for licensing details.
  */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
 #include <tap.h>
@@ -16,6 +17,7 @@
 #include "../dlg_hash.h"
 #include "../dlg_handlers.h"
 #include "../dlg_timer.h"
+#include "../dlg_replication.h"
 
 #ifndef FAKE_DIALOG_TL
 #define FAKE_DIALOG_TL ((struct dlg_tl*)-1)
@@ -23,6 +25,10 @@
 #include "../dlg_timer_wheel.h"
 
 extern struct dlg_timer *d_timer;
+
+int dlg_test_bin_pop_instance(bin_packet_t *packet, unsigned int *inst);
+int dlg_test_repl_id_collision(struct dlg_cell *dlg, str *callid, str *ftag);
+int dlg_replicated_value(bin_packet_t *packet);
 
 static void test_dlg_val_bool(void)
 {
@@ -641,6 +647,255 @@ static void test_dlg_instance_lookup(void)
 		"both dialogs are gone after their last unref");
 }
 
+/* the instance and the field after it, as the receiver of a packet reads
+ * them; <cut> bytes are missing at the end of the packet */
+static int repl_pop_inst(short ver, int first, int cut, unsigned int *inst,
+		int *next)
+{
+	bin_packet_t snd, rcv;
+	int rc;
+
+	*inst = 99;
+	*next = -1;
+	if (bin_init(&snd, &dlg_repl_cap, REPLICATION_DLG_DELETED, ver, 512) != 0)
+		return -2;
+	bin_push_int(&snd, first);
+	bin_push_int(&snd, 0x1f3);
+	bin_init_buffer(&rcv, snd.buffer.s, snd.buffer.len - cut);
+	rc = dlg_test_bin_pop_instance(&rcv, inst);
+	if (rc == 0 && bin_pop_int(&rcv, next) != 0)
+		rc = -2;
+	bin_free_packet(&snd);
+	return rc;
+}
+
+static void test_dlg_repl_instance(void)
+{
+	unsigned int inst;
+	int next;
+
+	ok(repl_pop_inst(DLG_BIN_V6, 0, 0, &inst, &next) == 0 && inst == 0 &&
+		next == 0x1f3,
+		"replicated packet version 6: instance 0 is read");
+	ok(repl_pop_inst(DLG_BIN_V6, 1, 0, &inst, &next) == 0 && inst == 1 &&
+		next == 0x1f3,
+		"replicated packet version 6: instance 1 is read");
+	ok(repl_pop_inst(DLG_BIN_V6, DLG_INSTANCE_MAX, 0, &inst, &next) == 0 &&
+		inst == DLG_INSTANCE_MAX && next == 0x1f3,
+		"replicated packet version 6: instance 127 is read");
+
+	ok(repl_pop_inst(DLG_BIN_V5, 200, 0, &inst, &next) == 0 && inst == 0 &&
+		next == 200,
+		"replicated packet version 5: instance 0, nothing is consumed");
+	ok(repl_pop_inst(DLG_BIN_V4, 200, 0, &inst, &next) == 0 && inst == 0 &&
+		next == 200 &&
+		repl_pop_inst(DLG_BIN_V3, 200, 0, &inst, &next) == 0 && inst == 0 &&
+		next == 200,
+		"replicated packet version 3 and 4: instance 0, nothing is consumed");
+
+	ok(repl_pop_inst(DLG_BIN_V6, DLG_INSTANCE_MAX + 1, 0, &inst, &next) == -1,
+		"replicated packet version 6: instance 128 is refused");
+	ok(repl_pop_inst(DLG_BIN_V6, 0x01000000, 0, &inst, &next) == -1 &&
+		repl_pop_inst(DLG_BIN_V6, -1, 0, &inst, &next) == -1,
+		"replicated packet version 6: a large instance is refused");
+	ok(repl_pop_inst(DLG_BIN_V6, 1, 2 * sizeof(int), &inst, &next) == -1,
+		"replicated packet version 6: a packet that ends before the "
+		"instance is refused");
+	ok(repl_pop_inst(DLG_BIN_V6, 1, sizeof(int) + 2, &inst, &next) == -1,
+		"replicated packet version 6: a packet that ends inside the "
+		"instance is refused");
+}
+
+static void test_dlg_repl_collision(void)
+{
+	static str ci = str_init("repl-collision-a");
+	static str ci_other = str_init("repl-collision-b");
+	static str ci_short = str_init("repl-collision");
+	static str ft = str_init("ftag-a");
+	static str ft_other = str_init("ftag-b");
+	static str ft_long = str_init("ftag-a2");
+	struct dlg_cell dlg = {0};
+	struct dlg_leg leg;
+
+	memset(&leg, 0, sizeof leg);
+	leg.tag = ft;
+	dlg.callid = ci;
+	dlg.legs = &leg;
+	dlg.legs_no[DLG_LEGS_USED] = 1;
+
+	ok(dlg_test_repl_id_collision(&dlg, &ci, &ft) == 0,
+		"replicated id: the same Call-ID and From tag is the same call");
+	ok(dlg_test_repl_id_collision(&dlg, &ci_other, &ft) == 1,
+		"replicated id: another Call-ID is a collision");
+	ok(dlg_test_repl_id_collision(&dlg, &ci, &ft_other) == 1,
+		"replicated id: the same Call-ID with another From tag is a collision");
+	ok(dlg_test_repl_id_collision(&dlg, &ci_short, &ft) == 1 &&
+		dlg_test_repl_id_collision(&dlg, &ci, &ft_long) == 1,
+		"replicated id: a Call-ID or From tag of another length is a collision");
+	ok(dlg_test_repl_id_collision(&dlg, &ci, NULL) == 0,
+		"replicated id: with no From tag the same Call-ID is the same call");
+	ok(dlg_test_repl_id_collision(&dlg, &ci_other, NULL) == 1,
+		"replicated id: with no From tag another Call-ID is a collision");
+
+	dlg.legs = NULL;
+	dlg.legs_no[DLG_LEGS_USED] = 0;
+	ok(dlg_test_repl_id_collision(&dlg, &ci, &ft) == 1 &&
+		dlg_test_repl_id_collision(&dlg, &ci, NULL) == 1,
+		"replicated id: a dialog with no legs is a collision");
+}
+
+/* a Call-ID other than <ci> that falls in the same bucket */
+static int repl_other_callid(str *ci, char *buf, int size, str *out)
+{
+	unsigned int i;
+
+	out->s = buf;
+	for (i = 0; i < 1000000; i++) {
+		out->len = snprintf(buf, size, "dlg-repl-other-%u", i);
+		if (dlg_hash(out) == dlg_hash(ci))
+			return 0;
+	}
+	return -1;
+}
+
+/* a version 6 value packet through its handler; no value with type NONE */
+static int repl_value(str *ci, unsigned int h_id, unsigned int inst,
+		str *name, int type, int n)
+{
+	bin_packet_t snd, rcv;
+	int rc;
+
+	if (bin_init(&snd, &dlg_repl_cap, REPLICATION_DLG_VALUE, DLG_BIN_V6,
+			512) != 0)
+		return -2;
+	bin_push_str(&snd, ci);
+	bin_push_int(&snd, h_id);
+	bin_push_int(&snd, inst);
+	bin_push_str(&snd, name);
+	bin_push_int(&snd, type);
+	if (type != DLG_VAL_TYPE_NONE)
+		bin_push_int(&snd, n);
+	bin_init_buffer(&rcv, snd.buffer.s, snd.buffer.len);
+	rc = dlg_replicated_value(&rcv);
+	bin_free_packet(&snd);
+	return rc;
+}
+
+/* a version 6 delete packet through its handler */
+static int repl_delete(str *ci, str *ftag, unsigned int h_id,
+		unsigned int inst)
+{
+	bin_packet_t snd, rcv;
+	int rc;
+
+	if (bin_init(&snd, &dlg_repl_cap, REPLICATION_DLG_DELETED, DLG_BIN_V6,
+			512) != 0)
+		return -2;
+	bin_push_str(&snd, ci);
+	bin_push_str(&snd, ftag);
+	bin_push_str(&snd, NULL);
+	bin_push_int(&snd, h_id);
+	bin_push_int(&snd, inst);
+	bin_init_buffer(&rcv, snd.buffer.s, snd.buffer.len);
+	rc = dlg_replicated_delete(&rcv);
+	bin_free_packet(&snd);
+	return rc;
+}
+
+static int repl_val_is(struct dlg_cell *dlg, str *name, int n)
+{
+	int_str val;
+	int type;
+
+	return fetch_dlg_value(dlg, name, &type, &val, 0) == 0 &&
+		type == DLG_VAL_TYPE_INT && val.n == n;
+}
+
+static int repl_val_unset(struct dlg_cell *dlg, str *name)
+{
+	int_str val;
+	int type;
+
+	return fetch_dlg_value(dlg, name, &type, &val, 0) == -2;
+}
+
+/* replicated value and delete packets for the id of a linked dialog, from
+ * its own call and from another call of the same bucket */
+static void test_dlg_repl_handlers(void)
+{
+	static str ci = str_init("dlg-repl-handler-test");
+	static str uri = str_init("sip:test@localhost");
+	static str tag = str_init("ftag");
+	static str tag_other = str_init("ftag-other");
+	static str cseq = str_init("1");
+	static str name = str_init("repl_val");
+	str empty = {NULL, 0}, other;
+	unsigned int h_entry, h_id, inst;
+	struct dlg_cell *a;
+	char buf[64];
+	int rc;
+
+	a = build_new_dlg(&ci, &uri, &uri, &tag);
+	ok(a != NULL, "built a dialog for the replicated packets");
+	if (!a)
+		return;
+	a->state = DLG_STATE_CONFIRMED;
+	/* one reference of the table, one of the test */
+	link_dlg(a, 1);
+	rc = repl_other_callid(&ci, buf, sizeof buf, &other);
+	if (rc == 0)
+		rc = dlg_update_leg_info(DLG_CALLER_LEG, a, &tag, &empty, &empty,
+			NULL, &cseq, NULL, NULL, NULL, NULL, NULL);
+	ok(rc == 0,
+		"the dialog has a caller leg and another Call-ID shares its bucket");
+	if (rc != 0) {
+		unref_dlg(a, 2);
+		return;
+	}
+	h_entry = a->h_entry;
+	h_id = a->h_id;
+	inst = dlg_h_inst(h_entry);
+
+	ok(repl_value(&other, h_id, inst, &name, DLG_VAL_TYPE_INT, 42) == 0 &&
+		repl_val_unset(a, &name),
+		"replicated value of another call under the same id is not stored");
+	ok(repl_value(&ci, h_id, DLG_INSTANCE_MAX + 1, &name, DLG_VAL_TYPE_INT,
+		42) == -1 && repl_val_unset(a, &name),
+		"replicated value with instance 128 is refused");
+	ok(repl_value(&ci, h_id + 1, inst, &name, DLG_VAL_TYPE_INT, 42) == 0 &&
+		repl_val_unset(a, &name),
+		"replicated value for an id that is not held is ignored");
+	ok(repl_value(&ci, h_id, inst, &name, DLG_VAL_TYPE_INT, 42) == 0 &&
+		repl_val_is(a, &name, 42),
+		"replicated value of the same call is stored");
+	ok(repl_value(&other, h_id, inst, &name, DLG_VAL_TYPE_INT, 7) == 0 &&
+		repl_value(&other, h_id, inst, &name, DLG_VAL_TYPE_NONE, 0) == 0 &&
+		repl_val_is(a, &name, 42),
+		"replicated value change and delete of another call keep the value");
+	ok(repl_value(&ci, h_id, inst, &name, DLG_VAL_TYPE_NONE, 0) == 0 &&
+		repl_val_unset(a, &name),
+		"replicated value delete of the same call removes the value");
+
+	ok(repl_delete(&other, &tag, h_id, inst) == 0 &&
+		a->state == DLG_STATE_CONFIRMED && a->ref == 2,
+		"replicated delete of another call under the same id is ignored");
+	ok(repl_delete(&ci, &tag_other, h_id, inst) == 0 &&
+		a->state == DLG_STATE_CONFIRMED && a->ref == 2,
+		"replicated delete with another From tag is ignored");
+	ok(repl_delete(&ci, &tag, h_id, DLG_INSTANCE_MAX + 1) == -1 &&
+		a->state == DLG_STATE_CONFIRMED && a->ref == 2,
+		"replicated delete with instance 128 is refused");
+	ok(repl_delete(&ci, &tag, h_id, inst) == 0 &&
+		a->state == DLG_STATE_DELETED && a->ref == 1,
+		"replicated delete of the same call ends the dialog");
+	ok(repl_delete(&ci, &tag, h_id, inst) == 0 && a->ref == 1,
+		"a repeated replicated delete finds no active dialog");
+
+	unref_dlg(a, 1);
+	ok(lookup_dlg(h_entry, h_id, 0) == NULL,
+		"the dialog is gone after the last unref");
+}
+
 void mod_tests(void)
 {
 	test_dlg_val_bool();
@@ -656,4 +911,7 @@ void mod_tests(void)
 	test_dlg_did_parse();
 	test_dlg_follow_id();
 	test_dlg_instance_lookup();
+	test_dlg_repl_instance();
+	test_dlg_repl_collision();
+	test_dlg_repl_handlers();
 }
