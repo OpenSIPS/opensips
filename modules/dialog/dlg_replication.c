@@ -1215,11 +1215,8 @@ void receive_dlg_repl(bin_packet_t *pkt)
 
 		dlg_event_is_replicated = 1;
 		while (clusterer_api.sync_chunk_iter(pkt))
-			if (dlg_replicated_create(pkt, NULL, NULL, NULL, 0, 0, 1) < 0) {
-				LM_ERR("Failed to process sync packet\n");
-				dlg_event_is_replicated = 0;
-				return;
-			}
+			if (dlg_replicated_create(pkt, NULL, NULL, NULL, 0, 0, 1) < 0)
+				LM_ERR("Failed to process a sync chunk\n");
 		break;
 	default:
 		rc = -1;
