@@ -171,9 +171,11 @@ int run_dlg_script_route(struct dlg_cell *dlg, int rt_idx);
 static inline int parse_dlg_did(str *did, unsigned int *h_entry, unsigned int *h_id)
 {
 	char *p, *end = did->s + did->len;
+	const int max = 2 * sizeof(int);
 
 	for ( p=did->s ; p<end && *p!=DLG_SEPARATOR ; p++ );
-	if (*p!=DLG_SEPARATOR) {
+	/* each part is 1 to 8 hex digits: more would be shifted out */
+	if (p==end || p==did->s || p-did->s>max || end-(p+1)<1 || end-(p+1)>max) {
 		LM_DBG("malformed rr param '%.*s'\n", (int)(long)(end-did->s), did->s);
 		return -1;
 	}

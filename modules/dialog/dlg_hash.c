@@ -974,7 +974,7 @@ struct dlg_cell *get_dlg_by_dialog_id(str *dialog_id)
 
 	if (parse_dlg_did(dialog_id, &h_entry, &h_id) == 0) {
 		/* we might have a dialog did */
-		LM_DBG("ID: %*s (h_entry %u h_id %u)\n",
+		LM_DBG("ID: %.*s (h_entry %u h_id %u)\n",
 				dialog_id->len, dialog_id->s, h_entry, h_id);
 		dlg = lookup_dlg(h_entry, h_id, 1);
 	}
