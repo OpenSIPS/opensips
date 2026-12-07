@@ -490,6 +490,17 @@ void store_b2b_dlg(b2b_table htable, unsigned int hsize, int type, int no_lock)
 				dlg = dlg->next;
 				continue;
 			}
+			if(dlg->state == B2B_TERMINATED)
+			{
+				/* a finished dialog is never written: it only waits to be
+				 * freed, and an update would store a partial record that
+				 * nothing removes. Drop what may already be stored. */
+				if(dlg->db_flag != INSERTDB_FLAG)
+					b2b_entity_db_delete(type, dlg);
+				dlg->db_flag = NO_UPDATEDB_FLAG;
+				dlg = dlg->next;
+				continue;
+			}
 			qvals[1].val.str_val     = dlg->tag[0];
 			qvals[2].val.str_val     = dlg->tag[1];
 			qvals[3].val.str_val     = dlg->callid;
