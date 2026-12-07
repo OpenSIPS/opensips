@@ -105,11 +105,10 @@ change. For more information, please check the
 The following modules must be loaded before this module:
 
 
-- *Dialog* module - used to keep track of in-dialog requests.
-Either the *Dialog* module or the *B2B Logic*
-module must be loaded; if only *B2B Logic* is loaded,
-the dialog-based features (such as
-[rtp_relay:update](#rtp_relayupdate)) are not available.
+- *Dialog* module or *B2B Logic* module - used to keep track of
+in-dialog requests. If only *B2B Logic* is loaded, the features that
+rely on the dialog module, such as [rtp_relay:update](#rtp_relayupdate),
+are not available.
 - *RTP Relay* module(s) - such *rtpproxy*, or
 *rtpengine*, or any module that implements the
 *rtp_relay* interface.
