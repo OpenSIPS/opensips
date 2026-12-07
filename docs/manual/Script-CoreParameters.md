@@ -1080,6 +1080,9 @@ Sets the network addresses/sockets the OpenSIPS server should listen on. Its syn
 
 This parameter can be set multiple times in the same configuration file, with the server listening on all specified sockets.
 
+> [!NOTE]
+> You must define a socket for each protocol used to send traffic, even if OpenSIPS only originates traffic and does not receive incoming traffic.
+
 The `socket` definition may accept several optional parameters:
 * `as ip[:port]`: configure an advertised IP and port only for this interface. Example: `as 11.24.14.14:5060`.
 * `use_workers n`: set a different number of workers for this socket only, for UDP, SCTP and HEP_UDP interfaces. This overrides the global `udp_workers` parameter.
