@@ -870,7 +870,9 @@ int dlg_replicated_cseq_updated(bin_packet_t *packet)
 		goto unlock;
 	}
 
-	if (!match_dialog(dlg, &call_id, &from_tag, &to_tag, &dir, &dst_leg)) {
+	/* a match with no callee leg yet leaves dst_leg unset */
+	if (!match_dialog(dlg, &call_id, &from_tag, &to_tag, &dir, &dst_leg) ||
+	dst_leg == (unsigned int)-1) {
 		LM_ERR("Failed to match dialog leg (callid: |%.*s| ftag: |%.*s|\n",
 				call_id.len, call_id.s, from_tag.len, from_tag.s);
 		goto unlock;
