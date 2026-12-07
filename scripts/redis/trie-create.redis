@@ -1,0 +1,5 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+HSET schema:trie_table __format 2 __cols "ruleid prefix attrs enabled" __pk ruleid ruleid int,auto,unsigned prefix string attrs string,null enabled int __default:enabled "1"
+HSET version:trie_table table_name trie_table table_version 1
+HSET schema:trie_partitions __format 2 __cols "id partition_name db_url trie_table" __pk id id int,auto,unsigned partition_name string db_url string trie_table string,null
+HSET version:trie_partitions table_name trie_partitions table_version 1

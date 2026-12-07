@@ -1,0 +1,13 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:rc_clients __idxok "client_id"
+HSET schema:rc_clients __format 2 __cols "id client_id wholesale_rate retail_rate" __pk id id int,auto,unsigned client_id string wholesale_rate int,unsigned retail_rate int,unsigned __default:wholesale_rate "0" __default:retail_rate "0" __index "client_id"
+HSET version:rc_clients table_name rc_clients table_version 1
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:rc_vendors __idxok "vendor_id"
+HSET schema:rc_vendors __format 2 __cols "id vendor_id vendor_rate" __pk id id int,auto,unsigned vendor_id string vendor_rate int,unsigned __default:vendor_rate "0" __index "vendor_id"
+HSET version:rc_vendors table_name rc_vendors table_version 1
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:rc_ratesheets __idxok "ratesheet_table"
+HSET schema:rc_ratesheets __format 2 __cols "id ratesheet_table currency" __pk id id int,auto,unsigned ratesheet_table string currency string __index "ratesheet_table"
+HSET version:rc_ratesheets table_name rc_ratesheets table_version 1
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:rc_demo_ratesheet __idxok "prefix"
+HSET schema:rc_demo_ratesheet __format 2 __cols "id prefix destination price minimum increment" __pk id id int,auto,unsigned prefix string destination string price double minimum int,unsigned increment int,unsigned __default:price "0" __default:minimum "0" __default:increment "1" __index "prefix"
+HSET version:rc_demo_ratesheet table_name rc_demo_ratesheet table_version 1

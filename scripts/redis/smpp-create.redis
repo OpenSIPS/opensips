@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:smpp __idxok "name"
+HSET schema:smpp __format 2 __cols "id name ip port system_id password system_type src_ton src_npi dst_ton dst_npi session_type" __pk id id int,auto,unsigned name string ip string port int,unsigned system_id string password string system_type string src_ton int,unsigned src_npi int,unsigned dst_ton int,unsigned dst_npi int,unsigned session_type int,unsigned __default:system_type "" __default:src_ton "0" __default:src_npi "0" __default:dst_ton "0" __default:dst_npi "0" __default:session_type "1" __index "name"
+HSET version:smpp table_name smpp table_version 1

@@ -28,6 +28,7 @@ ORACLE_XSL = $(STYLESHEETS)/oracle.xsl
 
 #Stylesheet used to generate sqlite database schema
 SQLITE_XSL = $(STYLESHEETS)/sqlite.xsl
+REDIS_XSL = $(STYLESHEETS)/redis.xsl
 
 # Stylesheet used to generate docbook documentation
 DOCBOOK_XSL = $(STYLESHEETS)/docbook.xsl
@@ -53,7 +54,7 @@ ifeq ($(VERBOSE), 1)
 	override XSLTPROC := $(XSLTPROC) --verbose
 endif
 
-all: mysql postgres dbtext db_berkeley docbook oracle pi_framework sqlite
+all: mysql postgres dbtext db_berkeley docbook oracle pi_framework sqlite redis
 
 .PHONY: pi_framework pi_framework_clean
 pi_framework:
@@ -107,6 +108,22 @@ sqlite_clean:
 	-@rm -f $(ROOT)/scripts/sqlite/*
 
 
+
+.PHONY: redis redis_clean
+redis:
+	set -e ; TMP="$(ROOT)/scripts/redis/.tmp" ; \
+	rm -rf "$$TMP" ; mkdir -p "$$TMP" ; trap 'rm -rf "$$TMP"' EXIT ; \
+	for FILE in $(TABLES); do \
+		XML_CATALOG_FILES=$(CATALOG) $(XSLTPROC) $(XSLTPROC_FLAGS) \
+		--stringparam dir "$$TMP" \
+		--stringparam prefix "$$FILE-" \
+		--stringparam db "redis" \
+		$(REDIS_XSL) opensips-"$$FILE".xml ; \
+	done ; \
+	mv "$$TMP"/*-create.redis "$(ROOT)/scripts/redis/"
+
+redis_clean:
+	-@rm -f $(ROOT)/scripts/redis/*.redis
 
 .PHONY: postgres postgres_clean
 postgres:
@@ -220,4 +237,4 @@ docbook_clean:
 
 
 .PHONY: clean
-clean: mysql_clean postgres_clean oracle_clean dbtext_clean db_berkeley_clean docbook_clean pi_framework_clean
+clean: mysql_clean postgres_clean oracle_clean dbtext_clean db_berkeley_clean docbook_clean pi_framework_clean redis_clean

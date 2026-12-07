@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:subscriber __idxok "username"
+HSET schema:subscriber __format 2 __cols "id username domain password ha1 ha1_sha256 ha1_sha512t256" __pk id id int,auto,unsigned username string domain string password string ha1 string ha1_sha256 string ha1_sha512t256 string __default:username "" __default:domain "" __default:password "" __default:ha1 "" __default:ha1_sha256 "" __default:ha1_sha512t256 "" __index "username"
+HSET version:subscriber table_name subscriber table_version 8
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:uri __idxok "username"
+HSET schema:uri __format 2 __cols "id username domain uri_user last_modified" __pk id id int,auto,unsigned username string domain string uri_user string last_modified datetime __default:username "" __default:domain "" __default:uri_user "" __default:last_modified "1900-01-01 00:00:01" __index "username"
+HSET version:uri table_name uri table_version 2

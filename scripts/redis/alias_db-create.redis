@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:dbaliases __idxok "alias_username username"
+HSET schema:dbaliases __format 2 __cols "id alias_username alias_domain username domain" __pk id id int,auto,unsigned alias_username string alias_domain string username string domain string __default:alias_username "" __default:alias_domain "" __default:username "" __default:domain "" __index "alias_username username"
+HSET version:dbaliases table_name dbaliases table_version 2
