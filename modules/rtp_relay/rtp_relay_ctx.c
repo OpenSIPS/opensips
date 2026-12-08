@@ -351,7 +351,8 @@ static void rtp_relay_b2b_end(void *param)
 			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_start_write(rtp_relay_contexts_lock);
-		list_del(&ctx->list);
+		if (list_is_valid(&ctx->list))
+			list_del(&ctx->list);
 		lock_stop_write(rtp_relay_contexts_lock);
 	} else {
 		RTP_RELAY_CTX_UNLOCK(ctx);
@@ -403,6 +404,7 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 		LM_ERR("bad request or missing From header\n");
 		return;
 	}
+	RTP_RELAY_CTX_LOCK(ctx);
 	leg = rtp_relay_get_leg(ctx, &get_from(msg)->tag_value,
 			RTP_RELAY_ALL_BRANCHES);
 	if (!leg) {
@@ -623,7 +625,14 @@ struct rtp_relay_b2b_reply {
 	struct rtp_relay_ctx *ctx;
 	struct rtp_relay_sess *sess;
 	int type;
+	/* the request re-negotiates the established session */
+	int indlg;
+	/* negotiation state of the session before the request */
+	unsigned int state;
 };
+
+#define RTP_RELAY_SESS_STATE_NEGOTIATION \
+	(RTP_RELAY_SESS_STATE_LATE|RTP_RELAY_SESS_STATE_ONGOING)
 
 static void rtp_relay_b2b_reply_free(void *param)
 {
@@ -631,16 +640,47 @@ static void rtp_relay_b2b_reply_free(void *param)
 	shm_free(param);
 }
 
+static int rtp_relay_ctx_has_sess(struct rtp_relay_ctx *ctx,
+		struct rtp_relay_sess *sess)
+{
+	struct list_head *it;
+
+	list_for_each(it, &ctx->sessions)
+		if (list_entry(it, struct rtp_relay_sess, list) == sess)
+			return 1;
+	return 0;
+}
+
 static void rtp_relay_b2b_tm_reply(struct cell* t, int type, struct tmcb_params *p)
 {
 	struct rtp_relay_b2b_reply *rpl = (*p->param);
-	handle_rtp_relay_ctx_leg_reply(rpl->ctx, p->rpl, NULL, rpl->sess, rpl->type);
+	struct rtp_relay_ctx *ctx = rpl->ctx;
+	struct rtp_relay_sess *sess = rpl->sess;
+
+	RTP_RELAY_CTX_LOCK(ctx);
+	/* a different transaction may have released the session meanwhile */
+	if (!rtp_relay_ctx_has_sess(ctx, sess)) {
+		LM_DBG("session %p no longer in context %p\n", sess, ctx);
+		goto end;
+	}
+	if (rpl->indlg && (p->rpl == FAKED_REPLY || p->rpl->REPLY_STATUS >= 300)) {
+		/* a failed re-INVITE/UPDATE leaves the session as it was before
+		 * the request (RFC 3261, 14.1): keep its media and only drop the
+		 * negotiation the request started */
+		LM_DBG("in-dialog request failed - keeping session %p\n", sess);
+		sess->state = (sess->state & ~RTP_RELAY_SESS_STATE_NEGOTIATION) |
+			(rpl->state & RTP_RELAY_SESS_STATE_NEGOTIATION);
+		goto end;
+	}
+	handle_rtp_relay_ctx_leg_reply(ctx, p->rpl, NULL, sess, rpl->type);
+end:
+	RTP_RELAY_CTX_UNLOCK(ctx);
 }
 
 static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p)
 {
 	struct rtp_relay_session info;
-	int last_branch, ltype = RTP_RELAY_CALLER;
+	int last_branch, ltype = RTP_RELAY_CALLER, indlg = 0;
 	struct rtp_relay_sess *sess = NULL;
 	struct rtp_relay_leg *leg, *peer_leg;
 	struct rtp_relay_ctx *ctx = (*p->param);
@@ -706,6 +746,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		} else {
 			sess = NULL;
 		}
+		indlg = (sess != NULL);
 	}
 	if (!sess) {
 		/* check if there is an existing session with the new leg,
@@ -742,6 +783,8 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 	param->ctx = ctx;
 	param->sess = sess;
 	param->type = RTP_RELAY_PEER(ltype);
+	param->indlg = indlg;
+	param->state = sess->state;
 	if (rtp_relay_tmb.register_tmcb(p->req, t, TMCB_LOCAL_RESPONSE_OUT|TMCB_LOCAL_COMPLETED,
 				rtp_relay_b2b_tm_reply, param, rtp_relay_b2b_reply_free)!=1) {
 		RTP_RELAY_CTX_UNREF(ctx);
