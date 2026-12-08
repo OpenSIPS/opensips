@@ -21,6 +21,7 @@
 
 struct ip_addr;
 struct tcp_connection;
+struct receive_info;
 struct socket_info;
 struct _kafka_job;
 typedef struct _kafka_job kafka_job_t;
@@ -28,6 +29,7 @@ enum sip_protos { PROTO_NONE };
 
 int tcp_conn_get(unsigned int id, struct ip_addr *ip, int port,
 		enum sip_protos proto, void *proto_extra_id,
+		const struct receive_info *pp_ri,
 		struct tcp_connection **conn, const struct socket_info *send_sock)
 {
 	__coverity_tainted_data_sink__(conn);
