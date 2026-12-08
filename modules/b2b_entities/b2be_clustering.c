@@ -338,6 +338,27 @@ static const struct socket_info *fetch_socket_info(str *addr)
 	return sock;
 }
 
+/* A server entity's callee tag is its key, or its key followed by
+ * ".<leg index>" once a reply went out on an indexed early leg: either
+ * form names the same entity. */
+static int b2be_server_key_match(const str *tag, const str *key)
+{
+	const str *s = tag->len <= key->len ? tag : key;
+	const str *l = s == tag ? key : tag;
+	int i;
+
+	if (!s->s || !l->s || memcmp(l->s, s->s, s->len))
+		return 0;
+	if (l->len == s->len)
+		return 1;
+	if (l->s[s->len] != '.' || l->len == s->len + 1)
+		return 0;
+	for (i = s->len + 1; i < l->len; i++)
+		if (l->s[i] < '0' || l->s[i] > '9')
+			return 0;
+	return 1;
+}
+
 /* The entity a replicated key names. The indexes in a key are not unique:
  * entities with the same ones are told apart by the full key, which is
  * the callee tag of a server entity and the Call-ID of a client one. */
@@ -348,8 +369,9 @@ static b2b_dlg_t *b2be_search_key(b2b_table htable, unsigned int hash_index,
 
 	while ((dlg = b2b_search_htable_next(dlg, htable, hash_index,
 			local_index)))
-		if (str_match(type == B2B_SERVER ? &dlg->tag[CALLEE_LEG] :
-				&dlg->callid, key))
+		if (type == B2B_SERVER ?
+				b2be_server_key_match(&dlg->tag[CALLEE_LEG], key) :
+				str_match(&dlg->callid, key))
 			return dlg;
 	return NULL;
 }
