@@ -271,23 +271,24 @@ Consult the [clusterer - Capabilities](../clusterer/README.md#capabilities-layer
 chapter for more details.
 
 
-An entity is replicated as soon as the first provisional reply is
-received (client entity) or sent (server entity), not only when the
-call is answered. The other nodes then hold the entity while it rings.
-For a client entity they also hold the CANCEL that cancels it (same
-Request-URI, top Via branch, Call-ID, From, To and CSeq number as the
-INVITE) and its destination; when the logic on a node that took over
-ends such an entity, the CANCEL is sent from that node without a
-transaction. The replies of the destination that follow reach the node
-outside any transaction: call
+A call leg is copied to the other nodes as soon as it starts ringing (the
+first provisional reply is received for an outgoing leg, or sent for an
+incoming one), not only once the call is answered. If the node handling
+the call fails while it rings, the node that takes over can still end or
+answer it:
+
+- For an outgoing leg, the other nodes also keep a ready-made CANCEL for
+its INVITE and the address to send it to. If the call is ended on the
+node that took over, that node sends this CANCEL itself. The replies that
+follow reach that node without a matching transaction: call
 [b2b_handle_orphan_reply()](#b2b_handle_orphan_reply) from the
-*onreply_route* to process them. For a server entity they hold the
-headers a reply to the caller needs and the address of the INVITE's
-sender; when the logic on a node that took over answers the caller, the
-reply is sent from that node without a transaction (it is not
-retransmitted by a transaction: a lost 2xx is retransmitted only if the
-caller retransmits its request). An entity that has not seen a
-provisional reply yet is not replicated.
+*onreply_route* to handle them.
+- For an incoming leg, the other nodes keep what is needed to reply to
+the caller, and the caller's address. If the node that took over answers
+the caller, it sends that reply itself, outside a transaction, so the
+reply is not resent if it gets lost.
+
+A leg that has not started ringing yet is not copied.
 
 
 *Default value is "0" (clustering disabled)*
@@ -515,30 +516,32 @@ ua_session_terminate($var(b2b_key));
 #### b2b_handle_orphan_reply()
 
 
-Processes a reply to an INVITE sent by a client entity when this
-instance has no transaction for it, which is what happens on a
-cluster node that took over from the one that sent the INVITE (see
-[cluster_id](#cluster_id-int)). It returns *1* when it handled the reply
-(the script should *drop* it) and *-1* when the reply is not for
-b2b_entities, in which case nothing was done. It can be called for every
-reply: a reply that has a transaction here is left alone, and without
-*cluster_id* it always returns *-1*.
+Handles a reply to an INVITE that was sent by another node of the
+cluster (see [cluster_id](#cluster_id-int)). When the node that sent the
+INVITE fails, another node takes over the call, and the replies to that
+INVITE now reach the new node, which has no transaction to match them.
+
+It returns *1* when it handled the reply (the script should then *drop*
+it) and *-1* when the reply is not one for b2b_entities, in which case
+nothing was done. It is safe to call for every reply: a reply that
+matches a transaction on this node is left alone, and without
+*cluster_id* the function always returns *-1*.
 
 
-- If the client entity was replicated to this node and the reply's
-Call-ID and From tag are the entity's own, the reply is processed as if
-the transaction had matched it: provisional replies and a final answer
-reach the B2B logic (a late 200 OK completes a bridge in progress, a
-negative final reply ends the leg), and a final negative reply is
-acknowledged first.
-- A final negative reply to an INVITE this node sent a CANCEL for is
-acknowledged, if its Call-ID and From tag are those of the INVITE.
-- Any other reply, including a 2xx for an INVITE that was sent before
-its entity could be replicated, is left alone: a reply alone does not
-prove that this cluster sent the INVITE, and acting on it would let
-anyone make this node send requests. Such a 2xx is not acknowledged;
-the destination ends that call itself when no ACK arrives (RFC 3261
-13.3.1.4).
+- If the call leg was copied to this node from the failed node, and the
+reply's Call-ID and From tag match that leg, the reply is handled as if
+it had matched a transaction: provisional and final replies are passed
+to the B2B logic (so a late 200 OK still connects the call), and a final
+error reply is acknowledged with an ACK first.
+- If this node cancelled the INVITE, the final error reply to that
+INVITE (usually 487 Request Terminated) is acknowledged, provided its
+Call-ID and From tag match the INVITE.
+- Any other reply is ignored, including a 200 OK for a call that was
+never copied to this node. A reply on its own does not prove that the
+cluster sent the INVITE, and acting on it would let anyone make this
+node send requests to an address of their choice. The far end ends such
+an unacknowledged call by itself after about 32 seconds (RFC 3261,
+section 13.3.1.4).
 
 
 This function can be used from ONREPLY_ROUTE.
