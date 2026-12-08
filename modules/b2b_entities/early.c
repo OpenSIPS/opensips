@@ -49,7 +49,7 @@ static int build_from_invite(const str *inv, const char *method,
 	struct hdr_field *h;
 	str uri;
 	char *p;
-	int via_done = 0, ret = -1, n;
+	int via_done = 0, to_done = 0, ret = -1, n;
 	str cs_num;
 
 	memset(&msg, 0, sizeof msg);
@@ -103,6 +103,10 @@ static int build_from_invite(const str *inv, const char *method,
 			memcpy(p, h->name.s, h->len); p += h->len;
 			break;
 		case HDR_TO_T:
+			/* the buffer has room for one To header (the override) */
+			if (to_done)
+				break;
+			to_done = 1;
 			if (to_hdr_override) {
 				memcpy(p, to_hdr_override->s, to_hdr_override->len);
 				p += to_hdr_override->len;
@@ -186,12 +190,23 @@ int b2b_early_store(b2b_dlg_t *dlg, struct cell *t)
 	return 0;
 }
 
+static int parse_dst(const str *dst, int *proto, union sockaddr_union *to);
+
+/* the early data of an entity replicated from another node: the
+ * destination is checked here, as nothing else will */
 int b2b_early_set(b2b_dlg_t *dlg, const str *cancel, const str *dst)
 {
+	union sockaddr_union su;
 	str c, d;
+	int proto;
 
 	if (!cancel || !cancel->s || !dst || !dst->s)
 		return 0;
+	if (parse_dst(dst, &proto, &su) < 0) {
+		LM_ERR("bad destination for the early entity [%.*s]\n",
+			dst->len, dst->s);
+		return -1;
+	}
 	if (shm_str_dup(&c, cancel) < 0)
 		return -1;
 	if (shm_str_dup(&d, dst) < 0) {
@@ -204,12 +219,13 @@ int b2b_early_set(b2b_dlg_t *dlg, const str *cancel, const str *dst)
 	return 0;
 }
 
+/* "proto:host:port", not NUL-terminated */
 static int parse_dst(const str *dst, int *proto, union sockaddr_union *to)
 {
 	char *c1, *c2, *end = dst->s + dst->len;
 	struct ip_addr *ip;
-	str host;
-	int port;
+	unsigned int pr, port;
+	str host, s;
 
 	c1 = memchr(dst->s, ':', dst->len);
 	if (!c1)
@@ -217,8 +233,14 @@ static int parse_dst(const str *dst, int *proto, union sockaddr_union *to)
 	for (c2 = end - 1; c2 > c1 && *c2 != ':'; c2--) ;
 	if (c2 <= c1)
 		return -1;
-	*proto = atoi(dst->s);
-	port = atoi(c2 + 1);
+	s.s = dst->s;
+	s.len = c1 - dst->s;
+	if (str2int(&s, &pr) < 0 || pr == PROTO_NONE || pr >= PROTO_LAST)
+		return -1;
+	s.s = c2 + 1;
+	s.len = end - s.s;
+	if (str2int(&s, &port) < 0 || port == 0 || port > 65535)
+		return -1;
 	host.s = c1 + 1;
 	host.len = c2 - host.s;
 	ip = str2ip(&host);
@@ -226,6 +248,7 @@ static int parse_dst(const str *dst, int *proto, union sockaddr_union *to)
 		ip = str2ip6(&host);
 	if (!ip)
 		return -1;
+	*proto = pr;
 	return init_su(to, ip, port);
 }
 
@@ -257,7 +280,7 @@ int b2b_early_store_reply(b2b_dlg_t *dlg, struct sip_msg *req,
 	struct hdr_field *h;
 	str out, d;
 	char *p;
-	int to_done = 0;
+	int to_done = 0, n;
 
 	if (!req || parse_headers(req, HDR_EOH_F, 0) < 0 || !req->to)
 		return -1;
@@ -280,9 +303,14 @@ int b2b_early_store_reply(b2b_dlg_t *dlg, struct sip_msg *req,
 			if (to_done)
 				break;
 			to_done = 1;
-			/* the header without its CRLF, then the tag */
-			memcpy(p, h->name.s, h->len - 2);
-			p += h->len - 2;
+			/* the header without its line end, then the tag */
+			n = h->len;
+			if (n && h->name.s[n - 1] == '\n')
+				n--;
+			if (n && h->name.s[n - 1] == '\r')
+				n--;
+			memcpy(p, h->name.s, n);
+			p += n;
 			memcpy(p, ";tag=", 5); p += 5;
 			memcpy(p, to_tag->s, to_tag->len); p += to_tag->len;
 			memcpy(p, "\r\n", 2); p += 2;

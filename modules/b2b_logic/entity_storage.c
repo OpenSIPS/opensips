@@ -253,7 +253,7 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	b2bl_entity_id_t *entity = NULL, **entity_head = NULL;
 	str entity_sid, to_uri, proxy, from_uri, from_dname, hdrs;
 	struct b2b_params init_params;
-	int entity_state, confirming = 0;
+	int entity_state, entity_no, confirming = 0;
 
 	LM_DBG("Received CREATE event for entity [%.*s]\n",
 		entity_key->len, entity_key->s);
@@ -389,14 +389,24 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	bin_pop_int(storage, &entity->stats.setup_time);
 	bin_pop_int(storage, &entity->stats.call_time);
 
-	bin_pop_int(storage, &entity->no);
-	bin_pop_int(storage, &entity_state);
-
-	if (entity->no > 1) {
-		LM_ERR("Bad entity bridge no [%d] for tuple [%.*s]\n",
-			entity->no, b2bl_key->len, b2bl_key->s);
+	/* checked before they touch the entity, which may be a live one */
+	if (bin_pop_int(storage, &entity_no) != 0 ||
+		bin_pop_int(storage, &entity_state) != 0) {
+		LM_ERR("Missing entity fields for tuple [%.*s]\n",
+			b2bl_key->len, b2bl_key->s);
 		goto error;
 	}
+	if (entity_no < 0 || entity_no > 1) {
+		LM_ERR("Bad entity bridge no [%d] for tuple [%.*s]\n",
+			entity_no, b2bl_key->len, b2bl_key->s);
+		goto error;
+	}
+	if (entity_state < B2BL_ENT_NEW || entity_state > B2BL_ENT_CANCELING) {
+		LM_ERR("Bad entity state [%d] for tuple [%.*s]\n",
+			entity_state, b2bl_key->len, b2bl_key->s);
+		goto error;
+	}
+	entity->no = entity_no;
 	tuple->bridge_entities[entity->no] = entity;
 
 	if (shm_str_sync(&entity->out_sdp, &sdp) < 0)

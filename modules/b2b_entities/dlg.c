@@ -2107,7 +2107,8 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	unsigned int method_value = METHOD_UPDATE;
 	str local_contact;
 	int prev_state;
-	bin_packet_t storage;
+	bin_packet_t storage, repl_packet;
+	int repl_pkt = 0;
 	int b2b_ev = -1;
 	char indexed_to_tag_buf[B2B_MAX_KEY_SIZE + 1 + INT2STR_MAX_LEN];
 	dlg_leg_t *leg = NULL;
@@ -2422,18 +2423,19 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			LM_ERR("Failed to update in database\n");
 	}
 
+	/* the replication packet is built with the entity still locked, and
+	 * sent once the lock is released */
 	if (b2be_cluster) {
-		B2BE_LOCK_RELEASE(table, hash_index);
-
 		if (b2b_ev == B2B_EVENT_CREATE)
-			replicate_entity_create(dlg, et, hash_index, &storage);
-
-		if (b2b_ev == B2B_EVENT_UPDATE)
-			replicate_entity_update(dlg, et, hash_index, NULL, B2B_EVENT_UPDATE,
-				&storage);
-	} else {
-		B2BE_LOCK_RELEASE(table, hash_index);
+			repl_pkt = replicate_entity_create_pack(dlg, et, &storage,
+				&repl_packet) == 0;
+		else if (b2b_ev == B2B_EVENT_UPDATE)
+			repl_pkt = replicate_entity_update_pack(dlg, et, NULL,
+				B2B_EVENT_UPDATE, &storage, &repl_packet) == 0;
 	}
+	B2BE_LOCK_RELEASE(table, hash_index);
+	if (repl_pkt)
+		replicate_send(&repl_packet);
 
 	if (b2b_ev != -1 && storage.buffer.s)
 		bin_free_packet(&storage);
@@ -3671,12 +3673,12 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	char dummy_fl_buf[7/*SIP/2.0*/ + 1 + 3/*statuscode*/ + 1 + 7/*Timeout*/];
 	static str sdp_ct = str_init("Content-Type: application/sdp\r\n");
 	int old_route_type;
-	bin_packet_t storage;
+	bin_packet_t storage, repl_packet;
 	int b2b_ev = -1;
 	int lock_taken = 0;
 	struct b2b_context *ctx;
 	int b2b_cb_flags = 0;
-	int early_repl = 0;
+	int early_repl = 0, repl_pkt = 0;
 	unsigned int reqmask;
 	unsigned int ua_flags = 0;
 	int ua_ev_type = -1;
@@ -4290,6 +4292,7 @@ dummy_reply:
 			b2b_delete_legs(&dlg->legs);
 			if (dlg->logic_key.s)
 				shm_free(dlg->logic_key.s);
+			b2b_early_free(dlg);
 			shm_free(dlg);
 			dlg = new_dlg;
 			UPDATE_DBFLAG(dlg);
@@ -4636,6 +4639,17 @@ b2b_route:
 		}
 	}
 
+	/* the replication packet is built with the entity still locked, and
+	 * sent once the lock is released */
+	if (lock_taken && b2be_cluster) {
+		if (b2b_ev == B2B_EVENT_UPDATE)
+			repl_pkt = replicate_entity_update_pack(dlg, etype, NULL,
+				B2B_EVENT_UPDATE, &storage, &repl_packet) == 0;
+		else if (b2b_ev == B2B_EVENT_CREATE)
+			repl_pkt = replicate_entity_create_pack(dlg, etype, &storage,
+				&repl_packet) == 0;
+	}
+
 	current_dlg = 0;
 	if(b2be_db_mode == WRITE_THROUGH && dlg_state>B2B_CONFIRMED)
 	{
@@ -4650,6 +4664,8 @@ b2b_route:
 		if(!aux_dlg)
 		{
 			B2BE_LOCK_RELEASE(htable, hash_index);
+			if (repl_pkt)
+				bin_free_packet(&repl_packet);
 			goto done;
 		}
 
@@ -4660,13 +4676,8 @@ b2b_route:
 		B2BE_LOCK_RELEASE(htable, hash_index);
 	}
 
-	if (b2be_cluster) {
-		if (b2b_ev == B2B_EVENT_UPDATE)
-			replicate_entity_update(dlg, etype, hash_index, NULL,
-				B2B_EVENT_UPDATE, &storage);
-		if (b2b_ev == B2B_EVENT_CREATE)
-			replicate_entity_create(dlg, etype, hash_index, &storage);
-	}
+	if (repl_pkt)
+		replicate_send(&repl_packet);
 
 	if (to_hdr_parsed.param_lst) {
 		/* message was built on the fly from T
