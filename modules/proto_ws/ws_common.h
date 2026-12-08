@@ -648,7 +648,8 @@ static struct tcp_connection* ws_connect(const struct socket_info* send_sock,
 	}
 	/* the PROXY header is sent when the connect completes, so remember
 	 * the original endpoints for then */
-	save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+	if (save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL) < 0)
+		goto error;
 	if (ws_prepare_client_conn(c) < 0) {
 		LM_ERR("cannot prepare WebSocket client connection\n");
 		goto error;

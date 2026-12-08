@@ -241,6 +241,8 @@ static struct tcp_partition tcp_parts[TCP_PARTITION_SIZE];
 
 /*!< current number of open connections */
 static unsigned int *tcp_connections_no = 0;
+/*!< how many of them advertise a client via Proxy Protocol */
+static unsigned int *tcp_pp_connections_no = 0;
 static gen_lock_t *tcp_connections_lock = 0;
 
 /*!< by default don't accept aliases */
@@ -251,6 +253,10 @@ int tcp_socket_backlog=DEFAULT_TCP_SOCKET_BACKLOG;
 /*!< by default choose the best method */
 enum poll_types tcp_poll_method=0;
 int tcp_max_connections=DEFAULT_TCP_MAX_CONNECTIONS;
+/* the maximum number of outbound connections advertising a client via
+ * Proxy Protocol; -1 for a quarter of tcp_max_connections, 0 for no limit
+ * other than tcp_max_connections */
+int tcp_max_pp_connections = -1;
 /* the configured/starting number of TCP workers */
 int tcp_workers_no = UDP_WORKERS_NO;
 /* the maximum numbers of TCP workers */
@@ -704,10 +710,29 @@ static inline int tcp_conn_pp_match(const struct tcp_connection *c,
 	return pp_ri == TCP_CONN_PP_ANY || stream_proxy_protocol_match(c, pp_ri);
 }
 
+/* accounts for one more outbound connection advertising a client via Proxy
+ * Protocol; -1 if tcp_max_proxy_protocol_connections is reached */
+int tcp_conn_pp_count(void)
+{
+	int ret = 0;
+
+	lock_get(tcp_connections_lock);
+	if (tcp_max_pp_connections > 0 &&
+			*tcp_pp_connections_no >= (unsigned int)tcp_max_pp_connections)
+		ret = -1;
+	else
+		(*tcp_pp_connections_no)++;
+	lock_release(tcp_connections_lock);
+
+	return ret;
+}
+
 /*! \brief _tcpconn_find with locks and acquire a shared connection reference
- * When looking up by destination (ip given), @pp_ri is the receive info of
- * the message the connection is wanted for (NULL if none, TCP_CONN_PP_ANY
- * for any connection) - outbound send_proxy_protocol connections advertising
+ * A lookup by id is for the connection a request was received on (replies
+ * are sent back on it, hop by hop), so it is not filtered. When looking up by
+ * destination (ip given), @pp_ri is the receive info of the message the
+ * connection is wanted for (NULL if none, TCP_CONN_PP_ANY for any
+ * connection) - outbound send_proxy_protocol connections advertising
  * different original endpoints are skipped, see
  * stream_proxy_protocol_match() */
 int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
@@ -730,8 +755,7 @@ int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
 	if (id) {
 		part = id;
 		TCPCONN_LOCK(part);
-		if ( (c=_tcpconn_find(part))!=NULL &&
-		    (ip == NULL || tcp_conn_pp_match(c, pp_ri)) )
+		if ( (c=_tcpconn_find(part))!=NULL )
 			goto found;
 		TCPCONN_UNLOCK(part);
 	}
@@ -990,6 +1014,8 @@ static void __tcpconn_rm(struct tcp_connection* c, int no_event)
 
 	lock_get(tcp_connections_lock);
 	(*tcp_connections_no)--;
+	if (c->pp_out.flags == PP_OK)
+		(*tcp_pp_connections_no)--;
 	lock_release(tcp_connections_lock);
 
 	/* Only TCP main has valid process-private connection state. */
@@ -2296,6 +2322,12 @@ int tcp_init(void)
 	if (tcp_disabled)
 		return 0;
 
+	if (tcp_max_pp_connections < 0) {
+		tcp_max_pp_connections = tcp_max_connections / 4;
+		if (tcp_max_pp_connections == 0)
+			tcp_max_pp_connections = 1;
+	}
+
 #ifdef DBG_TCPCON
 	con_hist = shl_init("TCP con", 10000, 0);
 	if (!con_hist) {
@@ -2352,6 +2384,12 @@ int tcp_init(void)
 		goto error;
 	}
 	*tcp_connections_no = 0;
+	tcp_pp_connections_no = shm_malloc(sizeof(*tcp_pp_connections_no));
+	if (tcp_pp_connections_no == 0) {
+		LM_CRIT("could not alloc tcp connection counter in shm memory\n");
+		goto error;
+	}
+	*tcp_pp_connections_no = 0;
 	tcp_main_proc_no = (int *)shm_malloc(sizeof(*tcp_main_proc_no));
 	if (tcp_main_proc_no == 0) {
 		LM_CRIT("could not alloc tcp main proc slot in shm memory\n");

@@ -330,7 +330,7 @@ static int wss_conn_connect(struct tcp_connection* c)
 		return 0;
 
 	if (send_stream_proxy_protocol_v1(c, c->fd, _ws_common_proxy_send_tout, 0,
-			NULL, _ws_common_module) < 0) {
+			_ws_common_module) < 0) {
 		LM_ERR("failed to send outbound PROXY header\n");
 		return -1;
 	}
