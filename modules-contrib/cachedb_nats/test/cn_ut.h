@@ -23,6 +23,7 @@ void cn_ut_disconnected_ops(void);
 void cn_ut_doc_filter(void);
 void cn_ut_emit_rows(void);
 void cn_ut_fmt_table(void);
+void cn_ut_fts_bucket_scope(void);
 void cn_ut_fts_optional(void);
 void cn_ut_global_scope(void);
 void cn_ut_index_stale_recovery(void);
