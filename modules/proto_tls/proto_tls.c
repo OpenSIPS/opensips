@@ -147,8 +147,7 @@ static inline int should_send_tls_async_proxy_protocol(
 		(c->flags & F_CONN_PROXY_OUT_SENT) == 0;
 }
 
-static int tls_async_queue_proxy_header(struct tcp_connection *c,
-		const struct sip_msg *msg)
+static int tls_async_queue_proxy_header(struct tcp_connection *c)
 {
 	struct tls_proto_data *data;
 	int dbg_len;
@@ -156,10 +155,6 @@ static int tls_async_queue_proxy_header(struct tcp_connection *c,
 
 	if (!should_send_tls_async_proxy_protocol(c))
 		return 0;
-
-	/* the header advertises the endpoints the connection is bound to (and
-	 * looked up by), which are those of the message that created it */
-	save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
 
 	if (!is_tcp_main || (c->flags & F_CONN_INIT) == 0 || !c->proto_data) {
 		/* not connected yet - the header will be built at write time;
@@ -214,7 +209,7 @@ static int tls_async_send_proxy_header(struct tcp_connection *c, int fd)
 	if (data->pp_hdr->len <= 0) {
 		/* fallback for cases where no per-message context was available */
 		return send_stream_proxy_protocol_v1(c, fd, tls_send_tout, 0,
-				NULL, "TLS");
+				"TLS");
 	}
 
 	dbg_len = data->pp_hdr->len;
@@ -657,8 +652,13 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("async TCP connect failed\n");
 				return -1;
 			}
+			if (save_stream_proxy_protocol_origin(c,
+					msg ? &msg->rcv : NULL) < 0) {
+				tcp_conn_destroy(c);
+				return -1;
+			}
 			rlen = len;
-			if (tls_async_queue_proxy_header(c, msg) < 0) {
+			if (tls_async_queue_proxy_header(c) < 0) {
 				rlen = -1;
 				goto con_release;
 			}
@@ -677,6 +677,11 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("connect failed\n");
 				return -1;
 			}
+			if (save_stream_proxy_protocol_origin(c,
+					msg ? &msg->rcv : NULL) < 0) {
+				tcp_conn_destroy(c);
+				return -1;
+			}
 		}
 
 		goto send_it;
@@ -693,7 +698,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 
 send_it:
 	LM_DBG("sending on conn %p...\n", c);
-	if (tls_async_queue_proxy_header(c, msg) < 0) {
+	if (tls_async_queue_proxy_header(c) < 0) {
 		LM_ERR("failed to send outbound PROXY header\n");
 		rlen = -1;
 		goto con_release;

@@ -26,6 +26,8 @@
 #include "../socket_info.h"
 #include "tcp_conn_defs.h"
 #include "tcp_common.h"
+#include "net_tcp.h"
+#include "../globals.h"
 #include "../ut.h"
 #include "../tsend.h"
 
@@ -162,21 +164,32 @@ static inline int should_send_stream_proxy_protocol(const struct tcp_connection 
 /* Attaches to a newly created outbound connection the endpoints of the
  * message which triggered it, as the PROXY header is sent only later, when
  * the connect completes (with no message around anymore).
- * To be called only by the process which created the connection, before
- * making it public (the connection is not locked here). Once the connection
- * is public, its endpoints never change, as tcp_conn_get() relies on them */
-void save_stream_proxy_protocol_origin(struct tcp_connection *c,
+ * To be called by the process which created the connection, right after
+ * creating it and before making it public (the connection is not locked
+ * here). Once the connection is public, its endpoints never change, as
+ * tcp_conn_get() relies on them.
+ * Returns -1 if tcp_max_proxy_protocol_connections is reached: the
+ * connection must not be used then, as it would advertise someone else. */
+int save_stream_proxy_protocol_origin(struct tcp_connection *c,
 		const struct receive_info *ri)
 {
 	if (!ri || !should_send_stream_proxy_protocol(c) ||
 			(c->flags & F_CONN_HASHED) || c->pp_out.flags == PP_OK)
-		return;
+		return 0;
+
+	if (tcp_conn_pp_count() < 0) {
+		LM_ERR("too many connections advertising clients via Proxy "
+			"Protocol (tcp_max_proxy_protocol_connections=%d)\n",
+			tcp_max_pp_connections);
+		return -1;
+	}
 
 	c->pp_out.src_ip = *get_rcv_src_ip(ri);
 	c->pp_out.src_port = get_rcv_src_port(ri);
 	c->pp_out.dst_ip = *get_rcv_dst_ip(ri);
 	c->pp_out.dst_port = get_rcv_dst_port(ri);
 	c->pp_out.flags = PP_OK;
+	return 0;
 }
 
 /* Tells if a message received as @ri (NULL if not sent on behalf of a
@@ -216,23 +229,17 @@ int build_stream_proxy_protocol_v1_hdr(const struct tcp_connection *c,
 			&c->rcv.src_ip, c->rcv.src_port, buf, size);
 }
 
+/* sends the PROXY header of an outbound connection; only the process doing
+ * the actual write on the connection (TCP main) does it, ahead of the first
+ * data - having it queued from another process too would race with that,
+ * ending up with a duplicated or misplaced header */
 int send_stream_proxy_protocol_v1(struct tcp_connection *c, int fd,
-		int write_timeout, int lock, const struct receive_info *ri,
-		const char *proto_name)
+		int write_timeout, int lock, const char *proto_name)
 {
 	char pp_hdr[PROXY_PROTOCOL_BUF_MAX];
 	int pp_len, rc, dbg_len;
 
 	if (!should_send_stream_proxy_protocol(c))
-		return 0;
-
-	save_stream_proxy_protocol_origin(c, ri);
-
-	/* if we are not the ones writing on the connection, the header is
-	 * sent only by the process doing the actual write (TCP main), ahead
-	 * of the first data - having it queued from here too would race with
-	 * that, ending up with a duplicated or misplaced header */
-	if (fd < 0)
 		return 0;
 
 	pp_len = build_stream_proxy_protocol_v1_hdr(c, pp_hdr, sizeof(pp_hdr));
@@ -486,8 +493,12 @@ int check_tcp_proxy_protocol(struct tcp_connection *c)
 	if (c->flags & F_CONN_DATA_READY)
 		return 1;
 
+	/* a PROXY header is only expected from whoever connected to us: on a
+	 * connection we opened, the peer could otherwise make up the identity
+	 * of any client */
 	if (!c->rcv.bind_address ||
-			(c->rcv.bind_address->flags & SI_PROXY_IN) == 0) {
+			(c->rcv.bind_address->flags & SI_PROXY_IN) == 0 ||
+			(c->flags & F_CONN_ACCEPTED) == 0) {
 		c->flags |= F_CONN_DATA_READY;
 		return 1;
 	}

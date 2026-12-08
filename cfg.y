@@ -384,6 +384,7 @@ extern int cfg_parse_only_routes;
 %token TCP_CON_LIFETIME
 %token TCP_SOCKET_BACKLOG
 %token TCP_MAX_CONNECTIONS
+%token TCP_MAX_PP_CONNECTIONS
 %token TCP_NO_NEW_CONN_BFLAG
 %token TCP_NO_NEW_CONN_RPLFLAG
 %token TCP_KEEPALIVE
@@ -1389,6 +1390,10 @@ assign_stm: LOGLEVEL EQUAL snumber { IFOR();
 				tcp_max_connections=$3;
 		}
 		| TCP_MAX_CONNECTIONS EQUAL error { yyerror("number expected"); }
+		| TCP_MAX_PP_CONNECTIONS EQUAL NUMBER { IFOR();
+				tcp_max_pp_connections=$3;
+		}
+		| TCP_MAX_PP_CONNECTIONS EQUAL error { yyerror("number expected"); }
 		| TCP_NO_NEW_CONN_BFLAG EQUAL ID { IFOR();
 				tcp_no_new_conn_bflag =
 					get_flag_id_by_name(FLAG_TYPE_BRANCH, $3, 0);
