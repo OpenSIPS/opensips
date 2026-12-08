@@ -354,10 +354,10 @@ static int proto_bins_send(const struct socket_info* send_sock,
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
 		fd = -1;
-		n = tcp_conn_get(id, &ip, port, PROTO_BINS, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_BINS, NULL, NULL, &c, send_sock);
 	}else if (id){
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("send called with null id & to\n");
 		return -1;

@@ -1101,7 +1101,7 @@ The `socket` definition may accept several optional parameters:
 * `tos n`: optional TOS value to use when sending SIP traffic through this interface. This overrides the global [tos](#tos) core parameter.
 * `accept_subdomain`: also match subdomains of this SIP domain, when the socket is defined as an FQDN.
 * `allow_proxy_protocol`: allow receiving Proxy Protocol information.
-* `send_proxy_protocol`: provide Proxy Protocol information on outbound UDP messages/connections.
+* `send_proxy_protocol`: provide Proxy Protocol information on outbound UDP messages/connections. As the Proxy Protocol header describes a whole connection, an outbound TCP-based connection only carries the traffic of the client it advertises, so a separate connection is opened towards the same destination for each client (and one for traffic not originated by a client).
 * `proxy_protocol`: both allow receiving Proxy Protocol information and provide it on outbound messages.
 
 These options only affect the sockets they are configured for; if they are not defined for a given socket, the global values are used instead.

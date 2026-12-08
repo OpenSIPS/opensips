@@ -370,9 +370,10 @@ static int proto_ws_send(const struct socket_info* send_sock,
 	if (to){
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
-		n = tcp_conn_get(id, &ip, port, PROTO_WS, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_WS, NULL,
+				msg ? &msg->rcv : NULL, &c, send_sock);
 	}else if (id){
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("prot_tls_send called with null id & to\n");
 		get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);

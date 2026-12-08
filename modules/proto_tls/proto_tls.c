@@ -157,11 +157,14 @@ static int tls_async_queue_proxy_header(struct tcp_connection *c,
 	if (!should_send_tls_async_proxy_protocol(c))
 		return 0;
 
+	/* the header advertises the endpoints the connection is bound to (and
+	 * looked up by), which are those of the message that created it */
+	save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+
 	if (!is_tcp_main || (c->flags & F_CONN_INIT) == 0 || !c->proto_data) {
-		/* not connected yet - the header will be built at write time, so
-		 * remember the original endpoints for then; also, never touch the
-		 * proto_data from other processes, as it is private to TCP main */
-		save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+		/* not connected yet - the header will be built at write time;
+		 * also, never touch the proto_data from other processes, as it
+		 * is private to TCP main */
 		return 0;
 	}
 	data = c->proto_data;
@@ -172,10 +175,8 @@ static int tls_async_queue_proxy_header(struct tcp_connection *c,
 	if (data->pp_hdr->len > 0)
 		return 0;
 
-	pp_len = build_outbound_proxy_protocol_v1_hdr(msg ? &msg->rcv : NULL,
-			&c->rcv.dst_ip, c->rcv.dst_port,
-			&c->rcv.src_ip, c->rcv.src_port,
-			data->pp_hdr->s, PROXY_PROTOCOL_BUF_MAX);
+	pp_len = build_stream_proxy_protocol_v1_hdr(c, data->pp_hdr->s,
+			PROXY_PROTOCOL_BUF_MAX);
 	if (pp_len < 0) {
 		LM_ERR("failed to build outbound PROXY header\n");
 		return -1;
@@ -618,12 +619,13 @@ static int proto_tls_send(const struct socket_info* send_sock,
 		dom = (cert_check_on_conn_reusage==0)?
 			NULL : tls_mgm_api.find_client_domain( &ip, port);
 		fd = -1;
-		n = tcp_conn_get(id, &ip, port, PROTO_TLS, dom, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_TLS, dom,
+				msg ? &msg->rcv : NULL, &c, send_sock);
 		if (dom)
 			tls_mgm_api.release_domain(dom);
 	}else if (id){
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("prot_tls_send called with null id & to\n");
 		return -1;
