@@ -308,6 +308,12 @@ mi_response_t *mi_usrloc_rm_contact(const mi_params_t *params,
 		unlock_udomain( dom, &aor);
 		return init_mi_error(404, MI_SSTR("AOR not found"));
 	}
+#ifdef REDIS_USRLOC
+	if (ret < 0) {
+		unlock_udomain( dom, &aor);
+		return init_mi_error(500, MI_SSTR("Database error"));
+	}
+#endif
 
 	if (get_mi_string_param(params, "contact", &contact.s, &contact.len) < 0)
 		return init_mi_param_error();
@@ -520,6 +526,10 @@ mi_response_t *mi_usrloc_add(const mi_params_t *params,
 	lock_udomain( dom, &aor);
 
 	n = get_urecord( dom, &aor, &r);
+#ifdef REDIS_USRLOC
+	if (n < 0)
+		goto lock_error;
+#endif
 	if ( n==1) {
 		if (insert_urecord( dom, &aor, &r, 0, NULL, NULL) < 0)
 			goto lock_error;
@@ -603,6 +613,12 @@ mi_response_t *mi_usrloc_show_contact(const mi_params_t *params,
 		unlock_udomain( dom, &aor);
 		return init_mi_error(404, MI_SSTR("AOR not found"));
 	}
+#ifdef REDIS_USRLOC
+	if (ret < 0) {
+		unlock_udomain( dom, &aor);
+		return init_mi_error(500, MI_SSTR("Database error"));
+	}
+#endif
 
 	get_act_time();
 
@@ -678,7 +694,11 @@ static mi_response_t *mi_sync_aor(udomain_t *dom, str *aor)
 	urecord_t *rec;
 
 	lock_udomain( dom, aor);
+#ifdef REDIS_USRLOC
+	if (get_urecord( dom, aor, &rec) != 0) {
+#else
 	if (get_urecord( dom, aor, &rec) == 1) {
+#endif
 		unlock_udomain( dom, aor);
 		return init_mi_error(404, MI_SSTR("AOR not found"));
 	}

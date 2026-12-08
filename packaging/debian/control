@@ -69,6 +69,7 @@ Suggests: opensips-module-auth-jwt,
           opensips-module-contrib-event-nats,
           opensips-module-contrib-nats,
           opensips-module-contrib-nats-consumer,
+          opensips-module-contrib-db-redis,
           opensips-module-cpl-c,
           opensips-module-db-http,
           opensips-module-dialplan,
@@ -199,6 +200,31 @@ Depends: opensips (= ${binary:Version}),
          ${shlibs:Depends}
 Description: OpenSIPS nats_consumer contrib module
  This package contains only the nats_consumer contrib module for OpenSIPS.
+
+Package: opensips-module-contrib-db-redis
+Build-Profiles: <dbredis>
+Architecture: any
+Multi-Arch: same
+Depends: opensips (= ${binary:Version}), ${misc:Depends}, ${shlibs:Depends}
+Suggests: opensips-dbschema-redis
+Description: OpenSIPS db_redis contrib module
+ This package contains only the db_redis contrib module for OpenSIPS:
+ a DB backend that stores tables in a Redis server or Redis Cluster.
+
+Package: opensips-dbschema-redis
+Build-Profiles: <dbredis>
+Architecture: any
+Multi-Arch: same
+Depends: ${misc:Depends},
+         ${shlibs:Depends}
+Suggests: opensips-module-contrib-db-redis
+Description: Redis database schema for OpenSIPS
+ OpenSIPS is a very fast and flexible SIP (RFC3261)
+ server. Written entirely in C, OpenSIPS can handle thousands calls
+ per second even on low-budget hardware.
+ .
+ This package provides the db_redis table schema files for OpenSIPS,
+ to be loaded with redis-cli.
 
 Package: opensips-module-db-berkeley-bin
 Architecture: any

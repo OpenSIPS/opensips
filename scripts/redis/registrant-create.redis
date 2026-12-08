@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:registrant __idxok "aor"
+HSET schema:registrant __format 2 __cols "id registrar proxy aor third_party_registrant username password binding_URI binding_params expiry forced_socket cluster_shtag state" __pk id id int,auto,unsigned registrar string proxy string,null aor string third_party_registrant string,null username string,null password string,null binding_URI string binding_params string,null expiry int,null,unsigned forced_socket string,null cluster_shtag string,null state int __default:registrar "" __default:aor "" __default:binding_URI "" __default:state "0" __index "aor"
+HSET version:registrant table_name registrant table_version 3

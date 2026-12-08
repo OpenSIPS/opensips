@@ -89,6 +89,12 @@ STANDALONE_CONTRIB_MODULES :=
 # (DEB_BUILD_PROFILES=nats), and are never part of opensips-modules-contrib.
 NATS_CONTRIB_MODULES := nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
 
+# db_redis (needs hiredis) is built only with the "dbredis" build profile
+# (DEB_BUILD_PROFILES=dbredis), and is never part of opensips-modules-contrib.
+DBREDIS_CONTRIB_MODULES := db_redis
+# Schemas of contrib DB backends, shipped as opensips-dbschema-<backend>.
+DBSCHEMA_CONTRIB_MODULES :=
+
 
 MAJOR_RELEASE=$(shell lsb_release -rs | cut -d "." -f 1)
 # debian unstable (sid) doesn't output a version number, so emulate one
@@ -149,6 +155,14 @@ ifneq (,$(filter nats,$(DEB_BUILD_PROFILES)))
 endif
 
 #
+# db_redis contrib package
+#
+ifneq (,$(filter dbredis,$(DEB_BUILD_PROFILES)))
+	STANDALONE_CONTRIB_MODULES += $(DBREDIS_CONTRIB_MODULES)
+	DBSCHEMA_CONTRIB_MODULES += redis
+endif
+
+#
 # PROTO_SCTP package
 #
 # add SCTP only on linux systems
@@ -171,7 +185,7 @@ CONTRIB_PKGNAME = opensips-modules-contrib
 CONTRIB_ALL_MOD_PATHS = $(patsubst %/Makefile,%,$(wildcard modules-contrib/*/Makefile))
 STANDALONE_CONTRIB_MOD_PATHS = $(addprefix modules-contrib/,$(STANDALONE_CONTRIB_MODULES))
 CONTRIB_MOD_PATHS = $(filter-out $(STANDALONE_CONTRIB_MOD_PATHS) \
-	$(addprefix modules-contrib/,$(NATS_CONTRIB_MODULES)),$(CONTRIB_ALL_MOD_PATHS))
+	$(addprefix modules-contrib/,$(NATS_CONTRIB_MODULES) $(DBREDIS_CONTRIB_MODULES)),$(CONTRIB_ALL_MOD_PATHS))
 CONTRIB_BUILD_MOD_PATHS = $(CONTRIB_MOD_PATHS) $(STANDALONE_CONTRIB_MOD_PATHS)
 
 ## modules not in the "main" package or unstable modules that we never want to build
@@ -328,6 +342,15 @@ override_dh_auto_install:
 	    schema_pkg=opensips-dbschema-$$schema;\
 	    CC="$(CC)" CFLAGS="$(CFLAGS)" $(VARS) FASTER=$(FASTER) $(MAKE) $(NJOBS) install-modules-dbschema \
 	        modules="modules/$$mod" basedir=$(CURDIR)/debian/$$schema_pkg \
+	        prefix=$(BIN_PREFIX) cfg_prefix=$(CURDIR)/debian/$$schema_pkg/$(INSTALL_PREFIX) \
+	        cfg_target=$(INSTALL_PREFIX)/etc/opensips/ doc_dir=share/doc/$$schema_pkg;\
+	done
+
+	set -e;\
+	for schema in $(DBSCHEMA_CONTRIB_MODULES); do\
+	    schema_pkg=opensips-dbschema-$$schema;\
+	    CC="$(CC)" CFLAGS="$(CFLAGS)" $(VARS) FASTER=$(FASTER) $(MAKE) $(NJOBS) install-modules-dbschema \
+	        modules="modules-contrib/db_$$schema" basedir=$(CURDIR)/debian/$$schema_pkg \
 	        prefix=$(BIN_PREFIX) cfg_prefix=$(CURDIR)/debian/$$schema_pkg/$(INSTALL_PREFIX) \
 	        cfg_target=$(INSTALL_PREFIX)/etc/opensips/ doc_dir=share/doc/$$schema_pkg;\
 	done

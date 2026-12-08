@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:grp __idxok "username"
+HSET schema:grp __format 2 __cols "id username domain grp last_modified" __pk id id int,auto,unsigned username string domain string grp string last_modified datetime __default:username "" __default:domain "" __default:grp "" __default:last_modified "1900-01-01 00:00:01" __index "username"
+HSET version:grp table_name grp table_version 3
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:re_grp __idxok "group_id"
+HSET schema:re_grp __format 2 __cols "id reg_exp group_id" __pk id id int,auto,unsigned reg_exp string group_id int __default:reg_exp "" __default:group_id "0" __index "group_id"
+HSET version:re_grp table_name re_grp table_version 2

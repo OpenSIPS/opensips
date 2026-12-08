@@ -726,6 +726,32 @@ error:
 }
 
 
+#ifdef REDIS_USRLOC
+/* set when db_load_urecord() returns 0 because the DB could not be read */
+static int db_load_failed;
+
+/* a row that is no contact is never refreshed or expired: delete it */
+static void db_delete_bad_row(db_con_t *_c, db_val_t *vals, str *_aor)
+{
+	db_key_t key = &contactid_col;
+	db_val_t val;
+
+	if (VAL_NULL(vals))
+		return;
+
+	memset(&val, 0, sizeof val);
+	VAL_TYPE(&val) = DB_BIGINT;
+	VAL_BIGINT(&val) = VAL_BIGINT(vals);
+
+	if (ul_dbf.delete(_c, &key, 0, &val, 1) < 0)
+		LM_ERR("failed to delete the invalid record %llu of %.*s\n",
+		       (unsigned long long)VAL_BIGINT(vals), _aor->len, _aor->s);
+	else
+		LM_WARN("deleted the invalid record %llu of %.*s\n",
+		        (unsigned long long)VAL_BIGINT(vals), _aor->len, _aor->s);
+}
+
+#endif
 /*! \brief
  * loads from DB all contacts for an AOR
  */
@@ -788,6 +814,10 @@ urecord_t* db_load_urecord(db_con_t* _c, udomain_t* _d, str *_aor)
 		vals[0].val.str_val = *_aor;
 	}
 
+#ifdef REDIS_USRLOC
+	db_load_failed = 1;
+
+#endif
 	if (ul_dbf.use_table(_c, _d->name) < 0) {
 		LM_ERR("failed to use table %.*s\n", _d->name->len, _d->name->s);
 		return 0;
@@ -800,6 +830,10 @@ urecord_t* db_load_urecord(db_con_t* _c, udomain_t* _d, str *_aor)
 		return 0;
 	}
 
+#ifdef REDIS_USRLOC
+	db_load_failed = 0;
+
+#endif
 	if (RES_ROW_N(res) == 0) {
 		LM_DBG("aor %.*s not found in table %.*s\n",_aor->len, _aor->s,
 			_d->name->len, _d->name->s);
@@ -814,6 +848,9 @@ urecord_t* db_load_urecord(db_con_t* _c, udomain_t* _d, str *_aor)
 		if (ci==0) {
 			LM_ERR("skipping record for %.*s in table %s\n",
 					_aor->len, _aor->s, _d->name->s);
+#ifdef REDIS_USRLOC
+			db_delete_bad_row(_c, ROW_VALUES(RES_ROWS(res) + i), _aor);
+#endif
 			continue;
 		}
 
@@ -824,6 +861,9 @@ urecord_t* db_load_urecord(db_con_t* _c, udomain_t* _d, str *_aor)
 			LM_ERR("mem_insert failed\n");
 			free_urecord(r);
 			ul_dbf.free_result(_c, res);
+#ifdef REDIS_USRLOC
+			db_load_failed = 1;
+#endif
 			return 0;
 		}
 
@@ -1435,6 +1475,14 @@ int get_urecord(udomain_t* _d, str* _aor, struct urecord** _r)
 			*_r = r;
 			return 0;
 		}
+#ifdef REDIS_USRLOC
+		/* a failed read is not "no such AoR": an error and an empty record */
+		if (db_load_failed) {
+			get_static_urecord(_d, _aor, _r);
+			(*_r)->kv_storage = map_create(AVLMAP_SHARED);
+			return -1;
+		}
+#endif
 		break;
 	default:
 		abort();

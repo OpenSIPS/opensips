@@ -1019,6 +1019,18 @@ int update_ucontact(struct urecord* _r, ucontact_t* _c, ucontact_info_t* _ci,
 			_c->state = CS_SYNC;
 		}
 	}
+#ifdef REDIS_USRLOC
+
+	/* sql-only: write now, so that a failed update fails the caller */
+	if (cluster_mode == CM_SQL_ONLY && _c->state == CS_DIRTY) {
+		if (db_update_ucontact(_c) < 0) {
+			LM_ERR("failed to update database\n");
+			return -1;
+		}
+
+		_c->state = CS_SYNC;
+	}
+#endif
 	return 0;
 }
 

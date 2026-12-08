@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+HSET schema:emergency_routing __format 2 __cols "id selectiveRoutingID routingESN npa esgwri" __pk id id int,auto,unsigned selectiveRoutingID string routingESN int,unsigned npa int,unsigned esgwri string __default:routingESN "0" __default:npa "0"
+HSET version:emergency_routing table_name emergency_routing table_version 1
+HSET schema:emergency_report __format 2 __cols "id callid selectiveRoutingID routingESN npa esgwri lro VPC_organizationName VPC_hostname VPC_timestamp result disposition" __pk id id int,auto,unsigned callid string selectiveRoutingID string routingESN int,unsigned npa int,unsigned esgwri string lro string VPC_organizationName string VPC_hostname string VPC_timestamp string result string disposition string __default:routingESN "0" __default:npa "0"
+HSET version:emergency_report table_name emergency_report table_version 1
+HSET schema:emergency_service_provider __format 2 __cols "id organizationName hostId nenaId contact certUri nodeIP attribution" __pk id id int,auto,unsigned organizationName string hostId string nenaId string contact string certUri string nodeIP string attribution int,unsigned
+HSET version:emergency_service_provider table_name emergency_service_provider table_version 1

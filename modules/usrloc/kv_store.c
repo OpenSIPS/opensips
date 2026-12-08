@@ -253,7 +253,13 @@ int w_add_key(struct sip_msg* _m, void* _d, str* aor, str* key, str* value)
 	int_str_t insert_value;
 
 	lock_udomain(domain, aor);
+#ifdef REDIS_USRLOC
+	/* a failed read hands out an empty record: no record for a key */
+	if (get_urecord(domain, aor, &r) < 0)
+		r = NULL;
+#else
 	get_urecord(domain, aor, &r);
+#endif
 	if (r) {
 		if (value->len > 0) {
 			insert_value.is_str = 1;
@@ -284,7 +290,13 @@ int w_get_key(struct sip_msg* _m, void* _d, str* aor, str* key, pv_spec_t* desti
 	pv_value_t out_val;
 
 	lock_udomain(domain, aor);
+#ifdef REDIS_USRLOC
+	/* a failed read hands out an empty record: no record for a key */
+	if (get_urecord(domain, aor, &r) < 0)
+		r = NULL;
+#else
 	get_urecord(domain, aor, &r);
+#endif
 
 	if (r) {
 		key_value = kv_get(r->kv_storage, key);
@@ -327,7 +339,13 @@ int w_delete_key(struct sip_msg* _m, void* _d, str* aor, str* key)
 	udomain_t *domain = (udomain_t*)_d;
 
 	lock_udomain(domain, aor);
+#ifdef REDIS_USRLOC
+	/* a failed read hands out an empty record: no record for a key */
+	if (get_urecord(domain, aor, &r) < 0)
+		r = NULL;
+#else
 	get_urecord(domain, aor, &r);
+#endif
 	if (r) {
 		kv_del(r->kv_storage, key);
 	} else {
