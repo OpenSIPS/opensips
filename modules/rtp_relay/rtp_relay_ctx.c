@@ -699,6 +699,10 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 			ltype = RTP_RELAY_CALLER;
 		} else if (sess->legs[RTP_RELAY_CALLEE] == peer_leg && sess->legs[RTP_RELAY_CALLER] == leg) {
 			ltype = RTP_RELAY_CALLEE;
+		} else if (peer_leg == leg && sess->legs[RTP_RELAY_CALLER] == leg) {
+			/* a request sent to the caller: b2b_logic reports the caller
+			 * (its server entity) as the peer of every request */
+			ltype = RTP_RELAY_CALLEE;
 		} else {
 			sess = NULL;
 		}
