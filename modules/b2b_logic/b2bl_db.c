@@ -488,7 +488,11 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 
 	return 0;
 error:
-	shm_free(shm_tuple);
+	/* the tuple is in the hash table: unlink it with everything it holds,
+	 * the entities of b2b_entities are left to their own lifetime */
+	B2BL_LOCK_GET(hash_index);
+	b2bl_delete(shm_tuple, hash_index, 0, 0);
+	B2BL_LOCK_RELEASE(hash_index);
 	return -1;
 }
 
@@ -814,7 +818,7 @@ int b2b_logic_restore(void)
 void b2bl_db_insert(b2bl_tuple_t* tuple)
 {
 	int ci;
-	int i, j;
+	int i, j, failed = 0;
 	cdb_dict_t cdb_pairs;
 	str *cdb_key;
 
@@ -867,8 +871,10 @@ void b2bl_db_insert(b2bl_tuple_t* tuple)
 				qvals[j].nul = 0;
 		}
 
-		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0)
+		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0) {
 			LM_ERR("cachedb set failed\n");
+			failed = 1;
+		}
 
 		pkg_free(cdb_key->s);
 		cdb_free_entries(&cdb_pairs, NULL);
@@ -881,11 +887,16 @@ void b2bl_db_insert(b2bl_tuple_t* tuple)
 
 		if(b2bl_dbf.insert(b2bl_db, qcols, qvals, ci)< 0)
 		{
+			/* the flag is cleared all the same: retrying the insert of a
+			 * row that is already there would never update it */
 			LM_ERR("Sql insert failed\n");
 		}
 	}
 
-	tuple->db_flag = NO_UPDATEDB_FLAG;
+	/* cachedb: until the full record is stored, a later change must insert
+	 * it again, as an update would write a partial record */
+	if (!failed)
+		tuple->db_flag = NO_UPDATEDB_FLAG;
 }
 
 void b2bl_db_update(b2bl_tuple_t* tuple)
