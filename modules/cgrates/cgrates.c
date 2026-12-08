@@ -270,8 +270,11 @@ static int child_init(int rank)
 	struct cgr_conn *c;
 
 	/* external procs don't have a reactor, so they won't be able
-	 * to run any commands received by CGRateS, nor they will generate cmds */
-	if (rank == PROC_MODULE)
+	 * to run any commands received by CGRateS, nor they will generate cmds.
+	 * The same is true for the TCP main process: it never runs script, so it
+	 * never issues a CGRateS command - and the TCP main reactor does not
+	 * service F_FD_ASYNC fds (4.0+ runs child_init(PROC_TCP_MAIN) there). */
+	if (rank == PROC_MODULE || rank == PROC_TCP_MAIN)
 		return 0;
 
 	/* go through each server and initialize a default connection */
