@@ -521,18 +521,24 @@ cluster node that took over from the one that sent the INVITE (see
 [cluster_id](#cluster_id-int)). It returns *1* when it handled the reply
 (the script should *drop* it) and *-1* when the reply is not for
 b2b_entities, in which case nothing was done. It can be called for every
-reply: a reply that has a transaction here is left alone.
+reply: a reply that has a transaction here is left alone, and without
+*cluster_id* it always returns *-1*.
 
 
-- If the client entity was replicated to this node, the reply is
-processed as if the transaction had matched it: provisional replies and a
-final answer reach the B2B logic (a late 200 OK completes a bridge in
-progress, a negative final reply ends the leg), and a final negative
-reply is acknowledged first.
-- If there is no entity (the INVITE was sent before the entity could
-be replicated), a 2xx reply is acknowledged and the call is ended with a
-BYE; a negative final reply is acknowledged only when this node sent the
-CANCEL it answers.
+- If the client entity was replicated to this node and the reply's
+Call-ID and From tag are the entity's own, the reply is processed as if
+the transaction had matched it: provisional replies and a final answer
+reach the B2B logic (a late 200 OK completes a bridge in progress, a
+negative final reply ends the leg), and a final negative reply is
+acknowledged first.
+- A final negative reply to an INVITE this node sent a CANCEL for is
+acknowledged, if its Call-ID and From tag are those of the INVITE.
+- Any other reply, including a 2xx for an INVITE that was sent before
+its entity could be replicated, is left alone: a reply alone does not
+prove that this cluster sent the INVITE, and acting on it would let
+anyone make this node send requests. Such a 2xx is not acknowledged;
+the destination ends that call itself when no ACK arrives (RFC 3261
+13.3.1.4).
 
 
 This function can be used from ONREPLY_ROUTE.

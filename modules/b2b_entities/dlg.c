@@ -2028,9 +2028,9 @@ b2b_dlg_t* b2b_new_dlg(struct sip_msg* msg, str* local_contact,
 			return 0;
 		}
 		b= (contact_body_t* )msg->contact->parsed;
-		if(b == NULL)
+		if(b == NULL || b->star || b->contacts == NULL)
 		{
-			LM_ERR("contact header not parsed\n");
+			LM_ERR("no usable contact in the message\n");
 			return 0;
 		}
 		if(init_dlg) /* called on reply */
@@ -3266,9 +3266,9 @@ dlg_leg_t* b2b_new_leg(struct sip_msg* msg, str* to_tag, int mem_type)
 			goto error;
 		}
 		b= (contact_body_t* )msg->contact->parsed;
-		if(b == NULL)
+		if(b == NULL || b->star || b->contacts == NULL)
 		{
-			LM_ERR("contact header not parsed\n");
+			LM_ERR("no usable contact in the message\n");
 			goto error;
 		}
 		contact = b->contacts->uri;
@@ -3465,90 +3465,42 @@ static int b2b_send_req(b2b_dlg_t* dlg, enum b2b_entity_type etype,
 	return result;
 }
 
-/* ACK and BYE for a 2xx to an INVITE no entity here knows of: the dialog is
- * built from the reply alone */
-static int b2b_orphan_end_call(struct sip_msg *msg)
-{
-	static str ack = str_init("ACK"), bye = str_init("BYE");
-	struct to_body *pto, *pfrom;
-	dlg_leg_t *leg;
-	b2b_dlg_t tmp;
-	dlg_t *td;
-	int ret = -1;
-
-	pto = get_to(msg);
-	if (!pto || pto->error != PARSE_OK || !pto->tag_value.len ||
-		parse_from_header(msg) < 0)
-		return -1;
-	pfrom = (struct to_body *)msg->from->parsed;
-
-	leg = b2b_new_leg(msg, &pto->tag_value, PKG_MEM_TYPE);
-	if (!leg)
-		return -1;
-
-	memset(&tmp, 0, sizeof tmp);
-	tmp.callid = msg->callid->body;
-	tmp.tag[CALLER_LEG] = pfrom->tag_value;
-	tmp.from_uri = pfrom->uri;
-	tmp.from_dname = pfrom->display;
-	tmp.to_uri = pto->uri;
-	tmp.to_dname = pto->display;
-	tmp.send_sock = msg->rcv.bind_address;
-
-	/* the ACK repeats the CSeq of the INVITE; tm increments it for the BYE */
-	tmp.cseq[CALLER_LEG] = leg->cseq;
-	td = b2b_client_build_dlg(&tmp, leg, 0);
-	if (!td)
-		goto out;
-	if (run_tm_api(&tmb, t_request_within, &ack, NULL, NULL, td, NULL, NULL,
-			NULL) < 0)
-		LM_ERR("Failed to send ACK for an unknown dialog [%.*s]\n",
-			tmp.callid.len, tmp.callid.s);
-	free_tm_dlg(td);
-
-	tmp.cseq[CALLER_LEG] = leg->cseq;
-	td = b2b_client_build_dlg(&tmp, leg, 0);
-	if (!td)
-		goto out;
-	if (run_tm_api(&tmb, t_request_within, &bye, NULL, NULL, td, NULL, NULL,
-			NULL) < 0)
-		LM_ERR("Failed to send BYE for an unknown dialog [%.*s]\n",
-			tmp.callid.len, tmp.callid.s);
-	else
-		ret = 0;
-	free_tm_dlg(td);
-out:
-	pkg_free(leg);
-	return ret;
-}
-
 /* Replies to INVITEs sent by a client entity reach b2b_entities through the
  * tm transaction of the INVITE. A node that took over from the one that sent
- * it has none. This is called from the onreply route for such a reply:
- *  - an entity replicated from the other node (it has no transaction here):
- *    the reply is processed as if tm had matched it, a final non-2xx is
- *    ACKed first;
- *  - no entity (the INVITE never got replicated): a 2xx is ACKed and the
- *    call ended, a final non-2xx is ACKed if its CANCEL was sent from here.
+ * it has none. This is called from the onreply route for such a reply.
+ *
+ * A reply carries nothing that proves this cluster sent the INVITE, so it
+ * only acts for what this node already holds state about:
+ *  - an early entity replicated from the other node (it has no transaction
+ *    here), matched by its full key and From tag: the reply is processed as
+ *    if tm had matched it, a final non-2xx is ACKed first;
+ *  - a final non-2xx answering a CANCEL this node sent for such an entity,
+ *    matched by Call-ID and From tag: it is ACKed.
+ * Anything else, in particular a reply for an INVITE no entity here knows
+ * of, is left alone: answering it would let anyone make this node send
+ * requests to destinations of their choice.
  * Returns 1 when the reply was consumed (the script should drop it), -1 when
- * it is not for b2b_entities. It runs for every reply of the node: a reply
- * that has a transaction of the INVITE here is left alone (the entity has
- * its transaction) and so is every other. */
+ * it is not for b2b_entities. */
 int b2b_handle_orphan_reply(struct sip_msg *msg)
 {
 	struct tmcb_params ps;
 	unsigned int hash_index, local_index;
+	struct to_body *pfrom;
 	b2b_dlg_t *dlg;
 	void *param;
 	str key;
 	int code;
 
-	if (msg->first_line.type != SIP_REPLY)
+	/* only entities replicated from another node lack a transaction */
+	if (!b2be_cluster || msg->first_line.type != SIP_REPLY)
 		return -1;
 	if (parse_headers(msg, HDR_EOH_F, 0) < 0 || !msg->cseq || !msg->callid ||
-		!msg->to || !msg->from)
+		!msg->to || !msg->from || parse_from_header(msg) < 0)
 		return -1;
 	if (get_cseq(msg)->method_id != METHOD_INVITE)
+		return -1;
+	pfrom = get_from(msg);
+	if (!pfrom->tag_value.len)
 		return -1;
 
 	key = msg->callid->body;
@@ -3560,42 +3512,43 @@ int b2b_handle_orphan_reply(struct sip_msg *msg)
 
 	B2BE_LOCK_GET(client_htable, hash_index);
 	dlg = b2b_search_htable(client_htable, hash_index, local_index);
-	if (dlg && dlg->uac_tran) {
+	/* the key only gives the indexes: the Call-ID and the From tag must
+	 * be the entity's own */
+	if (dlg && (!str_match(&dlg->callid, &key) ||
+			!str_match(&dlg->tag[CALLER_LEG], &pfrom->tag_value)))
+		dlg = NULL;
+	if (!dlg) {
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		if (code >= 300)
+			return b2b_early_ack_remembered(msg) == 0 ? 1 : -1;
+		return -1;
+	}
+	if (dlg->uac_tran) {
 		/* tm owns this one */
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		return -1;
 	}
-	if (dlg && code >= 200 && code < 300 && dlg->state >= B2B_CONFIRMED &&
+	if (code >= 200 && code < 300 && dlg->state >= B2B_CONFIRMED &&
 		dlg->state != B2B_TERMINATED) {
 		/* a retransmission of the 2xx the dialog was confirmed with */
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		return 1;
 	}
-	if (dlg && code >= 300 && dlg->early_cancel.s)
+	if (!dlg->early_cancel.s || dlg->state >= B2B_CONFIRMED) {
+		/* not a replicated early entity: not ours to process */
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		return -1;
+	}
+	if (code >= 300)
 		b2b_early_send_ack(dlg, msg);
 	B2BE_LOCK_RELEASE(client_htable, hash_index);
 
-	if (dlg) {
-		memset(&ps, 0, sizeof ps);
-		param = &key;
-		ps.rpl = msg;
-		ps.code = code;
-		ps.param = &param;
-		b2b_tm_cback(NULL, client_htable, &ps);
-		return 1;
-	}
-
-	/* no entity: the reply may still belong to a transaction tm has, so
-	 * only what no entity is needed to answer is consumed */
-	if (code < 200)
-		return -1;
-	if (code >= 300)
-		return b2b_early_ack_remembered(msg) == 0 ? 1 : -1;
-	if (b2b_early_ended(msg))
-		return 1;
-	if (b2b_orphan_end_call(msg) < 0)
-		return -1;
-	b2b_early_mark_ended(msg);
+	memset(&ps, 0, sizeof ps);
+	param = &key;
+	ps.rpl = msg;
+	ps.code = code;
+	ps.param = &param;
+	b2b_tm_cback(NULL, client_htable, &ps);
 	return 1;
 }
 
@@ -4022,7 +3975,8 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 			LM_DBG("Non final negative reply for reINVITE\n");
 			current_dlg = dlg;
 			dlg_state = dlg->state;
-			if(uac_auth_loaded)
+			/* answering a challenge needs the transaction of the request */
+			if(uac_auth_loaded && t)
 			{
 				switch(statuscode)
 				{
@@ -4091,7 +4045,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 					dlg->last_invite_cseq = dlg->cseq[CALLER_LEG];
 				}
 			}
-			if(uac_auth_loaded && dlg->state == B2B_NEW)
+			if(uac_auth_loaded && t && dlg->state == B2B_NEW)
 			{
 				switch(statuscode)
 				{

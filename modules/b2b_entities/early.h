@@ -55,7 +55,4 @@ int b2b_early_init(void);
 int b2b_early_remember(b2b_dlg_t *dlg);
 int b2b_early_ack_remembered(struct sip_msg *rpl);
 
-int b2b_early_ended(struct sip_msg *rpl);
-void b2b_early_mark_ended(struct sip_msg *rpl);
-
 #endif

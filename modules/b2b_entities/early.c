@@ -29,6 +29,7 @@
 #include "../../forward.h"
 #include "../../parser/msg_parser.h"
 #include "../../parser/parse_to.h"
+#include "../../parser/parse_from.h"
 #include "../../parser/hf.h"
 #include "../../timer.h"
 #include "../../locking.h"
@@ -381,16 +382,16 @@ int b2b_early_send_ack(b2b_dlg_t *dlg, struct sip_msg *rpl)
 /* A CANCEL sent for an entity that has no transaction: the destination
  * answers the INVITE with a 487 that tm would have ACKed. The entity is
  * usually gone by then (the logic deletes it), so what the ACK needs is kept
- * here for a while, keyed by Call-ID. */
+ * here for a while, keyed by Call-ID and From tag. */
 #define EARLY_ACK_LIFETIME 40
 
 struct early_ack {
 	str callid;
+	str ftag;
 	str tmpl;
 	str dst;
 	const struct socket_info *sock;
 	unsigned int exp;
-	int ended; /* an entry that only says: the 2xx with this to-tag was ended */
 	struct early_ack *next;
 };
 
@@ -399,7 +400,10 @@ static gen_lock_t *early_lock;
 
 static void early_ack_free(struct early_ack *a)
 {
-	shm_free(a->callid.s);
+	if (a->callid.s)
+		shm_free(a->callid.s);
+	if (a->ftag.s)
+		shm_free(a->ftag.s);
 	if (a->tmpl.s)
 		shm_free(a->tmpl.s);
 	if (a->dst.s)
@@ -449,11 +453,10 @@ int b2b_early_remember(b2b_dlg_t *dlg)
 		return -1;
 	memset(a, 0, sizeof *a);
 	if (shm_str_dup(&a->callid, &dlg->callid) < 0 ||
+		shm_str_dup(&a->ftag, &dlg->tag[CALLER_LEG]) < 0 ||
 		shm_str_dup(&a->tmpl, &dlg->early_cancel) < 0 ||
 		shm_str_dup(&a->dst, &dlg->early_dst) < 0) {
-		if (a->callid.s) shm_free(a->callid.s);
-		if (a->tmpl.s) shm_free(a->tmpl.s);
-		shm_free(a);
+		early_ack_free(a);
 		return -1;
 	}
 	a->sock = dlg->send_sock;
@@ -465,77 +468,38 @@ int b2b_early_remember(b2b_dlg_t *dlg)
 	return 0;
 }
 
+/* the reply must answer an INVITE this node cancelled: its Call-ID and its
+ * From tag are both that INVITE's */
 int b2b_early_ack_remembered(struct sip_msg *rpl)
 {
-	struct early_ack *a, **pp;
+	struct early_ack *a = NULL, **pp;
+	struct to_body *pfrom;
 	b2b_dlg_t tmp;
-	int ret = -1;
+	int ret;
 
-	if (!early_acks || !rpl->callid)
+	if (!early_acks || !rpl->callid || !rpl->from ||
+		parse_from_header(rpl) < 0)
 		return -1;
+	pfrom = get_from(rpl);
+
 	lock_get(early_lock);
-	for (pp = early_acks; *pp; pp = &(*pp)->next) {
-		a = *pp;
-		if (!a->ended && a->callid.len == rpl->callid->body.len &&
-			!memcmp(a->callid.s, rpl->callid->body.s, a->callid.len)) {
-			memset(&tmp, 0, sizeof tmp);
-			tmp.early_cancel = a->tmpl;
-			tmp.early_dst = a->dst;
-			tmp.send_sock = a->sock;
-			ret = b2b_early_send_ack(&tmp, rpl);
+	for (pp = early_acks; *pp; pp = &(*pp)->next)
+		if (str_match(&(*pp)->callid, &rpl->callid->body) &&
+			str_match(&(*pp)->ftag, &pfrom->tag_value)) {
+			a = *pp;
 			*pp = a->next;
-			early_ack_free(a);
-			break;
-		}
-	}
-	lock_release(early_lock);
-	return ret;
-}
-
-/* a 2xx that was ACKed and BYEd for lack of an entity is retransmitted by
- * the other side until it sees the ACK: do not end it twice */
-int b2b_early_ended(struct sip_msg *rpl)
-{
-	struct early_ack *a;
-	struct to_body *pto = get_to(rpl);
-	int ret = 0;
-
-	if (!early_acks || !rpl->callid || !pto)
-		return 0;
-	lock_get(early_lock);
-	for (a = *early_acks; a; a = a->next)
-		if (a->ended && a->callid.len == rpl->callid->body.len &&
-			!memcmp(a->callid.s, rpl->callid->body.s, a->callid.len) &&
-			a->dst.len == pto->tag_value.len &&
-			!memcmp(a->dst.s, pto->tag_value.s, a->dst.len)) {
-			ret = 1;
 			break;
 		}
 	lock_release(early_lock);
-	return ret;
-}
-
-void b2b_early_mark_ended(struct sip_msg *rpl)
-{
-	struct early_ack *a;
-	struct to_body *pto = get_to(rpl);
-
-	if (!early_acks || !rpl->callid || !pto)
-		return;
-	a = shm_malloc(sizeof *a);
 	if (!a)
-		return;
-	memset(a, 0, sizeof *a);
-	if (shm_str_dup(&a->callid, &rpl->callid->body) < 0 ||
-		shm_str_dup(&a->dst, &pto->tag_value) < 0) {
-		if (a->callid.s) shm_free(a->callid.s);
-		shm_free(a);
-		return;
-	}
-	a->ended = 1;
-	a->exp = get_ticks() + EARLY_ACK_LIFETIME;
-	lock_get(early_lock);
-	a->next = *early_acks;
-	*early_acks = a;
-	lock_release(early_lock);
+		return -1;
+
+	/* sent out of the lock: the entry is ours alone now */
+	memset(&tmp, 0, sizeof tmp);
+	tmp.early_cancel = a->tmpl;
+	tmp.early_dst = a->dst;
+	tmp.send_sock = a->sock;
+	ret = b2b_early_send_ack(&tmp, rpl);
+	early_ack_free(a);
+	return ret;
 }
