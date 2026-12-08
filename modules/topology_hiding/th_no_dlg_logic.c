@@ -102,9 +102,9 @@ struct th_no_dlg_param {
 	uint16_t flags;
 	/* what its replies are encoded with: TH_STORE_DECIDE for a new dialog,
 	 * else 0 (inline) or the stored dialog's kind */
-	int store;
+	int8_t store;
 	/* the request's own state was stored for a call */
-	int retime;
+	uint8_t retime;
 };
 
 static char decoded_uri_str[MAX_ENCODED_URI_SIZE * 3];
