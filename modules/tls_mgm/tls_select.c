@@ -96,7 +96,7 @@ static void *get_ssl(struct sip_msg *msg, struct tcp_connection **c)
 
 	/* get conn by ID */
 	tcp_conn_get(msg->rcv.proto_reserved1, 0, 0, PROTO_NONE, NULL,
-		c, NULL);
+		NULL, c, NULL);
 	if (*c && (*c)->type != PROTO_TLS && (*c)->type != PROTO_WSS) {
 		LM_ERR("connection found but is not TLS (bug in config)\n");
 		goto err;
@@ -281,7 +281,7 @@ static int tls_query_run(void *data)
 	if (!req)
 		return -1;
 
-	if (tcp_conn_get(req->conn_id, 0, 0, PROTO_NONE, NULL, &c, NULL) <= 0 ||
+	if (tcp_conn_get(req->conn_id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL) <= 0 ||
 			!c)
 		goto done;
 
