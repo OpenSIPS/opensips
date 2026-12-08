@@ -37,14 +37,13 @@ int build_outbound_proxy_protocol_v1_hdr(const struct receive_info *ri,
 		const struct ip_addr *fallback_dst_ip,
 		unsigned short fallback_dst_port,
 		char *buf, int size);
-void save_stream_proxy_protocol_origin(struct tcp_connection *c,
+int save_stream_proxy_protocol_origin(struct tcp_connection *c,
 		const struct receive_info *ri);
 int stream_proxy_protocol_match(const struct tcp_connection *c,
 		const struct receive_info *ri);
 int build_stream_proxy_protocol_v1_hdr(const struct tcp_connection *c,
 		char *buf, int size);
 int send_stream_proxy_protocol_v1(struct tcp_connection *c, int fd,
-		int write_timeout, int lock,
-		const struct receive_info *ri, const char *proto_name);
+		int write_timeout, int lock, const char *proto_name);
 
 #endif /* NET_PROXY_PROTOCOL_H */
