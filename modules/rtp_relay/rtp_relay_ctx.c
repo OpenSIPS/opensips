@@ -1999,6 +1999,15 @@ static void rtp_relay_ctx_initial_cb(struct cell* t, int type, struct tmcb_param
 	struct rtp_relay_sess *sess;
 	struct rtp_relay_ctx *ctx = *(struct rtp_relay_ctx **)(p->param);
 
+	/* the callbacks only run for a proxied call; without the dialog module
+	 * its media sessions could never be released, so do not engage any */
+	if (rtp_relay_dlg_ctx_idx == -1) {
+		if (type == TMCB_REQUEST_FWDED)
+			LM_ERR("cannot engage RTP relay for a proxied call without "
+					"the dialog module\n");
+		return;
+	}
+
 	RTP_RELAY_CTX_LOCK(ctx);
 	switch (type) {
 		case TMCB_RESPONSE_FWDED:
