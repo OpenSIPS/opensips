@@ -771,7 +771,9 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 	if(!key || !key->s || !key->len)
 		return -1;
 
-	p= strchr(key->s, '.');
+	/* keys come from the DB and from cluster peers too: they are not
+	 * NUL-terminated and their hash index indexes b2bl_htable */
+	p= q_memchr(key->s, '.', key->len);
 	if(p == NULL)
 	{
 		LM_ERR("Wrong b2b logic key\n");
@@ -783,6 +785,12 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 	s.len = hi_len;
 	if(str2int(&s, hash_index)< 0)
 		return -1;
+	if(*hash_index >= b2bl_hsize)
+	{
+		LM_ERR("b2b logic key [%.*s] out of the hash table\n",
+			key->len, key->s);
+		return -1;
+	}
 
 	s.s = p+1;
 	s.len = key->s + key->len - s.s;
