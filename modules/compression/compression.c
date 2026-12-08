@@ -1996,11 +1996,11 @@ static int mc_decompress(struct sip_msg* msg)
 	}
 
 	/* new buffer because msg_final(out_buf) will
-	 * be overwritten at next iteration. The decompressed message can be
+	 * be overwritten at next iteration. The decompressed message can also be
 	 * larger than the one received off the wire, so it does not fit back
 	 * into msg->buf (the received network buffer has no spare capacity,
-	 * especially over TCP). Hand a pkg buffer to the message instead and
-	 * let free_sip_msg() release it, the same way b2b_apply_lumps() does. */
+	 * especially over TCP). Rebuild into a pkg buffer owned by the message
+	 * and let free_sip_msg() release it, the same way b2b_apply_lumps() does. */
 	new_buf = pkg_malloc(msg_final.len + 1);
 	if (!new_buf) {
 		LM_ERR("no more pkg mem\n");
@@ -2011,10 +2011,23 @@ static int mc_decompress(struct sip_msg* msg)
 	new_buf[msg_final.len] = '\0';
 
 	struct sip_msg tmp;
+	struct sip_msg rebuilt;
+
+	/* parse the decompressed message before tearing the old one down, so a
+	 * parse error leaves msg usable */
+	memset(&rebuilt, 0, sizeof(rebuilt));
+	rebuilt.buf = rebuilt.pkg_buf = new_buf;
+	rebuilt.len = msg_final.len;
+	rebuilt.rcv = msg->rcv;
+	if (parse_msg_opt(rebuilt.buf, rebuilt.len, &rebuilt, 0) != 0) {
+		LM_ERR("failed to parse the decompressed message\n");
+		free_sip_msg(&rebuilt);
+		return -1;
+	}
 
 	memcpy(&tmp, msg, sizeof(struct sip_msg));
 
-	/*reset dst_uri and path_vec to avoid free*/
+	/* keep these pkg strings across the reparse */
 	if (msg->dst_uri.s != NULL) {
 		msg->dst_uri.s = NULL;
 		msg->dst_uri.len = 0;
@@ -2024,9 +2037,13 @@ static int mc_decompress(struct sip_msg* msg)
 		msg->path_vec.s = NULL;
 		msg->path_vec.len = 0;
 	}
+	msg->set_global_address.s = NULL;
+	msg->set_global_address.len = 0;
+	msg->set_global_port.s = NULL;
+	msg->set_global_port.len = 0;
 
 	free_sip_msg(msg);
-	memset(msg, 0, sizeof(struct sip_msg));
+	memcpy(msg, &rebuilt, sizeof(*msg));
 
 	/* restore msg fields */
 	msg->id					= tmp.id;
@@ -2039,14 +2056,6 @@ static int mc_decompress(struct sip_msg* msg)
 	msg->force_send_socket  = tmp.force_send_socket;
 	msg->dst_uri            = tmp.dst_uri;
 	msg->path_vec           = tmp.path_vec;
-	/* set the new ones */
-	msg->buf = new_buf;
-	msg->pkg_buf = new_buf;
-	msg->len = msg_final.len;
-
-	/* reparse the message */
-	if (parse_msg(msg->buf, msg->len, msg) != 0)
-		LM_ERR("parse_msg failed\n");
 
 	return 1;
 }
