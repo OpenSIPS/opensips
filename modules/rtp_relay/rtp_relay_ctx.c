@@ -2289,6 +2289,9 @@ static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 		goto error;
 	s = ctx->established;
 	memcpy(tmp->sess, s, sizeof *s);
+	/* the copy above also took the list pointers of the established
+	 * session; the copy must not be linked into the context's list */
+	INIT_LIST_HEAD(&tmp->sess->list);
 	if (set != -1)
 		tmp->sess->server.set = set;
 	if (!node)
@@ -2608,25 +2611,22 @@ end:
 	return ret;
 }
 
+/* updating a session sends re-INVITEs through the dialog module */
+static mi_response_t *rtp_relay_update_need_dlg(void)
+{
+	if (rtp_relay_dlg_ctx_idx != -1)
+		return NULL;
+	LM_ERR("cannot update sessions without the dialog module!\n");
+	return init_mi_error(501, MI_SSTR("RTP Relay update requires the "
+			"dialog module"));
+}
+
 static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 {
 	struct list_head *it, *safe;
 	struct rtp_relay_tmp *tmp;
 	struct dlg_cell *dlg;
 	int success = 0;
-
-	/* updating a session sends re-INVITEs through the dialog module */
-	if (rtp_relay_dlg_ctx_idx == -1) {
-		LM_ERR("cannot update sessions without the dialog module!\n");
-		list_for_each_safe(it, safe, &p->contexts) {
-			tmp = list_entry(it, struct rtp_relay_tmp, list);
-			tmp->param = p;
-			rtp_relay_release_tmp(tmp, 0);
-		}
-		shm_free(p);
-		return init_mi_error(501, MI_SSTR("RTP Relay update requires the "
-				"dialog module"));
-	}
 
 	list_for_each_safe(it, safe, &p->contexts) {
 		tmp = list_entry(it, struct rtp_relay_tmp, list);
@@ -2638,12 +2638,13 @@ static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 			rtp_relay_release_tmp(tmp, 0);
 			continue;
 		}
+		/* the tmp owns the reference now and drops it when released */
+		tmp->dlg = dlg;
 		if (dlg->state > 4) {
 			LM_DBG("call in terminate state; skipping!\n");
 			rtp_relay_release_tmp(tmp, 0);
 			continue;
 		}
-		tmp->dlg = dlg;
 		if (rtp_relay_update_reinvites(tmp) < 0) {
 			rtp_relay_release_tmp(tmp, 0);
 			continue;
@@ -2674,6 +2675,10 @@ mi_response_t *mi_rtp_relay_update(const mi_params_t *params,
 	struct rtp_relay_tmp *ctmp;
 	struct list_head *it, *safe;
 	struct rtp_async_param *p;
+
+	resp = rtp_relay_update_need_dlg();
+	if (resp)
+		return resp;
 
 	resp = mi_rtp_relay_params(params, &relay, &node, &set);
 	if (resp)
@@ -2721,6 +2726,8 @@ mi_response_t *mi_rtp_relay_update(const mi_params_t *params,
 		ctmp = rtp_relay_new_tmp(ctx, new_set, new_node);
 		if (!ctmp)
 			goto error;
+		/* releasing the tmp accounts in its param */
+		ctmp->param = p;
 		list_add(&ctmp->list, &p->contexts);
 		p->no++;
 next:
@@ -2812,6 +2819,10 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 	cJSON *jflags = NULL;
 	int set, ret;
 
+	resp = rtp_relay_update_need_dlg();
+	if (resp)
+		return resp;
+
 	if (get_mi_string_param(params, "callid", &callid.s, &callid.len) < 0)
 		return init_mi_param_error();
 
@@ -2828,6 +2839,7 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 			if (pkg_nt_str_dup(&tmp, &flags) < 0)
 				return 0;
 			jflags = cJSON_Parse(tmp.s);
+			pkg_free(tmp.s);
 			if (!jflags)
 				return init_mi_param_error();
 			break;
@@ -2842,21 +2854,41 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		ctx = NULL;
 	}
-	if (!ctx) {
+	if (!ctx || !ctx->established) {
+		if (ctx)
+			RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_stop_read(rtp_relay_contexts_lock);
+		cJSON_Delete(jflags);
 		return init_mi_error(404, MI_SSTR("RTP Relay session not found"));
 	}
 	if (rtp_relay_ctx_pending(ctx)) {
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_stop_read(rtp_relay_contexts_lock);
+		cJSON_Delete(jflags);
+		return 0;
+	}
+
+	p = rtp_relay_new_async_param(async_hdl);
+	if (!p) {
+		LM_ERR("could not create temporary contexts list\n");
+		RTP_RELAY_CTX_UNLOCK(ctx);
+		lock_stop_read(rtp_relay_contexts_lock);
+		cJSON_Delete(jflags);
 		return 0;
 	}
 
 	ctmp = rtp_relay_new_tmp(ctx, set, node);
 	RTP_RELAY_CTX_UNLOCK(ctx);
 	lock_stop_read(rtp_relay_contexts_lock);
-	if (!ctmp)
+	if (!ctmp) {
+		cJSON_Delete(jflags);
+		shm_free(p);
 		return 0;
+	}
+	/* releasing the tmp accounts in its param */
+	ctmp->param = p;
+	list_add(&ctmp->list, &p->contexts);
+	p->no = 1;
 
 	/* update relay, if needed */
 	if (relay)
@@ -2864,22 +2896,14 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 	if (jflags) {
 		ret = rtp_relay_push_flags(ctmp->sess, jflags);
 		cJSON_Delete(jflags);
-		if (ret < 0)
-			goto error;
+		if (ret < 0) {
+			rtp_relay_release_tmp(ctmp, 0);
+			shm_free(p);
+			return init_mi_param_error();
+		}
 	}
-
-	p = rtp_relay_new_async_param(async_hdl);
-	if (!p) {
-		LM_ERR("could not create temporary contexts list\n");
-		goto error;
-	}
-	list_add(&ctmp->list, &p->contexts);
-	p->no = 1;
 
 	return rtp_relay_update_async(p);
-error:
-	rtp_relay_release_tmp(ctmp, 0);
-	return NULL;
 }
 
 int rtp_relay_api_offer(rtp_ctx _ctx, str *id,
