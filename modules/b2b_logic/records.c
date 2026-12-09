@@ -783,9 +783,11 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
  */
 
 /* a key part is a plain run of at most 10 digits whose value is <= max:
- * the keys come from the DB and from the cluster peers too */
+ * the keys come from the DB and from the cluster peers too.
+ * Returns -1 if it is malformed or above hard, -2 if it is well formed but
+ * above max (the value is stored all the same) */
 static int b2bl_parse_key_part(const char *s, int len, unsigned long long max,
-		unsigned int *out)
+		unsigned long long hard, unsigned int *out)
 {
 	unsigned long long v = 0;
 	int i;
@@ -799,9 +801,11 @@ static int b2bl_parse_key_part(const char *s, int len, unsigned long long max,
 			return -1;
 		v = v * 10 + (s[i] - '0');
 	}
-	if(v > max)
+	if(v > hard)
 		return -1;
 	*out = (unsigned int)v;
+	if(v > max)
+		return -2;
 	return 0;
 }
 
@@ -809,6 +813,7 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 		unsigned int* local_index)
 {
 	char* p;
+	int hrc;
 
 	if(!key || !key->s || !key->len)
 		return -1;
@@ -822,7 +827,10 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 		return -1;
 	}
 
-	if(b2bl_parse_key_part(key->s, p - key->s, b2bl_hsize - 1, hash_index) < 0)
+	/* hash_size is at most 20: a larger index can never fit */
+	hrc = b2bl_parse_key_part(key->s, p - key->s, b2bl_hsize - 1,
+		(1ULL << 20) - 1, hash_index);
+	if(hrc == -1)
 	{
 		LM_ERR("b2b logic key [%.*s] has a bad hash index\n",
 			key->len, key->s);
@@ -830,12 +838,18 @@ int b2bl_parse_key(str* key, unsigned int* hash_index,
 	}
 
 	if(b2bl_parse_key_part(p + 1, key->s + key->len - (p + 1), INT_MAX,
-		local_index) < 0)
+		INT_MAX, local_index) < 0)
 	{
 		LM_ERR("b2b logic key [%.*s] has a bad local index\n",
 			key->len, key->s);
 		return -1;
 	}
+
+	/* a well formed key whose hash index is not below the current table
+	 * size (hash_size was lowered): not an error of the key, the caller
+	 * decides; *hash_index is set */
+	if(hrc == -2)
+		return -2;
 
 	LM_DBG("hash_index = [%d]  - local_index= [%d]\n", *hash_index, *local_index);
 	return 0;

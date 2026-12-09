@@ -438,11 +438,14 @@ The B2B modules have support for the 3 type of database storage
 > restored (a malformed key, or no usable legs, for example because it was
 > only partially written) is skipped, an error is logged, and the record is
 > removed from the database or cachedb so that it is not reported again at the
-> next start. Skipping a record does not prevent OpenSIPS from starting.
-> Missing optional fields of a cachedb record are read as empty, as they are
-> with an SQL database. Running out of shared memory during the restore is
-> not a malformed record: it stops the restore and the startup fails. The
-> calls that were restored can be bridged with *b2b_bridge*.
+> next start. A record with a valid key whose hash index does not fit the
+> current *hash_size* is not malformed: it is skipped with an error that gives
+> the *hash_size* it needs, and it is kept in the store, so it is restored once
+> *hash_size* is raised again. Skipping a record does not prevent OpenSIPS from
+> starting. Missing optional fields of a cachedb record are read as empty, as
+> they are with an SQL database. Running out of shared memory during the
+> restore is not a malformed record: it stops the restore and the startup
+> fails. The calls that were restored can be bridged with *b2b_bridge*.
 
 
 *Default value is "2" (WRITE BACK).*

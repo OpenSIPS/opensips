@@ -420,8 +420,10 @@ next:
 	}
 }
 
-/* returns 0 on success, -1 if the record is malformed (it is skipped) and
- * -2 if it could not be restored for lack of memory (the restore stops) */
+/* returns 0 on success, -1 if the record is malformed (it is skipped and
+ * removed), -2 if it could not be restored for lack of memory (the restore
+ * stops) and -3 if it is valid but does not fit the hash table (it is skipped
+ * and kept in the store) */
 static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 {
 	b2bl_tuple_t* shm_tuple= NULL;
@@ -434,9 +436,22 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 	unsigned int logic_restored = 0;
 	struct b2b_params init_params;
 	int confirmed = 0;
+	int rc;
 
 	LM_DBG("Add tuple key [%.*s]\n", tuple->key->len, tuple->key->s);
-	if(b2bl_parse_key(tuple->key, &hash_index, &local_index)< 0)
+	rc = b2bl_parse_key(tuple->key, &hash_index, &local_index);
+	if(rc == -2)
+	{
+		int need = 1;
+
+		while((1UL << need) <= hash_index)
+			need++;
+		LM_ERR("stored call [%.*s] needs hash_size >= %d (the table "
+			"has %u entries); kept in the store, not restored\n",
+			tuple->key->len, tuple->key->s, need, b2bl_hsize);
+		return -3;
+	}
+	if(rc < 0)
 	{
 		LM_ERR("Wrong formatted b2b logic key [%.*s]\n",
 			tuple->key->len, tuple->key->s);
@@ -624,7 +639,7 @@ static int load_tuple(int_str_t *vals)
 	tuple.bridge_entities[2] = &bridge_entities[2];
 
 	rc = b2bl_add_tuple(&tuple);
-	if(rc < 0)
+	if(rc < 0 && rc != -3)
 		LM_ERR("Failed to add new tuple\n");
 
 	return rc;
@@ -742,7 +757,7 @@ int b2b_logic_restore_db(void)
 				LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
 					vals[0].s.len, vals[0].s.s);
 				goto error;
-			} else if (rc < 0) {
+			} else if (rc == -1) {
 				LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
 					"be removed from the database\n",
 					vals[0].s.len, vals[0].s.s);
@@ -869,7 +884,7 @@ int b2b_logic_restore_cdb(void)
 			cdb_free_rows(&res);
 			bad_rec_flush(0);
 			return -1;
-		} else if (rc < 0) {
+		} else if (rc == -1) {
 			LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
 				"be removed from the store\n",
 				pair->key.name.len, pair->key.name.s);
