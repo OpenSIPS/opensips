@@ -434,10 +434,15 @@ The B2B modules have support for the 3 type of database storage
 
 
 > [!NOTE]
-> When the stored calls are loaded at startup, a record that lacks required
-> fields (for example one written only partially) is skipped and an error is
-> logged; it no longer prevents OpenSIPS from starting. Calls restored this
-> way can be bridged with *b2b_bridge*.
+> When the stored calls are loaded at startup, a record that cannot be
+> restored (a malformed key, or no usable legs, for example because it was
+> only partially written) is skipped, an error is logged, and the record is
+> removed from the database or cachedb so that it is not reported again at the
+> next start. Skipping a record does not prevent OpenSIPS from starting.
+> Missing optional fields of a cachedb record are read as empty, as they are
+> with an SQL database. Running out of shared memory during the restore is
+> not a malformed record: it stops the restore and the startup fails. The
+> calls that were restored can be bridged with *b2b_bridge*.
 
 
 *Default value is "2" (WRITE BACK).*
