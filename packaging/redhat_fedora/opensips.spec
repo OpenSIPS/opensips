@@ -47,15 +47,15 @@
 
 %global EXCLUDE_MODULES %{!?_with_auth_jwt:auth_jwt} %{!?_with_cachedb_cassandra:cachedb_cassandra} %{!?_with_cachedb_couchbase:cachedb_couchbase} %{!?_with_cachedb_dynamodb:cachedb_dynamodb} %{!?_with_event_sqs:event_sqs} %{!?_with_cachedb_mongodb:cachedb_mongodb} %{!?_with_cachedb_redis:cachedb_redis} %{!?_with_db_oracle:db_oracle} %{!?_with_osp:osp} %{!?_with_sngtc:sngtc} %{!?_with_aaa_diameter:aaa_diameter aka_av_diameter} %{?_without_db_perlvdb:db_perlvdb} %{?_without_snmpstats:snmpstats} %{!?_with_wolfssl:tls_wolfssl} %{!?_with_opentelemetry:opentelemetry} launch_darkly http2d rtp.io
 
-# Contrib modules which require external libraries belong here. Each must have
-# matching build requirements and an opensips-module-contrib-<module> package.
+# Contrib modules which require separate dependencies belong here. Each must
+# have an opensips-module-contrib-<module> package with matching requirements.
 #
 # The NATS modules (modules-contrib/nats and the four modules built on it)
 # need a libnats 3.14 or later at build time, newer than the one most
 # distributions ship: they are built only "--with nats", and are never part
 # of opensips-modules-contrib.
 %global NATS_CONTRIB_MODULES nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
-%global STANDALONE_CONTRIB_MODULES %{?_with_nats:%{NATS_CONTRIB_MODULES}}
+%global STANDALONE_CONTRIB_MODULES http_health %{?_with_nats:%{NATS_CONTRIB_MODULES}}
 %global SKIP_CONTRIB_MODULES %{!?_with_nats:%{NATS_CONTRIB_MODULES}}
 
 # Database backends shipped as opensips-dbschema-<backend> packages.
@@ -169,6 +169,17 @@ per second even on low-budget hardware.
 This package contains community-contributed modules which do not require
 external build dependencies. These modules are not maintained by the OpenSIPS
 core team and may have different support guarantees.
+
+%package -n %{name}-module-contrib-http-health
+Summary: OpenSIPS HTTP health probes contrib module
+Group: System Environment/Daemons
+Requires: %{name} = %{version}-%{release}
+Requires: %{name}-module-httpd = %{version}-%{release}
+
+%description -n %{name}-module-contrib-http-health
+This package contains the http_health contrib module for OpenSIPS.
+It provides /healthz liveness and /readyz readiness endpoints on the
+httpd listener.
 
 %if 0%{?_with_nats:1}
 %package -n %{name}-module-contrib-nats
@@ -2457,6 +2468,10 @@ fi
 %doc docdir/README.uac_registrant
 %doc docdir/README.userblacklist
 %doc docdir/README.usrloc
+
+%files -n %{name}-module-contrib-http-health
+%{_libdir}/opensips/modules/http_health.so
+%doc docdir/README.http_health
 
 %if 0%{?_with_nats:1}
 %files -n %{name}-module-contrib-nats

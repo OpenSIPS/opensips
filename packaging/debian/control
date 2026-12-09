@@ -67,6 +67,7 @@ Suggests: opensips-module-auth-jwt,
           opensips-module-contrib-cachedb-nats,
           opensips-module-contrib-cachedb-nats-fts,
           opensips-module-contrib-event-nats,
+          opensips-module-contrib-http-health,
           opensips-module-contrib-nats,
           opensips-module-contrib-nats-consumer,
           opensips-module-cpl-c,
@@ -143,6 +144,18 @@ Description: community-contributed modules for OpenSIPS
  This package contains community-contributed modules which do not require
  external build dependencies. These modules are not maintained by the
  OpenSIPS core team and may have different support guarantees.
+
+Package: opensips-module-contrib-http-health
+Architecture: any
+Multi-Arch: same
+Depends: opensips (= ${binary:Version}),
+         opensips-module-httpd (= ${binary:Version}),
+         ${misc:Depends},
+         ${shlibs:Depends}
+Description: OpenSIPS HTTP health probes contrib module
+ This package contains the http_health contrib module for OpenSIPS.
+ It provides /healthz liveness and /readyz readiness endpoints on the
+ httpd listener.
 
 Package: opensips-module-contrib-nats
 Build-Profiles: <nats>

@@ -81,7 +81,7 @@ DBSCHEMA_MODULES := berkeley mysql postgres sqlite
 # Contrib modules without external dependencies are discovered automatically
 # and shipped in opensips-modules-contrib. Modules listed here are excluded
 # from that package and installed as opensips-module-contrib-<name>.
-STANDALONE_CONTRIB_MODULES :=
+STANDALONE_CONTRIB_MODULES := http_health
 
 # The NATS modules (modules-contrib/nats and the four modules built on it)
 # need a libnats 3.14 or later at build time, newer than the libnats-dev of
