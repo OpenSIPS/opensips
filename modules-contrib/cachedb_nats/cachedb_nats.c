@@ -600,6 +600,24 @@ static int init_check_params(void)
 		       nats_expired_linger);
 		return -1;
 	}
+
+	/* the bucket each cachedb_url names: refuse a bad one here, not in
+	 * child_init.  Nothing of the URL is printed: it may hold credentials. */
+	{
+		struct cachedb_url *it;
+		const char *b;
+		int bl, n = 0;
+
+		for (it = nats_cdb_urls; it; it = it->next, n++)
+			if (cdbn_url_bucket(it->url.s, it->url.len, &b, &bl) ==
+					CDBN_URL_BUCKET) {
+				LM_ERR("cachedb_url #%d: the bucket (the path after the "
+					"hosts) must be 1 to %d characters of A-Z a-z 0-9 "
+					"_ -\n",
+					n + 1, CDBN_BUCKET_MAX);
+				return -1;
+			}
+	}
 	return 0;
 }
 
@@ -891,14 +909,9 @@ static int cdbn_open_connections(void)
 
 	/* open cachedb connections for each configured URL */
 	for (it = nats_cdb_urls; it; it = it->next) {
-		char _redacted[512];
-		char _tmp[512];
-		int _n = it->url.len < (int)sizeof(_tmp) - 1
-			? it->url.len : (int)sizeof(_tmp) - 1;
-		memcpy(_tmp, it->url.s, _n);
-		_tmp[_n] = '\0';
-		nats_redact_url(_tmp, _redacted, sizeof(_redacted));
-		LM_DBG("opening cachedb_nats connection for [%s]\n", _redacted);
+		/* the URL is not logged, not even redacted: the redaction stops
+		 * at a '/' of the userinfo */
+		LM_DBG("opening cachedb_nats connection\n");
 		con = nats_cachedb_init(&it->url);
 		if (con == NULL) {
 			LM_ERR("failed to open cachedb_nats connection\n");

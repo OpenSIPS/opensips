@@ -62,30 +62,95 @@ static int url_host_ok(const char *h, int n)
 	return 1;
 }
 
+/*
+ * Split "scheme[:group]://[user[:pass]@]hosts[/path][?opts]" the way both
+ * the server list and the bucket are taken from it: the authority ends at
+ * the first '?', the userinfo at the LAST '@' before it (a password may
+ * hold '@', ',' and '/'), the hosts at the first '/' after that.  The core
+ * URL parser ends the authority at the first '/' of all, which is why it
+ * is not used.  @limit is the '?' (or the end), @hosts_end the '/' that
+ * starts the path (or @limit).  Returns 0, or CDBN_URL_BAD.
+ */
+static int url_split(const char *url, int url_len, const char **auth,
+		const char **at, const char **limit, const char **hosts,
+		const char **hosts_end)
+{
+	const char *end = url + url_len, *c;
+
+	if (!url || url_len <= 0 || memchr(url, '\0', url_len))
+		return CDBN_URL_BAD;
+
+	/* "scheme[:group]://" */
+	*auth = NULL;
+	for (c = url; c + 3 <= end; c++)
+		if (c[0] == ':' && c[1] == '/' && c[2] == '/') {
+			*auth = c + 3;
+			break;
+		}
+	if (!*auth)
+		return CDBN_URL_BAD;
+
+	*limit = memchr(*auth, '?', end - *auth);
+	if (!*limit)
+		*limit = end;
+
+	/* "[user[:pass]@]" -- the last '@' */
+	*at = NULL;
+	for (c = *auth; c < *limit; c++)
+		if (*c == '@')
+			*at = c;
+	if (*at && *at == *auth)
+		return CDBN_URL_BAD;
+	*hosts = *at ? *at + 1 : *auth;
+	*hosts_end = memchr(*hosts, '/', *limit - *hosts);
+	if (!*hosts_end)
+		*hosts_end = *limit;
+	if (*hosts == *hosts_end)
+		return CDBN_URL_BAD;
+	return 0;
+}
+
+int cdbn_url_bucket(const char *url, int url_len, const char **bucket,
+		int *bucket_len)
+{
+	const char *auth, *at, *limit, *hosts, *hosts_end, *p;
+	int n;
+
+	if (!bucket || !bucket_len ||
+			url_split(url, url_len, &auth, &at, &limit, &hosts, &hosts_end) < 0)
+		return CDBN_URL_BAD;
+
+	*bucket = NULL;
+	*bucket_len = 0;
+	if (hosts_end == limit || hosts_end + 1 == limit)
+		return 0;   /* "host" or "host/": the kv_bucket parameter */
+
+	p = hosts_end + 1;
+	n = limit - p;
+	if (n > CDBN_BUCKET_MAX)
+		return CDBN_URL_BUCKET;
+	for (; p < limit; p++)
+		if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		      (*p >= '0' && *p <= '9') || *p == '_' || *p == '-'))
+			return CDBN_URL_BUCKET;
+	*bucket = hosts_end + 1;
+	*bucket_len = n;
+	return 0;
+}
+
 int cdbn_url_to_servers(const char *url, int url_len, char *out, int out_size)
 {
-	const char *end, *auth = NULL, *limit, *at = NULL, *hosts, *hosts_end;
+	const char *end, *auth, *limit, *at, *hosts, *hosts_end;
 	const char *opt, *c;
 	int tls = 0, pos = 0, cred_len = 0;
 
-	if (!url || url_len <= 0 || !out || out_size <= 0)
-		return CDBN_URL_BAD;
-	if (memchr(url, '\0', url_len))
+	if (!out || out_size <= 0 ||
+			url_split(url, url_len, &auth, &at, &limit, &hosts, &hosts_end) < 0)
 		return CDBN_URL_BAD;
 	end = url + url_len;
 
-	/* "scheme[:group]://" */
-	for (c = url; c + 3 <= end; c++)
-		if (c[0] == ':' && c[1] == '/' && c[2] == '/') {
-			auth = c + 3;
-			break;
-		}
-	if (!auth)
-		return CDBN_URL_BAD;
-
 	/* "?opts" after the authority; options are '&'-separated */
-	limit = memchr(auth, '?', end - auth);
-	if (limit) {
+	if (limit < end) {
 		for (opt = limit + 1; opt < end; ) {
 			const char *oe = memchr(opt, '&', end - opt);
 			int ol = (oe ? oe : end) - opt;
@@ -100,24 +165,9 @@ int cdbn_url_to_servers(const char *url, int url_len, char *out, int out_size)
 			}
 			opt += ol + 1;
 		}
-	} else
-		limit = end;
-
-	/* "[user[:pass]@]" -- the last '@' (a password may hold '@' or ',') */
-	for (c = auth; c < limit; c++)
-		if (*c == '@')
-			at = c;
-	if (at) {
-		if (at == auth)
-			return CDBN_URL_BAD;
-		cred_len = at - auth + 1;
 	}
-	hosts = at ? at + 1 : auth;
-	hosts_end = memchr(hosts, '/', limit - hosts);
-	if (!hosts_end)
-		hosts_end = limit;
-	if (hosts == hosts_end)
-		return CDBN_URL_BAD;
+	if (at)
+		cred_len = at - auth + 1;
 
 	/* one scheme://[cred@]host per comma-separated host */
 	for (c = hosts; c <= hosts_end; ) {

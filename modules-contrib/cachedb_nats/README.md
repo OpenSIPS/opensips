@@ -903,8 +903,9 @@ The optional `<group>` label (e.g.
 namespaces in the same script.  Without a [nats_url](#nats_url-string),
 the first cachedb_url also gives the NATS servers: every host becomes a
 `nats://` URL (`tls://` with `?tls_domain=nats`), carrying the
-credentials if any.  When nats_url is set it takes precedence, and the
-URL is then used solely for group registration.
+credentials if any.  When nats_url is set it takes precedence for the
+servers (and their credentials); the URL still registers the group and
+still names its bucket.
 
 
 The optional `<bucket>` (the path after the hosts) names the KV bucket
@@ -918,6 +919,14 @@ like kv_bucket: if it does not exist it is created on first use with
 one beforehand, e.g. with `nats kv add --ttl`); an existing bucket is used
 as it is.  The startup checks, the expiry reaper, the KV watcher and the
 registration index work on kv_bucket only.
+
+
+A bucket name is 1 to 127 characters of `A-Z a-z 0-9 _ -`; any other
+name stops OpenSIPS at startup with an error that does not print the URL.
+The name is read from the URL text itself, from the first `/` after the
+last `@` (before any `?`), so a user name, password or token may contain
+a raw `/` (`nats://svc:pa/ss@h:4222/`) as well as `%2F`.  The group
+and bucket each connection uses are logged once at INFO level.
 
 
 This parameter may be set more than once to register multiple cache
@@ -1012,8 +1021,10 @@ modparam("cachedb_nats", "nats_url", "nats+srv://example.com")
 #### kv_bucket (string)
 
 
-The name of the NATS JetStream KV bucket that this module will use
-for all key-value operations.  If the bucket does not yet exist it
+The name of the default NATS JetStream KV bucket: the one the module's
+own functions (usrloc registration index, reaper, watcher, startup checks)
+use, and the one a [cachedb_url](#cachedb_url-string) without a bucket
+path uses for its cache operations.  If the bucket does not yet exist it
 will be created during `child_init` with the
 replication, history, and TTL settings defined by the
 [kv_replicas](#kv_replicas-integer), [kv_history](#kv_history-integer),

@@ -13,6 +13,7 @@ void cn_ut_all(void)
 {
 	cn_ut_cached_config_len();
 	cn_ut_cas_backoff();
+	cn_ut_cdb_url_bucket();
 	cn_ut_cdb_url_servers();
 	cn_ut_counter_overflow();
 	cn_ut_counter_parse_strict();
