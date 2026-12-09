@@ -2397,8 +2397,10 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			 * rings, with what a reply to the caller needs */
 			b2b_ev = B2B_EVENT_CREATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		} else if (prev_state < B2B_CONFIRMED && dlg->state == B2B_CONFIRMED &&
 			/* no DB update happens in this case so calling the serialization
 			 * callbacks is not neccesary unless we have replication */
@@ -2408,13 +2410,17 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			b2b_early_free(dlg);
 			b2b_ev = B2B_EVENT_CREATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		} else if (prev_state == B2B_MODIFIED && dlg->state == B2B_CONFIRMED) {
 			b2b_ev = B2B_EVENT_UPDATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		}
 	}
 
