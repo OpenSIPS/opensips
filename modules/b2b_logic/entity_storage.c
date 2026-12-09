@@ -39,6 +39,10 @@
 #include "b2bl_db.h"
 #include "records.h"
 #include "b2b_logic.h"
+/* the version of the b2b_entities replication packets that carry the state
+ * of the entity, see B2BE_BIN_VERSION */
+#define B2BE_STATE_BIN_VERSION 2
+
 
 int entity_add_dlginfo(b2bl_entity_id_t* entity, b2b_dlginfo_t* dlginfo);
 
@@ -389,9 +393,13 @@ static void receive_entity_create(enum b2b_entity_type entity_type,
 	bin_pop_int(storage, &entity->stats.setup_time);
 	bin_pop_int(storage, &entity->stats.call_time);
 
-	/* checked before they touch the entity, which may be a live one */
+	/* checked before they touch the entity, which may be a live one. The
+	 * state is read from a version 2 packet only: a node without early
+	 * replication sends none, and what it replicates is confirmed */
+	entity_state = B2BL_ENT_CONFIRMED;
 	if (bin_pop_int(storage, &entity_no) != 0 ||
-		bin_pop_int(storage, &entity_state) != 0) {
+		(get_bin_pkg_version(storage) >= B2BE_STATE_BIN_VERSION &&
+		bin_pop_int(storage, &entity_state) != 0)) {
 		LM_ERR("Missing entity fields for tuple [%.*s]\n",
 			b2bl_key->len, b2bl_key->s);
 		goto error;

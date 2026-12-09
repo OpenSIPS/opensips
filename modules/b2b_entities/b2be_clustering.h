@@ -39,7 +39,14 @@
 #include "../clusterer/api.h"
 #include "dlg.h"
 
+/* The newest format: the early entities (the CANCEL template and the
+ * destination) are replicated, and the entity storage of b2b_logic carries
+ * the state of the entity. Only early entities are sent in it. */
 #define B2BE_BIN_VERSION 2
+/* The format of the nodes without early replication; all the other packets
+ * (confirmed entities, updates, deletes, syncs) are still sent in it, so
+ * that those nodes read them. */
+#define B2BE_BIN_V1 1
 
 #define REPL_ENTITY_CREATE 1
 #define REPL_ENTITY_UPDATE 2

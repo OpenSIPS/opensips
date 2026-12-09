@@ -153,8 +153,10 @@ int replicate_entity_create_pack(b2b_dlg_t *dlg, int etype,
 		return -1;
 	dlg->replicated = 1;
 
+	/* only an early entity needs the early fields: the rest of the packets
+	 * keep the format of the first version, which older nodes read */
 	if (bin_init(packet, &entities_repl_cap, REPL_ENTITY_CREATE,
-		B2BE_BIN_VERSION, 0) != 0) {
+		dlg->state < B2B_CONFIRMED ? B2BE_BIN_VERSION : B2BE_BIN_V1, 0) != 0) {
 		LM_ERR("Failed to init bin packet\n");
 		return -1;
 	}
@@ -223,7 +225,7 @@ int replicate_entity_update_pack(b2b_dlg_t *dlg, int etype, str *b2bl_param,
 		return -1;
 	}
 
-	if (bin_init(packet, &entities_repl_cap, pkt_type, B2BE_BIN_VERSION, 0) < 0) {
+	if (bin_init(packet, &entities_repl_cap, pkt_type, B2BE_BIN_V1, 0) < 0) {
 		LM_ERR("Failed to init bin packet\n");
 		return -1;
 	}
@@ -282,7 +284,7 @@ void replicate_entity_delete(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	}
 
 	if (bin_init(&packet, &entities_repl_cap, REPL_ENTITY_DELETE,
-		B2BE_BIN_VERSION, 0) != 0) {
+		B2BE_BIN_V1, 0) != 0) {
 		LM_ERR("Failed to init bin packet\n");
 		B2BE_LOCK_RELEASE(htable, hash_index);
 		return;
@@ -416,6 +418,7 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	str sock_str;
 	str b2be_key;
 	dlg_leg_t leg, *new_leg = NULL;
+	int ver = get_bin_pkg_version(packet);
 
 	if (!dlg) {
 		memset(&tmp_dlg, 0, sizeof(b2b_dlg_t));
@@ -523,8 +526,11 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	}
 
 	if (dlg->state < B2B_CONFIRMED) {
-		bin_pop_str(packet, &early_cancel);
-		bin_pop_str(packet, &early_dst);
+		/* only version 2 and later packets carry the early fields */
+		if (ver >= B2BE_BIN_VERSION) {
+			bin_pop_str(packet, &early_cancel);
+			bin_pop_str(packet, &early_dst);
+		}
 		if (promote) {
 			/* the early replica is already here, nothing new */
 			if (new_leg)
@@ -756,24 +762,24 @@ void b2be_recv_bin_packets(bin_packet_t *pkt)
 
 	switch (pkt->type) {
 	case REPL_ENTITY_CREATE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_create(pkt, NULL, B2B_NONE, NULL, 0, 0);
 		break;
 	case REPL_ENTITY_UPDATE:
 	case REPL_ENTITY_PARAM_UPDATE:
 	case REPL_ENTITY_ACK:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_update(pkt);
 		break;
 	case REPL_ENTITY_DELETE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_delete(pkt);
 		break;
 	case SYNC_PACKET_TYPE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		while (cl_api.sync_chunk_iter(pkt))
 			if (receive_entity_create(pkt, NULL, B2B_NONE, NULL, 0, 0) < 0) {
@@ -813,7 +819,7 @@ static int pack_entities_sync(bin_packet_t **sync_packet, int node_id,
 				bin_free_packet(storage);
 
 			*sync_packet = cl_api.sync_chunk_start(&entities_repl_cap,
-				b2be_cluster, node_id, B2BE_BIN_VERSION);
+				b2be_cluster, node_id, B2BE_BIN_V1);
 			if (!*sync_packet) {
 				B2BE_LOCK_RELEASE(htable, i);
 				return -1;

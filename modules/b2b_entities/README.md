@@ -291,6 +291,21 @@ reply is not resent if it gets lost.
 A leg that has not started ringing yet is not copied.
 
 
+**Upgrading a cluster.** The ringing legs are copied in a newer format
+of the cluster packets (version 2). Everything else that this module
+replicates (answered calls, their updates and ends, the synchronization
+of a node that starts) is still sent in the original format (version 1),
+and a node with this feature accepts both. The nodes can therefore be
+upgraded one at a time, in any order, and answered calls keep being
+copied in both directions between old and new nodes. A node without this
+feature does not understand the format of the ringing legs: it discards
+those packets (with an INFO message "discarding packet type 1, ver 2"),
+so a call that is still ringing on an upgraded node is not copied to a
+node that is not upgraded yet, and cannot be taken over by it. Upgrade
+every node of the cluster before relying on the takeover of ringing
+calls.
+
+
 *Default value is "0" (clustering disabled)*
 
 
