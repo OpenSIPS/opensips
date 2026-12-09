@@ -345,8 +345,8 @@ static void rtp_relay_b2b_end(void *param)
 		return;
 	RTP_RELAY_CTX_LOCK(ctx);
 	if (rtp_relay_ctx_established(ctx)) {
-		/* the established session is gone if a re-INVITE that reused it
-		 * (a bridge) failed: its media was deleted along with it */
+		/* there may be no established session left (e.g. replaced and
+		 * freed by an MI update): then there is nothing to delete */
 		if (ctx->established)
 			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
@@ -1843,6 +1843,16 @@ static int handle_rtp_relay_ctx_leg_reply(struct rtp_relay_ctx *ctx,
 	memset(&info, 0, sizeof info);
 	info.msg = rpl;
 	if (rpl == FAKED_REPLY || rpl->REPLY_STATUS >= 300) {
+		if (sess == ctx->established) {
+			/* a refused re-INVITE (e.g. 488, 408, 481) does not end the
+			 * call: it goes on with the media it had, so the session
+			 * must stay to be deleted when the call ends. Only forget
+			 * what the re-INVITE's offer started */
+			LM_DBG("negative reply on the established session\n");
+			rtp_sess_reset_late(sess);
+			rtp_sess_reset_ongoing(sess);
+			return 2;
+		}
 		if (!rtp_sess_late(sess)) {
 			if (rpl == FAKED_REPLY)
 				info.msg = req;
