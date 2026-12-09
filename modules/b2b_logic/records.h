@@ -203,6 +203,8 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 
 str* b2bl_generate_key(unsigned int hash_index, unsigned int local_index);
 
+/* 0 on success, -1 if the key is malformed, -2 if it is well formed but its
+ * hash index is not below the hash table size (*hash_index is set) */
 int b2bl_parse_key(str* key, unsigned int* hash_index,
 		unsigned int* local_index);
 
