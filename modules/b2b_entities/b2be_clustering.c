@@ -340,25 +340,42 @@ static const struct socket_info *fetch_socket_info(str *addr)
 	return sock;
 }
 
+/* The key of a server entity without the ".<leg index>" a reply on an
+ * indexed early leg adds to it. A key has the prefix and four more dot
+ * separated numbers. */
+static str b2be_base_key(const str *key)
+{
+	str base = *key;
+	int i, dots = 0, plain = 4;
+
+	for (i = 0; i < b2b_key_prefix.len; i++)
+		if (b2b_key_prefix.s[i] == '.')
+			plain++;
+	for (i = 0; i < key->len; i++)
+		if (key->s[i] == '.')
+			dots++;
+	if (dots <= plain)
+		return base;
+	for (i = key->len - 1; i > 0 && key->s[i] != '.'; i--)
+		if (key->s[i] < '0' || key->s[i] > '9')
+			return base;
+	if (i > 0 && i < key->len - 1)
+		base.len = i;
+	return base;
+}
+
 /* A server entity's callee tag is its key, or its key followed by
- * ".<leg index>" once a reply went out on an indexed early leg: either
- * form names the same entity. */
+ * ".<leg index>" once a reply went out on an indexed early leg: any of
+ * the forms, on either side, names the same entity. */
 static int b2be_server_key_match(const str *tag, const str *key)
 {
-	const str *s = tag->len <= key->len ? tag : key;
-	const str *l = s == tag ? key : tag;
-	int i;
+	str a, b;
 
-	if (!s->s || !l->s || memcmp(l->s, s->s, s->len))
+	if (!tag->s || !key->s)
 		return 0;
-	if (l->len == s->len)
-		return 1;
-	if (l->s[s->len] != '.' || l->len == s->len + 1)
-		return 0;
-	for (i = s->len + 1; i < l->len; i++)
-		if (l->s[i] < '0' || l->s[i] > '9')
-			return 0;
-	return 1;
+	a = b2be_base_key(tag);
+	b = b2be_base_key(key);
+	return a.len == b.len && !memcmp(a.s, b.s, a.len);
 }
 
 /* The entity a replicated key names. The indexes in a key are not unique:
@@ -450,13 +467,13 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		B2BE_LOCK_GET(htable, h_idx);
 		dlg = b2be_search_key(htable, h_idx, l_idx, rcv_type, &b2be_key);
 		if (dlg) {
-			if (packet->type == SYNC_PACKET_TYPE)
+			if (b2be_is_early_replica(dlg))
+				/* an early replica: if this is the confirmed dialog (a
+				 * create or a sync), it replaces the early one */
+				promote = 1;
+			else if (packet->type == SYNC_PACKET_TYPE)
 				/* treat this as an UPDATE */
 				unpack_update_fields(packet, dlg);
-			else if (b2be_is_early_replica(dlg))
-				/* an early replica: if this is the confirmed dialog, it
-				 * replaces the early one */
-				promote = 1;
 			else
 				LM_DBG("Entity [%.*s] already created\n",
 					b2be_key.len, b2be_key.s);
