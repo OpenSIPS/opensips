@@ -810,7 +810,7 @@ mi_response_t *handle_mi_request(mi_request_t *req, struct mi_cmd *cmd,
 		if (resp)
 			return resp;
 
-		LM_ERR("Command not found\n");
+		LM_ERR("Command not found: '%s'\n", method);
 		return build_err_resp(JSONRPC_NOT_FOUND_CODE,
 				MI_SSTR(JSONRPC_NOT_FOUND_MSG), NULL, 0);
 	}
