@@ -593,8 +593,10 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		}
 	}
 
+	/* an early entity is not written to the database (as on the node that
+	 * owns it): the row of the confirmed one is the only one */
 	if (!b2b_htable_insert(htable, new_dlg, hash_index, &b2be_key,
-		type, 1, 1, 0)) {
+		type, 1, new_dlg->state >= B2B_CONFIRMED, 0)) {
 		B2BE_LOCK_RELEASE(htable, hash_index);
 		LM_ERR("Failed to insert new record\n");
 		goto error;
