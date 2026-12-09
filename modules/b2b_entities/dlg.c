@@ -4649,6 +4649,13 @@ b2b_route:
 				if (!aux_dlg) {
 					b2b_ev = -1;
 					early_repl = 0;
+				} else if (dlg->state != B2B_EARLY) {
+					/* confirmed meanwhile, by the worker that got the 200:
+					 * its CREATE carries what the logic knows once it has
+					 * seen the 200, and goes out as the only one, as the
+					 * entity is not marked as replicated */
+					b2b_ev = -1;
+					early_repl = 0;
 				}
 			}
 
