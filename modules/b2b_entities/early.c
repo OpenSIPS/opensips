@@ -267,6 +267,7 @@ void b2b_early_free(b2b_dlg_t *dlg)
 {
 	clear_str(&dlg->early_cancel);
 	clear_str(&dlg->early_dst);
+	dlg->early_replica = 0;
 }
 
 int b2b_early_store(b2b_dlg_t *dlg, struct cell *t)
@@ -327,6 +328,8 @@ int b2b_early_set(b2b_dlg_t *dlg, int etype, const str *cancel, const str *dst)
 	b2b_early_free(dlg);
 	dlg->early_cancel = c;
 	dlg->early_dst = d;
+	/* the entity is a copy of one another node owns */
+	dlg->early_replica = 1;
 	return 0;
 }
 
@@ -363,22 +366,28 @@ static int parse_dst(const str *dst, int *proto, union sockaddr_union *to)
 	return init_su(to, ip, port);
 }
 
-static int send_buf(b2b_dlg_t *dlg, const str *buf)
+static int send_to(const str *dst_str, const struct socket_info *sock,
+		const str *buf)
 {
 	union sockaddr_union to;
-	const struct socket_info *sock;
 	int proto;
 
-	if (!dlg->early_dst.s || parse_dst(&dlg->early_dst, &proto, &to) < 0) {
+	if (!dst_str->s || parse_dst(dst_str, &proto, &to) < 0) {
 		LM_ERR("no usable destination for the early entity\n");
 		return -1;
 	}
-	sock = dlg->send_sock ? dlg->send_sock : get_send_socket(NULL, &to, proto);
+	if (!sock)
+		sock = get_send_socket(NULL, &to, proto);
 	if (!sock) {
 		LM_ERR("no send socket for the early entity\n");
 		return -1;
 	}
 	return msg_send(sock, proto, &to, 0, buf->s, buf->len, NULL);
+}
+
+static int send_buf(b2b_dlg_t *dlg, const str *buf)
+{
+	return send_to(&dlg->early_dst, dlg->send_sock, buf);
 }
 
 /* The server side: what a reply to the caller's INVITE needs (RFC 3261
@@ -495,27 +504,73 @@ int b2b_early_send_reply(b2b_dlg_t *dlg, int code, const str *text,
 	return ret;
 }
 
-int b2b_early_send_cancel(b2b_dlg_t *dlg)
+void b2b_early_drop_pending(struct early_pending *p)
 {
-	if (!dlg->early_cancel.s)
+	if (p->buf.s)
+		shm_free(p->buf.s);
+	if (p->dst.s)
+		shm_free(p->dst.s);
+	memset(p, 0, sizeof *p);
+}
+
+static int pending_dst(b2b_dlg_t *dlg, struct early_pending *p)
+{
+	if (shm_str_dup(&p->dst, &dlg->early_dst) < 0)
 		return -1;
-	return send_buf(dlg, &dlg->early_cancel);
+	p->sock = dlg->send_sock;
+	return 0;
+}
+
+int b2b_early_prepare_cancel(b2b_dlg_t *dlg, struct early_pending *p)
+{
+	memset(p, 0, sizeof *p);
+	if (!dlg->early_cancel.s || !dlg->early_dst.s)
+		return -1;
+	if (dup_z(&p->buf, &dlg->early_cancel) < 0)
+		return -1;
+	if (pending_dst(dlg, p) < 0) {
+		b2b_early_drop_pending(p);
+		return -1;
+	}
+	return 0;
+}
+
+int b2b_early_prepare_ack(b2b_dlg_t *dlg, struct sip_msg *rpl,
+		struct early_pending *p)
+{
+	str to_hdr;
+
+	memset(p, 0, sizeof *p);
+	if (!dlg->early_cancel.s || !dlg->early_dst.s || !rpl->to)
+		return -1;
+	to_hdr.s = rpl->to->name.s;
+	to_hdr.len = rpl->to->len;
+	if (build_from_invite(&dlg->early_cancel, "ACK", &to_hdr, &p->buf) < 0)
+		return -1;
+	if (pending_dst(dlg, p) < 0) {
+		b2b_early_drop_pending(p);
+		return -1;
+	}
+	return 0;
+}
+
+int b2b_early_send_pending(struct early_pending *p)
+{
+	int ret = -1;
+
+	if (p->buf.s)
+		ret = send_to(&p->dst, p->sock, &p->buf);
+	b2b_early_drop_pending(p);
+	return ret;
 }
 
 int b2b_early_send_ack(b2b_dlg_t *dlg, struct sip_msg *rpl)
 {
-	str ack = {NULL, 0}, to_hdr = {NULL, 0};
-	int ret;
+	struct early_pending p;
 
-	if (!dlg->early_cancel.s || !rpl->to)
+	if (b2b_early_prepare_ack(dlg, rpl, &p) < 0)
 		return -1;
-	to_hdr.s = rpl->to->name.s;
-	to_hdr.len = rpl->to->len;
-	if (build_from_invite(&dlg->early_cancel, "ACK", &to_hdr, &ack) < 0)
-		return -1;
-	ret = send_buf(dlg, &ack);
-	shm_free(ack.s);
-	return ret;
+	return b2b_early_send_pending(&p);
 }
 
 /* A CANCEL sent for an entity that has no transaction: the destination

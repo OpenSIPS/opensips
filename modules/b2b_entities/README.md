@@ -532,10 +532,15 @@ matches a transaction on this node is left alone, and without
 reply's Call-ID and From tag match that leg, the reply is handled as if
 it had matched a transaction: provisional and final replies are passed
 to the B2B logic (so a late 200 OK still connects the call), and a final
-error reply is acknowledged with an ACK first.
-- If this node cancelled the INVITE, the final error reply to that
-INVITE (usually 487 Request Terminated) is acknowledged, provided its
-Call-ID and From tag match the INVITE.
+error reply is acknowledged with an ACK first. This also holds after
+this node cancelled the leg, for as long as the leg is held: the 487 is
+acknowledged, and a 200 OK that crossed the CANCEL is acknowledged and
+followed by a BYE.
+- The ACK of a 200 OK that was handled this way is sent again when the
+far end repeats the 200 OK because it did not get it.
+- If this node cancelled the INVITE and the leg is already gone, the
+final error reply to that INVITE (usually 487 Request Terminated) is
+acknowledged, provided its Call-ID and From tag match the INVITE.
 - Any other reply is ignored, including a 200 OK for a call that was
 never copied to this node. A reply on its own does not prove that the
 cluster sent the INVITE, and acting on it would let anyone make this
@@ -543,6 +548,9 @@ node send requests to an address of their choice. The far end ends such
 an unacknowledged call by itself after about 32 seconds (RFC 3261,
 section 13.3.1.4).
 
+A handled final reply is still passed on by the core after the
+function returns, as *drop* only stops provisional replies, and it is
+then logged as a reply without a transaction (the message is harmless).
 
 This function can be used from ONREPLY_ROUTE.
 

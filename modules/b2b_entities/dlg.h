@@ -126,6 +126,9 @@ typedef struct b2b_dlg
 	unsigned int         last_reply_code;
 	int                  db_flag;
 	int                  replicated;
+	/* an early entity held for the node that owns it: early_cancel and
+	 * early_dst came from there, and no transaction exists here */
+	int                  early_replica;
 	unsigned int         ua_flags;
 	struct ua_sess_t_list *ua_timer_list;
 	struct b2b_tracer   *tracer;

@@ -2266,7 +2266,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			return 0;
 		}
 		if (et == B2B_SERVER && sip_method == METHOD_INVITE &&
-			dlg->early_cancel.s) {
+			dlg->early_replica) {
 			/* an early entity replicated from the node that got the
 			 * INVITE: the reply is sent from what it kept */
 			stateless = 1;
@@ -2973,6 +2973,7 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 	int b2b_ev = -1;
 	dlg_leg_t* leg = NULL;
 	b2b_state_t send_state;
+	struct early_pending cpend = {{NULL, 0}, {NULL, 0}, NULL};
 
 	if(et == B2B_SERVER)
 	{
@@ -3126,13 +3127,13 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 				if (dlg->state > B2B_CONFIRMED)
 					method_value = METHOD_INVITE;
 			}
-			else if (dlg->early_cancel.s)
+			else if (et == B2B_CLIENT && dlg->early_replica)
 			{
 				/* an early entity replicated from the node that sent the
 				 * INVITE: there is no transaction here, send its CANCEL
-				 * as it was built there */
+				 * as it was built there, once the lock is released */
 				LM_DBG("send the replicated cancel request\n");
-				if (b2b_early_send_cancel(dlg) < 0)
+				if (b2b_early_prepare_cancel(dlg, &cpend) < 0)
 					goto error;
 				b2b_early_remember(dlg);
 				ret = 0;
@@ -3208,13 +3209,20 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 	if (b2b_ev != -1 && storage.buffer.s)
 		bin_free_packet(&storage);
 
+	if (cpend.buf.s && b2b_early_send_pending(&cpend) < 0) {
+		LM_ERR("Failed to send the replicated cancel request\n");
+		return -1;
+	}
+
 	return 0;
 error:
+	b2b_early_drop_pending(&cpend);
 	B2BE_LOCK_RELEASE(table, hash_index);
 	return -1;
 deleted:
 	/* The helper returned with the bucket locked, but consumed the final
 	 * dialog reference. */
+	b2b_early_drop_pending(&cpend);
 	B2BE_LOCK_RELEASE(table, hash_index);
 	return -1;
 }
@@ -3486,12 +3494,14 @@ static int b2b_send_req(b2b_dlg_t* dlg, enum b2b_entity_type etype,
 int b2b_handle_orphan_reply(struct sip_msg *msg)
 {
 	struct tmcb_params ps;
-	unsigned int hash_index, local_index;
-	struct to_body *pfrom;
+	struct early_pending pend;
+	unsigned int hash_index, local_index, cseq_no;
+	struct to_body *pfrom, *pto;
 	b2b_dlg_t *dlg;
 	void *param;
 	str key;
-	int code;
+	int code, have_ack = 0;
+	static str sdp_ct = str_init("Content-Type: application/sdp\r\n");
 
 	/* only entities replicated from another node lack a transaction */
 	if (!b2be_cluster || msg->first_line.type != SIP_REPLY)
@@ -3513,12 +3523,14 @@ int b2b_handle_orphan_reply(struct sip_msg *msg)
 	code = msg->first_line.u.reply.statuscode;
 
 	B2BE_LOCK_GET(client_htable, hash_index);
-	dlg = b2b_search_htable(client_htable, hash_index, local_index);
 	/* the key only gives the indexes: the Call-ID and the From tag must
-	 * be the entity's own */
-	if (dlg && (!str_match(&dlg->callid, &key) ||
-			!str_match(&dlg->tag[CALLER_LEG], &pfrom->tag_value)))
-		dlg = NULL;
+	 * be the entity's own, and other entities may share the indexes */
+	dlg = NULL;
+	while ((dlg = b2b_search_htable_next(dlg, client_htable, hash_index,
+			local_index)))
+		if (str_match(&dlg->callid, &key) &&
+				str_match(&dlg->tag[CALLER_LEG], &pfrom->tag_value))
+			break;
 	if (!dlg) {
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		if (code >= 300)
@@ -3532,18 +3544,36 @@ int b2b_handle_orphan_reply(struct sip_msg *msg)
 	}
 	if (code >= 200 && code < 300 && dlg->state >= B2B_CONFIRMED &&
 		dlg->state != B2B_TERMINATED) {
-		/* a retransmission of the 2xx the dialog was confirmed with */
+		/* a retransmission of the 2xx the dialog was confirmed with: the
+		 * callee sends it again when it did not get the ACK, so send the
+		 * ACK again, if it was sent for this very INVITE */
+		pto = get_to(msg);
+		if (dlg->state == B2B_ESTABLISHED && dlg->legs && pto &&
+			str_match(&dlg->legs->tag, &pto->tag_value) &&
+			str2int(&get_cseq(msg)->number, &cseq_no) == 0 &&
+			cseq_no == dlg->last_invite_cseq &&
+			b2b_send_req(dlg, B2B_CLIENT, dlg->legs, &ack,
+				dlg->ack_sdp.s ? &sdp_ct : NULL,
+				dlg->ack_sdp.s ? &dlg->ack_sdp : NULL, hash_index) < 0)
+			LM_ERR("Failed to send the ACK of a retransmitted 2xx\n");
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		return 1;
 	}
-	if (!dlg->early_cancel.s || dlg->state >= B2B_CONFIRMED) {
+	/* a replica is ours while it rings, and after this node cancelled it:
+	 * the 487 still needs its ACK and a 2xx that crossed the CANCEL its
+	 * ACK and BYE */
+	if (!dlg->early_replica ||
+		(dlg->state >= B2B_CONFIRMED && dlg->state != B2B_TERMINATED)) {
 		/* not a replicated early entity: not ours to process */
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		return -1;
 	}
+	/* the ACK is sent once the lock is released */
 	if (code >= 300)
-		b2b_early_send_ack(dlg, msg);
+		have_ack = b2b_early_prepare_ack(dlg, msg, &pend) == 0;
 	B2BE_LOCK_RELEASE(client_htable, hash_index);
+	if (have_ack)
+		b2b_early_send_pending(&pend);
 
 	memset(&ps, 0, sizeof ps);
 	param = &key;

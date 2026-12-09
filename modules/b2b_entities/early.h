@@ -33,14 +33,25 @@ int b2b_early_set(b2b_dlg_t *dlg, int etype, const str *cancel,
 
 void b2b_early_free(b2b_dlg_t *dlg);
 
-/* send the stored CANCEL on @dlg->send_sock (or the default socket) without
- * any transaction; returns 0 on success */
-int b2b_early_send_cancel(b2b_dlg_t *dlg);
-
 /* send the ACK of a final non-2xx reply to the INVITE the stored CANCEL was
  * built from: same request line, top Via, Call-ID, From and Route, the To of
  * the reply */
 int b2b_early_send_ack(b2b_dlg_t *dlg, struct sip_msg *rpl);
+
+/* a message to send once the bucket lock is released: built with
+ * b2b_early_prepare_*() under the lock, sent and freed by
+ * b2b_early_send_pending() */
+struct early_pending {
+	str buf;
+	str dst;
+	const struct socket_info *sock;
+};
+
+int b2b_early_prepare_cancel(b2b_dlg_t *dlg, struct early_pending *p);
+int b2b_early_prepare_ack(b2b_dlg_t *dlg, struct sip_msg *rpl,
+		struct early_pending *p);
+int b2b_early_send_pending(struct early_pending *p);
+void b2b_early_drop_pending(struct early_pending *p);
 
 /* the server side: keep what a reply to the INVITE @req needs (headers with
  * the to-tag @to_tag, the address it came from) */

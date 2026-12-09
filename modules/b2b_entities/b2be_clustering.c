@@ -379,7 +379,7 @@ static b2b_dlg_t *b2be_search_key(b2b_table htable, unsigned int hash_index,
 /* an early entity this node holds for another one, with no transaction */
 static inline int b2be_is_early_replica(const b2b_dlg_t *dlg)
 {
-	return dlg->state < B2B_CONFIRMED && dlg->early_cancel.s &&
+	return dlg->early_replica && dlg->state < B2B_CONFIRMED &&
 		!dlg->uac_tran && !dlg->uas_tran;
 }
 
