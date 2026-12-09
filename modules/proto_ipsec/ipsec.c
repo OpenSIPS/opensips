@@ -21,12 +21,15 @@
 
 #define _ISOC11_SOURCE /* fix static_assert on older OSes */
 #include <assert.h>
+#include <poll.h>
+#include <time.h>
 
 #include "ipsec.h"
 #include "ipsec_user.h"
 #include "ipsec_algo.h"
 #include "../../dprint.h"
 #include "../../context.h"
+#include "../../timer.h"
 
 /*
  * Socket - IPSec Netlink/MNL socket
@@ -49,6 +52,60 @@ struct ipsec_socket *ipsec_sock_new(void)
 	return sock;
 }
 
+/* A successful send does not imply that XFRM accepted the operation. */
+static int ipsec_xfrm_request(struct mnl_socket *sock, struct nlmsghdr *nlh)
+{
+	char buf[MNL_SOCKET_BUFFER_SIZE];
+	struct pollfd fd = {mnl_socket_get_fd(sock), POLLIN, 0};
+	struct timespec now;
+	long long deadline, remaining;
+	int n, ret;
+	unsigned int seq = nlh->nlmsg_seq;
+	nlh->nlmsg_flags |= NLM_F_ACK;
+	if (mnl_socket_sendto(sock, nlh, nlh->nlmsg_len) < 0)
+		return -1;
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	deadline = (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000 + 1000;
+	for (;;) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		remaining = deadline - ((long long)now.tv_sec * 1000 + now.tv_nsec / 1000000);
+		if (remaining <= 0) {
+			errno = ETIMEDOUT;
+			return -2;
+		}
+		ret = poll(&fd, 1, remaining);
+		if (ret < 0 && errno == EINTR)
+			continue;
+		if (ret <= 0) {
+			if (!ret) errno = ETIMEDOUT;
+			return -2;
+		}
+		n = mnl_socket_recvfrom(sock, buf, sizeof buf);
+		if (n < 0) {
+			if (errno == EINTR) continue;
+			return -2;
+		}
+		for (nlh = (struct nlmsghdr *)buf; mnl_nlmsg_ok(nlh, n);
+				nlh = mnl_nlmsg_next(nlh, &n)) {
+			struct nlmsgerr *error;
+			if (nlh->nlmsg_seq != seq ||
+					nlh->nlmsg_pid != mnl_socket_get_portid(sock))
+				continue;
+			if (nlh->nlmsg_type != NLMSG_ERROR ||
+					nlh->nlmsg_len < NLMSG_LENGTH(sizeof *error)) {
+				errno = EPROTO;
+				return -2;
+			}
+			error = mnl_nlmsg_get_payload(nlh);
+			if (error->error) {
+				errno = -error->error;
+				return -1;
+			}
+			return 0;
+		}
+	}
+}
+
 void ipsec_sock_close(struct mnl_socket *sock)
 {
 	if (sock)
@@ -60,6 +117,7 @@ void ipsec_sock_close(struct mnl_socket *sock)
  */
 
 struct list_head *ipsec_tmp_contexts;
+static struct list_head *ipsec_cleanup_contexts;
 gen_lock_t *ipsec_tmp_contexts_lock;
 
 struct ipsec_spi {
@@ -165,7 +223,7 @@ static void ipsec_allocate_spi(struct ipsec_spi *spi)
 static struct ipsec_spi *ipsec_alloc_known_spi(unsigned int uspi)
 {
 	struct ipsec_spi *spi;
-	if (uspi < ipsec_min_spi || uspi > ipsec_max_spi + 1) {
+	if (uspi < ipsec_min_spi || uspi > ipsec_max_spi) {
 		LM_ERR("SPI %u out of range [%u, %u]\n", uspi, ipsec_min_spi, ipsec_max_spi);
 		return NULL;
 	}
@@ -245,6 +303,10 @@ int ipsec_init(void)
 		return -1;
 	}
 	INIT_LIST_HEAD(ipsec_tmp_contexts);
+	ipsec_cleanup_contexts = shm_malloc(sizeof *ipsec_cleanup_contexts);
+	if (!ipsec_cleanup_contexts)
+		return -1;
+	INIT_LIST_HEAD(ipsec_cleanup_contexts);
 	ipsec_tmp_contexts_lock = lock_alloc();
 	if (!ipsec_tmp_contexts_lock || !lock_init(ipsec_tmp_contexts_lock)) {
 		LM_ERR("could not allocate tmp lock\n");
@@ -294,7 +356,7 @@ void ipsec_fill_selector(struct xfrm_selector *sel,
 							   we allow any protocol in the selector */
 }
 
-void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
+int ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 		enum ipsec_dir dir, int client)
 {
 	char buf[MNL_SOCKET_BUFFER_SIZE];
@@ -305,6 +367,8 @@ void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 	struct ipsec_endpoint *src, *dst;
 	unsigned short src_port, dst_port;
 	unsigned int spi;
+	unsigned int bit = 1U << (client * 2 + (dir == IPSEC_POLICY_OUT));
+	int ret = 0, result;
 
 	if (dir == IPSEC_POLICY_IN) {
 		src = &ctx->ue;
@@ -323,6 +387,8 @@ void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 		spi = dst->spi_c;
 	}
 
+	if (!(ctx->sa_mask & bit))
+		goto policy;
 	/* remove sa */
 	memset(buf, 0, sizeof buf);
 	nlh = mnl_nlmsg_put_header(buf);
@@ -347,9 +413,23 @@ void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 
 	mnl_attr_put(nlh, XFRMA_SRCADDR, sizeof saddr, &saddr);
 
-	if (mnl_socket_sendto(sock, nlh, nlh->nlmsg_len) < 0)
-		LM_ERR("communicating with kernel for removing SA: %s\n", strerror(errno));
+	result = ipsec_xfrm_request(sock, nlh);
+	if (result < 0 && errno != ESRCH && errno != ENOENT) {
+		if (result == -2) {
+			/* An unacknowledged delete may have succeeded. Do not retry by
+			 * selector/SPI: a replacement object could now have that identity. */
+			ctx->uncertain_mask |= bit;
+			ctx->sa_mask &= ~bit;
+		}
+		LM_ERR("kernel rejected SA removal: %s\n", strerror(errno));
+		ret = -1;
+	} else {
+		ctx->sa_mask &= ~bit;
+	}
 
+policy:
+	if (!(ctx->policy_mask & bit))
+		return ret;
 	/* remove policy */
 	memset(buf, 0, sizeof buf);
 	nlh = mnl_nlmsg_put_header(buf);
@@ -370,17 +450,24 @@ void ipsec_sa_rm(struct ipsec_socket *sock, struct ipsec_ctx *ctx,
 	policy_id->index = 0;
 	ipsec_fill_selector(&policy_id->sel, &src->ip, src_port, &dst->ip, dst_port);
 
-	if (mnl_socket_sendto(sock, nlh, nlh->nlmsg_len) < 0) {
+	result = ipsec_xfrm_request(sock, nlh);
+	if (result < 0 && errno != ESRCH && errno != ENOENT) {
+		if (result == -2) {
+			ctx->uncertain_mask |= bit << 4;
+			ctx->policy_mask &= ~bit;
+		}
 		LM_ERR("communicating with kernel for removing policy: %s\n", strerror(errno));
 		goto error;
 	}
 
+	ctx->policy_mask &= ~bit;
 	LM_DBG("removed %s:%hu -> %s:%hu SA (SPI %u)\n",
 			ip_addr2a(&src->ip), src_port, ip_addr2a(&dst->ip), dst_port, spi);
-	return;
+	return ret;
 error:
 	LM_ERR("failed to remove %s:%hu -> %s:%hu SA (SPI %u)\n",
 			ip_addr2a(&src->ip), src_port, ip_addr2a(&dst->ip), dst_port, spi);
+	return -1;
 }
 
 /* identical to (struct xfrm_algo), except the max key size is known */
@@ -404,6 +491,8 @@ int ipsec_sa_add(struct mnl_socket *sock, struct ipsec_ctx *ctx,
 	unsigned short dst_port;
 	unsigned short src_port;
 	unsigned int spi;
+	unsigned int bit = 1U << (client * 2 + (dir == IPSEC_POLICY_OUT));
+	int result;
 	struct ipsec_endpoint *src, *dst;
 
 	if (dir == IPSEC_POLICY_IN) {
@@ -513,15 +602,19 @@ int ipsec_sa_add(struct mnl_socket *sock, struct ipsec_ctx *ctx,
 	sa_info->mode = XFRM_MODE_TRANSPORT;
 
 	mnl_attr_put(nlh, XFRMA_ALG_AUTH,
-			sizeof(struct xfrm_algo) + ia.alg_key_len, &ia);
+			sizeof(struct xfrm_algo) + ia.alg_key_len / 8, &ia);
 	mnl_attr_put(nlh, XFRMA_ALG_CRYPT,
-			sizeof(struct xfrm_algo) + ie.alg_key_len, &ie);
+			sizeof(struct xfrm_algo) + ie.alg_key_len / 8, &ie);
 
-	if (mnl_socket_sendto(sock, nlh, nlh->nlmsg_len) < 0) {
+	result = ipsec_xfrm_request(sock, nlh);
+	if (result < 0) {
+		if (result == -2)
+			ctx->uncertain_mask |= bit;
 		LM_ERR("communicating with kernel for new SA: %s\n", strerror(errno));
 		goto error;
 	}
 
+	ctx->sa_mask |= bit;
 	/* Policy message */
 	memset(buf, 0, sizeof buf);
 	nlh = mnl_nlmsg_put_header(buf);
@@ -569,11 +662,15 @@ int ipsec_sa_add(struct mnl_socket *sock, struct ipsec_ctx *ctx,
 
 	mnl_attr_put(nlh, XFRMA_TMPL, sizeof(struct xfrm_user_tmpl), &tmpl);
 
-	if (mnl_socket_sendto(sock, nlh, nlh->nlmsg_len) < 0) {
+	result = ipsec_xfrm_request(sock, nlh);
+	if (result < 0) {
+		if (result == -2)
+			ctx->uncertain_mask |= bit << 4;
 		LM_ERR("communicating with kernel for SA policy: %s\n", strerror(errno));
 		goto policy_error;
 	}
 
+	ctx->policy_mask |= bit;
 	LM_DBG("created %s:%hu -> %s:%hu SA (SPI %u)\n",
 			ip_addr2a(&src->ip), src_port, ip_addr2a(&dst->ip), dst_port, spi);
 	return 0;
@@ -633,13 +730,29 @@ release_sa1:
 
 static void ipsec_ctx_free(struct ipsec_ctx *ctx)
 {
-	struct ipsec_socket *sock = ipsec_sock_new();
-	if (sock) {
-		ipsec_sa_rm_all(sock, ctx);
-		ipsec_sock_close(sock);
+	if (ctx->sa_mask || ctx->policy_mask || ctx->uncertain_mask) {
+		struct ipsec_socket *sock = ipsec_sock_new();
+		if (sock) {
+			ipsec_sa_rm_all(sock, ctx);
+			ipsec_sock_close(sock);
+		}
+		if (ctx->sa_mask || ctx->policy_mask || ctx->uncertain_mask) {
+			/* Exclusive finalizer transfers ownership to the retry queue.
+			 * Context is already unlinked, so no lookup can resurrect it. */
+			LM_ERR("retaining IPSec SPI-c %u / SPI-s %u for cleanup "
+					"(SA mask %x, policy mask %x, uncertain mask %x)\n",
+					ctx->me.spi_c, ctx->me.spi_s, ctx->sa_mask,
+					ctx->policy_mask, ctx->uncertain_mask);
+			ctx->ref = 1;
+			lock_get(ipsec_tmp_contexts_lock);
+			list_add_tail(&ctx->cleanup_list, ipsec_cleanup_contexts);
+			lock_release(ipsec_tmp_contexts_lock);
+			/* The timer owns ctx now and may already have freed it. */
+			return;
+		}
 	}
 	if (ctx->user)
-		ipsec_ctx_release_user(ctx);
+		ipsec_release_user(ctx->user);
 	ipsec_spi_release(ctx->spi_s);
 	ipsec_spi_release(ctx->spi_c);
 	lock_destroy(&ctx->lock);
@@ -695,6 +808,8 @@ struct ipsec_ctx *ipsec_ctx_new(sec_agree_body_t *sa, struct ip_addr *ip,
 	ctx = shm_malloc(sizeof(*ctx) + ck->len + ik->len);
 	if (!ctx) {
 		LM_ERR("oom for a new IPSec ctx\n");
+		ipsec_spi_release(spi_s);
+		ipsec_spi_release(spi_c);
 		return NULL;
 	}
 	memset(ctx, 0, sizeof *ctx);
@@ -702,9 +817,13 @@ struct ipsec_ctx *ipsec_ctx_new(sec_agree_body_t *sa, struct ip_addr *ip,
 	ctx->spi_c = spi_c;
 	if (!lock_init(&ctx->lock)) {
 		LM_ERR("could not init IPSec ctx lock\n");
-		goto error;
+		ipsec_spi_release(spi_s);
+		ipsec_spi_release(spi_c);
+		shm_free(ctx);
+		return NULL;
 	}
 	INIT_LIST_HEAD(&ctx->list);
+	INIT_LIST_HEAD(&ctx->cleanup_list);
 	ctx->ref = 1;
 	ctx->server = ss;
 	ctx->client = sc;
@@ -728,15 +847,15 @@ struct ipsec_ctx *ipsec_ctx_new(sec_agree_body_t *sa, struct ip_addr *ip,
 	memcpy(ctx->ik.s, ik->s, ik->len);
 	ctx->ik.len = ik->len;
 	return ctx;
-error:
-	ipsec_ctx_free(ctx);
-	return NULL;
 }
 
 void ipsec_ctx_push(struct ipsec_ctx *ctx)
 {
-	/* push the context in msg */
+	/* Transfer the caller reference, releasing the previous slot owner. */
+	struct ipsec_ctx *old = IPSEC_GET_CTX();
 	IPSEC_PUT_CTX(ctx);
+	if (old)
+		ipsec_ctx_release(old);
 }
 
 struct ipsec_ctx *ipsec_ctx_get(void)
@@ -744,25 +863,22 @@ struct ipsec_ctx *ipsec_ctx_get(void)
 	return IPSEC_GET_CTX();
 }
 
-int ipsec_ctx_unlink(struct ipsec_user *user, unsigned short port)
+struct ipsec_ctx *ipsec_ctx_find_spi(struct ipsec_user *user,
+		unsigned int spi_c, unsigned int spi_s)
 {
 	struct list_head *it;
-	struct ipsec_ctx *ctx = NULL;
+	struct ipsec_ctx *ctx, *found = NULL;
 	lock_get(&user->lock);
 	list_for_each(it, &user->sas) {
 		ctx = list_entry(it, struct ipsec_ctx, list);
-		if (ctx->ue.port_c == port) {
-			list_del(&ctx->list);
+		if (ctx->me.spi_c == spi_c && ctx->me.spi_s == spi_s) {
+			IPSEC_CTX_REF(ctx);
+			found = ctx;
 			break;
 		}
-		ctx = NULL;
 	}
 	lock_release(&user->lock);
-	if (!ctx)
-		return 0;
-	/* the reference of the user's list */
-	ipsec_ctx_release(ctx);
-	return 1;
+	return found;
 }
 
 int ipsec_ctx_release_unsafe(struct ipsec_ctx *ctx)
@@ -801,168 +917,202 @@ struct ipsec_ctx_tmp {
 	struct list_head list;
 };
 
-void ipsec_ctx_push_user(struct ipsec_user *user, struct ipsec_ctx *ctx, enum ipsec_state state)
+/* Lifecycle lock order: temporary list -> user -> context.
+ * Lookup pins under user->lock; finalization runs outside all lifecycle locks. */
+int ipsec_ctx_push_user(struct ipsec_user *user, struct ipsec_ctx *ctx,
+		enum ipsec_state state)
 {
 	struct ipsec_ctx_tmp *tmp = NULL;
-
 	if (state == IPSEC_STATE_TMP) {
 		tmp = shm_malloc(sizeof *tmp);
-		if (!tmp) {
-			LM_ERR("could not push ctx in ue - dropping it!\n");
-			return;
-		}
-		memset(tmp, 0, sizeof *tmp);
-		INIT_LIST_HEAD(&tmp->list);
+		if (!tmp)
+			return -1;
 		tmp->expire = get_ticks() + ipsec_tmp_timeout;
 		tmp->ctx = ctx;
+		INIT_LIST_HEAD(&tmp->list);
 	}
-
-	/* ref the context for the lists it is added to, before it can be found */
-	lock_get(&ctx->lock);
-	IPSEC_CTX_REF_COUNT_UNSAFE(ctx, (tmp?2:1)); /* first in user, second in tmp list */
-	ctx->state = state;
-	lock_release(&ctx->lock);
-
-	/* add to the user */
+	lock_get(ipsec_tmp_contexts_lock);
 	lock_get(&user->lock);
+	lock_get(&ctx->lock);
 	ctx->user = user;
-	user->ref++;
+	user->ref++; /* pins user even after context retirement */
+	ctx->state = state;
+	IPSEC_CTX_REF_COUNT_UNSAFE(ctx, tmp ? 2 : 1);
 	list_add_tail(&ctx->list, &user->sas);
-	lock_release(&user->lock);
-
-	/* add to temporarily list */
-	if (tmp) {
-		lock_get(ipsec_tmp_contexts_lock);
+	if (tmp)
 		list_add_tail(&tmp->list, ipsec_tmp_contexts);
-		lock_release(ipsec_tmp_contexts_lock);
+	lock_release(&ctx->lock);
+	lock_release(&user->lock);
+	lock_release(ipsec_tmp_contexts_lock);
+	return 0;
+}
+
+/* Caller holds lifecycle, user and context locks plus another reference. */
+static void ipsec_ctx_retire(struct ipsec_ctx *ctx, enum ipsec_state state)
+{
+	ctx->state = state;
+	if (list_is_valid(&ctx->list)) {
+		list_del(&ctx->list);
+		IPSEC_CTX_UNREF_UNSAFE(ctx);
 	}
+}
+
+/* Detach timer ownership while holding the lifecycle lock. */
+static int ipsec_ctx_take_timer(struct ipsec_ctx *ctx)
+{
+	struct list_head *it, *safe;
+	struct ipsec_ctx_tmp *tmp;
+	list_for_each_safe(it, safe, ipsec_tmp_contexts) {
+		tmp = list_entry(it, struct ipsec_ctx_tmp, list);
+		if (tmp->ctx == ctx) {
+			list_del(it);
+			shm_free(tmp);
+			return 1;
+		}
+	}
+	return 0;
+}
+
+int ipsec_ctx_bind(struct ipsec_ctx *ctx,
+		int (*publish)(struct ipsec_ctx *, void *), void *param)
+{
+	int timer = 0, ret = -1;
+	struct ipsec_user *user = ctx->user;
+	if (!user)
+		return -1;
+	lock_get(ipsec_tmp_contexts_lock);
+	lock_get(&user->lock);
+	lock_get(&ctx->lock);
+	if (ctx->state == IPSEC_STATE_TMP || ctx->state == IPSEC_STATE_OK ||
+			ctx->state == IPSEC_STATE_DETACHED) {
+		/* Publish atomically before changing ownership or removing the timer.
+		 * A failed publication leaves this candidate available to other IMPUs. */
+		if (publish && publish(ctx, param) < 0)
+			goto out;
+		if (ctx->state == IPSEC_STATE_DETACHED) {
+			/* Only a caller already holding a reference can reach this ctx. */
+			list_add_tail(&ctx->list, &user->sas);
+			IPSEC_CTX_REF_UNSAFE(ctx);
+		}
+		ctx->contacts++;
+		IPSEC_CTX_REF_UNSAFE(ctx);
+		ctx->state = IPSEC_STATE_OK;
+		timer = ipsec_ctx_take_timer(ctx);
+		ret = 0;
+	}
+out:
+	lock_release(&ctx->lock);
+	lock_release(&user->lock);
+	lock_release(ipsec_tmp_contexts_lock);
+	if (timer)
+		ipsec_ctx_release(ctx);
+	return ret;
+}
+
+void ipsec_ctx_unbind(struct ipsec_ctx *ctx)
+{
+	struct ipsec_user *user = ctx->user;
+	lock_get(ipsec_tmp_contexts_lock);
+	lock_get(&user->lock);
+	lock_get(&ctx->lock);
+	if (!ctx->contacts) {
+		LM_BUG("unbinding context without a contact\n");
+		lock_release(&ctx->lock);
+		lock_release(&user->lock);
+		lock_release(ipsec_tmp_contexts_lock);
+		return;
+	}
+	if (--ctx->contacts == 0)
+		ipsec_ctx_retire(ctx, IPSEC_STATE_DETACHED);
+	lock_release(&ctx->lock);
+	lock_release(&user->lock);
+	lock_release(ipsec_tmp_contexts_lock);
+	ipsec_ctx_release(ctx);
+}
+
+static void ipsec_ctx_cancel(struct ipsec_ctx *ctx)
+{
+	int timer = 0;
+	lock_get(ipsec_tmp_contexts_lock);
+	lock_get(&ctx->user->lock);
+	lock_get(&ctx->lock);
+	if (ctx->state == IPSEC_STATE_TMP) {
+		timer = ipsec_ctx_take_timer(ctx);
+		ipsec_ctx_retire(ctx, IPSEC_STATE_INVALID);
+	}
+	lock_release(&ctx->lock);
+	lock_release(&ctx->user->lock);
+	lock_release(ipsec_tmp_contexts_lock);
+	if (timer)
+		ipsec_ctx_release(ctx);
 }
 
 void ipsec_ctx_release_tmp_user(struct ipsec_user *user)
 {
 	struct list_head *it;
-	struct ipsec_ctx *ctx;
-
-	do {
-		ctx = NULL;
+	struct ipsec_ctx *ctx, *found;
+	for (;;) {
+		found = NULL;
 		lock_get(&user->lock);
 		list_for_each(it, &user->sas) {
 			ctx = list_entry(it, struct ipsec_ctx, list);
 			lock_get(&ctx->lock);
 			if (ctx->state == IPSEC_STATE_TMP) {
-				/* no longer to be confirmed */
-				ctx->state = IPSEC_STATE_INVALID;
-				lock_release(&ctx->lock);
-				break;
+				IPSEC_CTX_REF_UNSAFE(ctx);
+				found = ctx;
 			}
 			lock_release(&ctx->lock);
-			ctx = NULL;
+			if (found)
+				break;
 		}
-		if (ctx)
-			list_del(&ctx->list);
 		lock_release(&user->lock);
-		if (!ctx)
+		if (!found)
 			break;
-		/* unlinked, so the reference of the user's list is ours to drop,
-		 * out of the user lock, as the last reference takes it */
-		ipsec_ctx_remove_tmp(ctx);
-		ipsec_ctx_release(ctx);
-	} while (1);
-}
-
-/* unlinks the ctx from its user, dropping the reference of the user's list */
-static void ipsec_ctx_unlink_user(struct ipsec_ctx *ctx)
-{
-	int release = 0;
-	struct ipsec_user *user = ctx->user;
-
-	lock_get(&user->lock);
-	if (list_is_valid(&ctx->list)) {
-		list_del(&ctx->list);
-		release = 1;
+		ipsec_ctx_cancel(found);
+		ipsec_ctx_release(found);
 	}
-	lock_release(&user->lock);
-	if (release)
-		ipsec_ctx_release(ctx);
 }
 
-void ipsec_ctx_release_user(struct ipsec_ctx *ctx)
+void ipsec_ctx_timer(unsigned int ticks, void *param)
 {
-	struct ipsec_user *user = ctx->user;
-
-	lock_get(&user->lock);
-	if (list_is_valid(&ctx->list))
-		list_del(&ctx->list);
-	lock_release(&user->lock);
-	ipsec_release_user(user);
-}
-
-void ipsec_ctx_timer(unsigned int ticks, void* param)
-{
-	struct list_head *it, *safe, *prev = NULL;
-	struct list_head new;
 	struct ipsec_ctx_tmp *tmp;
 	struct ipsec_ctx *ctx;
-	int expired;
-
-	INIT_LIST_HEAD(&new);
-
+	struct list_head retry, *it, *safe;
+	INIT_LIST_HEAD(&retry);
 	lock_get(ipsec_tmp_contexts_lock);
-	list_for_each_safe(it, safe, ipsec_tmp_contexts) {
-		tmp = list_entry(it, struct ipsec_ctx_tmp, list);
-		if (ticks < tmp->expire)
-			break; /* finished */
-		prev = it;
-		LM_DBG("IPSec ctx %p removing\n", tmp->ctx);
+	list_for_each_safe(it, safe, ipsec_cleanup_contexts) {
+		list_del(it);
+		list_add_tail(it, &retry);
 	}
-	/* unlink from the shared list */
-	if (prev)
-		list_cut_position(&new, ipsec_tmp_contexts, prev);
 	lock_release(ipsec_tmp_contexts_lock);
-
-	list_for_each_safe(it, safe, &new) {
-		tmp = list_entry(it, struct ipsec_ctx_tmp, list);
+	list_for_each_safe(it, safe, &retry) {
+		ctx = list_entry(it, struct ipsec_ctx, cleanup_list);
+		list_del(it);
+		ipsec_ctx_release(ctx);
+	}
+	for (;;) {
+		lock_get(ipsec_tmp_contexts_lock);
+		if (list_empty(ipsec_tmp_contexts)) {
+			lock_release(ipsec_tmp_contexts_lock);
+			return;
+		}
+		tmp = list_entry(ipsec_tmp_contexts->next, struct ipsec_ctx_tmp, list);
+		if (ticks < tmp->expire) {
+			lock_release(ipsec_tmp_contexts_lock);
+			return;
+		}
 		ctx = tmp->ctx;
 		list_del(&tmp->list);
 		shm_free(tmp);
+		lock_get(&ctx->user->lock);
 		lock_get(&ctx->lock);
-		expired = (ctx->state == IPSEC_STATE_TMP);
-		if (expired) {
-			ctx->state = IPSEC_STATE_INVALID;
-			LM_DBG("IPSec ctx %p expired\n", ctx);
-		}
+		if (ctx->state == IPSEC_STATE_TMP)
+			ipsec_ctx_retire(ctx, IPSEC_STATE_INVALID);
 		lock_release(&ctx->lock);
-		/* an association that was never confirmed leaves its user */
-		if (expired)
-			ipsec_ctx_unlink_user(ctx);
-		/* the reference of the tmp list */
-		ipsec_ctx_release(ctx);
+		lock_release(&ctx->user->lock);
+		lock_release(ipsec_tmp_contexts_lock);
+		ipsec_ctx_release(ctx); /* timer owner, after retirement */
 	}
-}
-
-void ipsec_ctx_remove_tmp(struct ipsec_ctx *ctx)
-{
-	struct list_head *it, *safe;
-	struct ipsec_ctx_tmp *tmp;
-	int free = 0;
-
-	lock_get(ipsec_tmp_contexts_lock);
-	lock_get(&ctx->lock);
-	list_for_each_safe(it, safe, ipsec_tmp_contexts) {
-		tmp = list_entry(it, struct ipsec_ctx_tmp, list);
-		if (tmp->ctx != ctx)
-			continue;
-		list_del(&tmp->list);
-		free = IPSEC_CTX_UNREF_UNSAFE(tmp->ctx);
-		shm_free(tmp);
-		break;
-	}
-	lock_release(&ctx->lock);
-	if (free) {
-		LM_BUG("removing an already deleted temporary context\n");
-		ipsec_ctx_free(ctx);
-	}
-	lock_release(ipsec_tmp_contexts_lock);
 }
 
 void ipsec_ctx_extend_tmp(struct ipsec_ctx *ctx)

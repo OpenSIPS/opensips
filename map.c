@@ -146,15 +146,16 @@ void ** map_get( map_t tree, str key)
 	if (n == NULL)
 		return NULL;
 
-	tree->avl_count++;
 	n->avl_link[0] = n->avl_link[1] = NULL;
 	n->avl_parent = q;
 
 	if( !( tree->flags & AVLMAP_NO_DUPLICATE ) )
 	{
 		avl_malloc(key_copy.s, key.len, tree->flags );
-		if (!key_copy.s)
+		if (!key_copy.s) {
+			avl_free(n, tree->flags);
 			return NULL;
+		}
 
 		memcpy(key_copy.s,key.s,key.len);
 		key_copy.len = key.len;
@@ -164,6 +165,7 @@ void ** map_get( map_t tree, str key)
 		n->key = key;
 
 	n->val = NULL;
+	tree->avl_count++;
 	if (q != NULL)
 		q->avl_link[dir] = n;
 	else
