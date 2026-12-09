@@ -39,7 +39,7 @@
 #include "cn_ut.h"
 #include "cn_ut_fake.h"
 
-void *cn_ut_new_connection(struct cachedb_id *id);
+void *cn_ut_new_connection(struct cachedb_id *id, const char *raw_url);
 
 #define TAIL "/after_the_url?tls_domain=nats"
 
@@ -69,11 +69,13 @@ static const char *connect_bucket(const char *url, char *buf, int size,
 	nats_cachedb_con *c;
 
 	memset(&id, 0, sizeof id);
-	id.initial_url = (char *)url;
+	/* the core percent-decodes initial_url ("pa%3Fx" -> "pa?x"): what it
+	 * holds is not the URL and must not decide the bucket */
+	id.initial_url = "nats:g://svc:pa?x@h:4222/";
 	id.group_name = "g";
 	/* what the core parser makes of a raw '/' in the userinfo: junk */
 	id.database = "ss+w0rd@host:4222/";
-	c = cn_ut_new_connection(&id);
+	c = cn_ut_new_connection(&id, url);
 	if (out)
 		*out = c;
 	if (!c)
@@ -115,6 +117,16 @@ void cn_ut_cdb_url_bucket(void)
 	expect("nats:g://svc:pa%2Fss@h:4222/kv", "kv", 0);     /* %2F form */
 	expect("nats:g://svc:pa%2Fss@h:4222/", "", 0);
 	expect("nats:g://u:p,w@h1:4222,h2:4222/kv", "kv", 0);
+
+	diag("escapes in the userinfo are not decoded before the split:");
+	expect("nats:g://svc:pa%3Fx@h:4222/kvpath", "kvpath", 0);
+	expect("nats:g://svc:pa%3Fx@h:4222/", "", 0);
+	expect("nats:g://svc:pa%3Fx@h:4222", "", 0);
+	expect("nats:g://svc:pa%23x@h:4222/kvpath", "kvpath", 0);
+	expect("nats:g://svc:pa%23x@h:4222/", "", 0);
+	expect("nats:g://svc:pa%40x@h:4222/kvpath", "kvpath", 0);
+	expect("nats:g://svc:pa%40x@h:4222/", "", 0);
+	expect("nats:g://svc:pa%3Fx@h:4222/kv?tls_domain=nats", "kv", 0);
 
 	diag("invalid names are refused:");
 	expect("nats:g://h:4222/a.b", NULL, CDBN_URL_BUCKET);
@@ -172,6 +184,24 @@ void cn_ut_cdb_url_bucket(void)
 		&& !strcmp(got, "defbkt") && c->bucket_name == kv_bucket,
 		"no path: the kv_bucket parameter itself");
 	if (c) pkg_free(c);
+
+	{
+		static const char *esc[] = { "%3F", "%23", "%40" };
+		int i;
+
+		for (i = 0; i < 3; i++) {
+			snprintf(url, sizeof url, "nats:g://svc:pa%sx@h:4222/kvpath", esc[i]);
+			ok(connect_bucket(url, got, sizeof got, &c) &&
+				!strcmp(got, "kvpath"), "%s in the password, a path: that bucket",
+				esc[i]);
+			if (c) pkg_free(c);
+			snprintf(url, sizeof url, "nats:g://svc:pa%sx@h:4222/", esc[i]);
+			ok(connect_bucket(url, got, sizeof got, &c) &&
+				!strcmp(got, "defbkt"), "%s in the password, no path: kv_bucket",
+				esc[i]);
+			if (c) pkg_free(c);
+		}
+	}
 
 	cn_ut_fake_log_clear();
 	ok(connect_bucket("nats:g://svc:pa/ss+w0rd@h:4222/kv", got, sizeof got, &c)

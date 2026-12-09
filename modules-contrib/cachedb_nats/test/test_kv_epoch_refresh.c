@@ -60,7 +60,7 @@
 #include "cn_ut.h"
 #include "cn_ut_fake.h"
 
-void *cn_ut_new_connection(struct cachedb_id *id);
+void *cn_ut_new_connection(struct cachedb_id *id, const char *raw_url);
 
 /* "failed to refresh KV handle" lines logged so far in this scenario */
 static int count_logs(const char *needle)
@@ -213,7 +213,7 @@ void cn_ut_kv_epoch_refresh(void)
 
 		fake_connected = 0; fake_broker_up = 1; fake_kv_ret = H1;
 		get_calls = get_kv_calls = 0;
-		c = cn_ut_new_connection(&id);
+		c = cn_ut_new_connection(&id, NULL);
 		ASSERT(c != NULL, "not connected yet: the connection is created");
 		ASSERT(get_calls == 1, "not connected yet: it connects first");
 		ASSERT(c && c->kv == H1 && get_kv_calls == 1,
@@ -226,7 +226,7 @@ void cn_ut_kv_epoch_refresh(void)
 		 * get it once connected */
 		fake_connected = 0; fake_broker_up = 0;
 		get_calls = get_kv_calls = 0;
-		c = cn_ut_new_connection(&id);
+		c = cn_ut_new_connection(&id, NULL);
 		ASSERT(c != NULL && c->kv == NULL && get_kv_calls == 0,
 			"broker down: created without a KV handle");
 		if (c)
