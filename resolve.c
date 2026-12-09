@@ -2067,9 +2067,11 @@ int get_next_su(struct proxy_l *p, union sockaddr_union* su, int add_to_bl)
 	}
 
 	/* any more available IPs in he ? */
-	if ( p->host.h_addr_list[++p->addr_idx] ) {
+	/* never step past the NULL terminator: the address bytes follow it in the shm copy */
+	if ( p->host.h_addr_list && p->host.h_addr_list[p->addr_idx] &&
+	p->host.h_addr_list[p->addr_idx+1] ) {
 		/* yes -> return the IP*/
-		hostent2su( su, &p->host, p->addr_idx, (p->port)?p->port:SIP_PORT);
+		hostent2su( su, &p->host, ++p->addr_idx, (p->port)?p->port:SIP_PORT);
 		return 0;
 	}
 
