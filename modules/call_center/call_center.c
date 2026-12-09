@@ -1339,11 +1339,17 @@ static void cc_timer_agents(unsigned int ticks, void* param)
 	str out;
 	str dest;
 
-	if (data==NULL || data->agents[CC_AG_ONLINE]==NULL)
+	if (data==NULL)
 		return;
 
-
 	lock_get( data->lock );
+
+	/* check under the lock: the last online agent may log out between an
+	 * unlocked check and lock_get(), leaving the list empty here */
+	if (data->agents[CC_AG_ONLINE]==NULL) {
+		lock_release( data->lock );
+		return;
+	}
 
 	/* iterate all agents to get update state and evaluate their
 	 * availability */
