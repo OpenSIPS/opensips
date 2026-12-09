@@ -408,8 +408,7 @@ static inline struct msrp_url* _parse_msrp_path(str *path,
 
 		/* if still something here, it needs to be a space separtor
 		 * between URLs. Still we may accept multiple spaces ;) */
-		if (p<end)
-			while( *p==' ' ) p++;
+		while( p<end && *p==' ' ) p++;
 
 	} while(p<end);
 
