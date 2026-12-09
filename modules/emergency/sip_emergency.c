@@ -41,8 +41,8 @@ const char *LOCATION_TAG_BEGIN = "<location-key>";
 const char *LOCATION_TAG_END = "</location-key>";
 const char *NEW_LINE = "\n";
 
-const char *PRESENCE_START = "<presence";
-const char *PRESENCE_END = "/presence>";
+static const str presence_start = str_init("<presence");
+static const str presence_end = str_init("</presence>");
 
 const char *SUBSCRIPTION_STATE = "Subscription-State:";
 const char *SUBSCRIPTION_STATE_PARAM = ";expires=";
@@ -865,7 +865,8 @@ int find_body_pidf(struct sip_msg *msg, char** pidf_body) {
 	struct body_part* mbody_part;
 	char *body_start, *body_end;
 	char *body_aux;
-	int size_body = 0;
+	str remaining;
+	size_t body_len;
 	int cont = 0;
 	UNUSED(cont);
 
@@ -876,42 +877,45 @@ int find_body_pidf(struct sip_msg *msg, char** pidf_body) {
 	}
 
 
-	mbody_part = &msg->body->first;
-	while (mbody_part != NULL) {
+	for (mbody_part = &msg->body->first; mbody_part; mbody_part = mbody_part->next) {
 
 		/* skip body parts which were deleted or newly added */
 		if (!is_body_part_received(mbody_part))
 			continue;
 
-		LM_DBG(" --- PIDF BODY %.*s", mbody_part->body.len, mbody_part->body.s);
+		LM_DBG(" --- PIDF BODY %.*s", mbody_part->body.len,
+			mbody_part->body.s ? mbody_part->body.s : "");
 		LM_DBG(" --- PIDF BODY COUNT %d", ++cont);
 
 		if ( mbody_part->mime_s.len==MIME_PIDF_LEN &&
 		memcmp(mbody_part->mime_s.s, MIME_PIDF, mbody_part->mime_s.len)==0 ) {
-			body_start = strstr(mbody_part->body.s, PRESENCE_START);
-			/* the closing tag has to be looked up after the opening one,
-			   otherwise size_body comes out negative or zero */
-			body_end = body_start ?
-				strstr(body_start, PRESENCE_END) : NULL;
-			if (!body_start || !body_end) {
-				LM_ERR("Cannot create body\n");
+			body_start = str_strstr(&mbody_part->body, &presence_start);
+			if (!body_start) {
+				LM_ERR("Missing presence start tag in PIDF body\n");
 				return -1;
 			}
 
-			size_body = body_end - body_start + 11;
-			body_aux = pkg_malloc(size_body);
+			remaining.s = body_start + presence_start.len;
+			remaining.len = mbody_part->body.len - (remaining.s - mbody_part->body.s);
+			body_end = str_strstr(&remaining, &presence_end);
+			if (!body_end) {
+				LM_ERR("Missing presence end tag in PIDF body\n");
+				return -1;
+			}
+
+			body_len = body_end - body_start + presence_end.len;
+			body_aux = pkg_malloc(body_len + 1);
 			if (body_aux == NULL) {
 				LM_ERR("no more pkg memory\n");
 				return -1;
 			}
 
-			memcpy(body_aux, body_start, size_body - 1);
-			body_aux[size_body - 1] = 0;
+			memcpy(body_aux, body_start, body_len);
+			body_aux[body_len] = '\0';
 			*pidf_body = body_aux;
 
 			break;
 		}
-		mbody_part = mbody_part->next;
 	}
 	if (*pidf_body == NULL) {
 		*pidf_body = "";
