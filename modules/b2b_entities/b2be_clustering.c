@@ -543,7 +543,7 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		new_dlg->legs = new_leg;
 
 	if (dlg->state < B2B_CONFIRMED &&
-		b2b_early_set(new_dlg, &early_cancel, &early_dst) < 0) {
+		b2b_early_set(new_dlg, type, &early_cancel, &early_dst) < 0) {
 		LM_ERR("Failed to store the early entity\n");
 		b2b_early_free(new_dlg);
 		goto error;
@@ -591,6 +591,8 @@ error:
 		shm_free(new_leg);
 	if (new_dlg) {
 		b2b_early_free(new_dlg);
+		if (new_dlg->logic_key.s)
+			shm_free(new_dlg->logic_key.s);
 		shm_free(new_dlg);
 	}
 	return -1;

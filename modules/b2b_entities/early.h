@@ -28,7 +28,8 @@
 int b2b_early_store(b2b_dlg_t *dlg, struct cell *t);
 
 /* store a CANCEL and a destination received from another cluster node */
-int b2b_early_set(b2b_dlg_t *dlg, const str *cancel, const str *dst);
+int b2b_early_set(b2b_dlg_t *dlg, int etype, const str *cancel,
+		const str *dst);
 
 void b2b_early_free(b2b_dlg_t *dlg);
 

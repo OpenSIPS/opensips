@@ -42,14 +42,49 @@
  * sent: RFC 3261 9.1 asks for the same Request-URI, Call-ID, To, From, the
  * CSeq number, the Route headers and the one Via of the INVITE, branch
  * included. Nothing but that transaction keeps the branch. */
+
+/* the longest template or reply blob a peer may hand over */
+#define EARLY_BLOB_MAX 8192
+
+/* a NUL-terminated shm copy: the parsers read the stored templates as
+ * strings, so the byte after the length must be a NUL */
+static int dup_z(str *dst, const str *src)
+{
+	dst->s = shm_malloc(src->len + 1);
+	if (!dst->s)
+		return -1;
+	memcpy(dst->s, src->s, src->len);
+	dst->s[src->len] = 0;
+	dst->len = src->len;
+	return 0;
+}
+
+struct wbuf {
+	char *p;
+	char *end;
+};
+
+static inline int wput(struct wbuf *w, const char *s, int n)
+{
+	if (n < 0 || n > w->end - w->p)
+		return -1;
+	memcpy(w->p, s, n);
+	w->p += n;
+	return 0;
+}
+
+/* the CANCEL (or ACK) of an INVITE: the request line, the first Via, the
+ * To, the first CSeq and the From, Call-ID, Max-Forwards and Route headers
+ * as they are; every write is checked against the buffer. @out->s is
+ * NUL-terminated (the NUL is not in the length). */
 static int build_from_invite(const str *inv, const char *method,
 		str *to_hdr_override, str *out)
 {
 	struct sip_msg msg;
 	struct hdr_field *h;
+	struct wbuf w;
 	str uri;
-	char *p;
-	int via_done = 0, to_done = 0, ret = -1, n;
+	int via_done = 0, to_done = 0, cseq_done = 0, ret = -1, n, mlen, size;
 	str cs_num;
 
 	memset(&msg, 0, sizeof msg);
@@ -74,19 +109,19 @@ static int build_from_invite(const str *inv, const char *method,
 		goto out;
 	}
 
-	out->s = shm_malloc(inv->len + 64 +
-		(to_hdr_override ? to_hdr_override->len : 0));
+	mlen = strlen(method);
+	size = inv->len + 64 + (to_hdr_override ? to_hdr_override->len : 0);
+	out->s = shm_malloc(size + 1);
 	if (!out->s) {
 		LM_ERR("no more shm\n");
 		goto out;
 	}
-	p = out->s;
+	w.p = out->s;
+	w.end = out->s + size;
 
-	n = strlen(method);
-	memcpy(p, method, n); p += n;
-	*p++ = ' ';
-	memcpy(p, uri.s, uri.len); p += uri.len;
-	memcpy(p, " SIP/2.0\r\n", 10); p += 10;
+	if (wput(&w, method, mlen) || wput(&w, " ", 1) ||
+		wput(&w, uri.s, uri.len) || wput(&w, " SIP/2.0\r\n", 10))
+		goto overflow;
 
 	for (h = msg.headers; h; h = h->next) {
 		switch (h->type) {
@@ -94,44 +129,110 @@ static int build_from_invite(const str *inv, const char *method,
 			if (via_done)
 				break;
 			via_done = 1;
-			memcpy(p, h->name.s, h->len); p += h->len;
+			if (wput(&w, h->name.s, h->len))
+				goto overflow;
 			break;
 		case HDR_FROM_T:
 		case HDR_CALLID_T:
 		case HDR_MAXFORWARDS_T:
 		case HDR_ROUTE_T:
-			memcpy(p, h->name.s, h->len); p += h->len;
+			if (wput(&w, h->name.s, h->len))
+				goto overflow;
 			break;
 		case HDR_TO_T:
-			/* the buffer has room for one To header (the override) */
 			if (to_done)
 				break;
 			to_done = 1;
 			if (to_hdr_override) {
-				memcpy(p, to_hdr_override->s, to_hdr_override->len);
-				p += to_hdr_override->len;
-			} else {
-				memcpy(p, h->name.s, h->len); p += h->len;
-			}
+				if (wput(&w, to_hdr_override->s, to_hdr_override->len))
+					goto overflow;
+			} else if (wput(&w, h->name.s, h->len))
+				goto overflow;
 			break;
 		case HDR_CSEQ_T:
-			memcpy(p, "CSeq: ", 6); p += 6;
-			memcpy(p, cs_num.s, cs_num.len); p += cs_num.len;
-			*p++ = ' ';
-			n = strlen(method);
-			memcpy(p, method, n); p += n;
-			memcpy(p, "\r\n", 2); p += 2;
+			/* only the first one: a second would be a second CSeq */
+			if (cseq_done)
+				break;
+			cseq_done = 1;
+			if (wput(&w, "CSeq: ", 6) || wput(&w, cs_num.s, cs_num.len) ||
+				wput(&w, " ", 1) || wput(&w, method, mlen) ||
+				wput(&w, "\r\n", 2))
+				goto overflow;
 			break;
 		default:
 			break;
 		}
 	}
-	memcpy(p, "Content-Length: 0\r\n\r\n", 21); p += 21;
-	out->len = p - out->s;
+	if (wput(&w, "Content-Length: 0\r\n\r\n", 21))
+		goto overflow;
+	out->len = w.p - out->s;
+	*w.p = 0;
 	ret = 0;
+	goto out;
+overflow:
+	LM_ERR("the %s does not fit its buffer\n", method);
+	shm_free(out->s);
+	out->s = NULL;
+	out->len = 0;
 out:
 	free_sip_msg(&msg);
 	return ret;
+}
+
+/* what a peer sends as the CANCEL of a client entity must be one request
+ * we could have built ourselves: a CANCEL with a Request-URI and exactly
+ * one Via, To, From, Call-ID and CSeq header. @t is NUL-terminated. */
+static int check_cancel_template(const str *t)
+{
+	struct sip_msg msg;
+	struct hdr_field *h;
+	int via = 0, to = 0, from = 0, callid = 0, cseq = 0, ret = -1;
+
+	memset(&msg, 0, sizeof msg);
+	msg.buf = t->s;
+	msg.len = t->len;
+	if (parse_msg(t->s, t->len, &msg) != 0 ||
+		msg.first_line.type != SIP_REQUEST ||
+		msg.first_line.u.request.method_value != METHOD_CANCEL ||
+		!msg.first_line.u.request.uri.len)
+		goto out;
+	if (parse_headers(&msg, HDR_EOH_F, 0) < 0 || msg.eoh == NULL)
+		goto out;
+	for (h = msg.headers; h; h = h->next) {
+		switch (h->type) {
+		case HDR_VIA_T: via++; break;
+		case HDR_TO_T: to++; break;
+		case HDR_FROM_T: from++; break;
+		case HDR_CALLID_T: callid++; break;
+		case HDR_CSEQ_T: cseq++; break;
+		default: break;
+		}
+	}
+	if (via == 1 && to == 1 && from == 1 && callid == 1 && cseq == 1 &&
+		msg.cseq && msg.cseq->body.len && msg.cseq->body.s[0] >= '0' &&
+		msg.cseq->body.s[0] <= '9')
+		ret = 0;
+out:
+	free_sip_msg(&msg);
+	return ret;
+}
+
+/* the reply headers of a server entity: header lines only, none of them
+ * empty (an empty line would end the headers, and start a body) */
+static int check_reply_blob(const str *t)
+{
+	int i;
+
+	if (t->len < 2 || t->s[t->len - 1] != '\n')
+		return -1;
+	for (i = 0; i + 1 < t->len; i++) {
+		if (t->s[i] != '\n')
+			continue;
+		if (t->s[i + 1] == '\n' ||
+			(t->s[i + 1] == '\r' && i + 2 < t->len && t->s[i + 2] == '\n'))
+			return -1;
+	}
+	return 0;
 }
 
 static int fmt_dst(const struct dest_info *dst, str *out)
@@ -193,8 +294,8 @@ int b2b_early_store(b2b_dlg_t *dlg, struct cell *t)
 static int parse_dst(const str *dst, int *proto, union sockaddr_union *to);
 
 /* the early data of an entity replicated from another node: the
- * destination is checked here, as nothing else will */
-int b2b_early_set(b2b_dlg_t *dlg, const str *cancel, const str *dst)
+ * destination and the template are checked here, as nothing else will */
+int b2b_early_set(b2b_dlg_t *dlg, int etype, const str *cancel, const str *dst)
 {
 	union sockaddr_union su;
 	str c, d;
@@ -202,13 +303,23 @@ int b2b_early_set(b2b_dlg_t *dlg, const str *cancel, const str *dst)
 
 	if (!cancel || !cancel->s || !dst || !dst->s)
 		return 0;
+	if (cancel->len <= 0 || cancel->len > EARLY_BLOB_MAX) {
+		LM_ERR("bad size %d for the early data of an entity\n", cancel->len);
+		return -1;
+	}
 	if (parse_dst(dst, &proto, &su) < 0) {
 		LM_ERR("bad destination for the early entity [%.*s]\n",
 			dst->len, dst->s);
 		return -1;
 	}
-	if (shm_str_dup(&c, cancel) < 0)
+	if (dup_z(&c, cancel) < 0)
 		return -1;
+	if (etype == B2B_CLIENT ? check_cancel_template(&c) < 0 :
+			check_reply_blob(&c) < 0) {
+		LM_ERR("bad early data for the entity\n");
+		shm_free(c.s);
+		return -1;
+	}
 	if (shm_str_dup(&d, dst) < 0) {
 		shm_free(c.s);
 		return -1;
@@ -482,7 +593,7 @@ int b2b_early_remember(b2b_dlg_t *dlg)
 	memset(a, 0, sizeof *a);
 	if (shm_str_dup(&a->callid, &dlg->callid) < 0 ||
 		shm_str_dup(&a->ftag, &dlg->tag[CALLER_LEG]) < 0 ||
-		shm_str_dup(&a->tmpl, &dlg->early_cancel) < 0 ||
+		dup_z(&a->tmpl, &dlg->early_cancel) < 0 ||
 		shm_str_dup(&a->dst, &dlg->early_dst) < 0) {
 		early_ack_free(a);
 		return -1;
