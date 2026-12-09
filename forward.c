@@ -505,9 +505,9 @@ int forward_reply(struct sip_msg* msg)
 		/* no second via => error */
 		LM_ERR("no 2nd via found in [%.*s] [%.*s] reply from [%s] for callid [%.*s]\n",
 			msg->first_line.u.reply.status.len, msg->first_line.u.reply.status.s,
-			msg->cseq->body.len, msg->cseq->body.s,
+			msg->cseq ? msg->cseq->body.len : 0, msg->cseq ? msg->cseq->body.s : "",
 			ip_addr2a(&msg->rcv.src_ip),
-			msg->callid->body.len, msg->callid->body.s);
+			msg->callid ? msg->callid->body.len : 0, msg->callid ? msg->callid->body.s : "");
 		goto error;
 	}
 
