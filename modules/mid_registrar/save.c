@@ -583,7 +583,10 @@ void overwrite_contact_expirations(struct sip_msg *req, struct mid_reg_info *mri
 	int exp_header_done = 0;
 
 	for (c = get_first_contact(req); c; c = get_next_contact(c)) {
-		calc_contact_expires(req, c->expires, &e, 1);
+		/* the value currently in the request: it must not be clamped to
+		 * min/max_expires, otherwise a clamped value equal to the outgoing
+		 * one would wrongly skip the rewrite */
+		calc_contact_expires(req, c->expires, &e, 0);
 		calc_ob_contact_expires(req, c->expires, &expiry_tick, mri->expires_out);
 		new_expires = expiry_tick == 0 ? 0 : expiry_tick - get_act_time();
 
