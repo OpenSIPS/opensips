@@ -29,6 +29,10 @@
 
 #define CDBN_URL_BAD        -1   /* not a usable cachedb_url */
 #define CDBN_URL_TLS_DOMAIN -2   /* tls_domain other than "nats" */
+#define CDBN_URL_BUCKET     -3   /* path is not a valid bucket name */
+
+/* longest bucket name nats_pool_get_kv() takes (its buffer is 128 bytes) */
+#define CDBN_BUCKET_MAX     127
 
 /* the tls_mgm client domain the NATS pool takes its TLS settings from */
 #define CDBN_TLS_DOMAIN "nats"
@@ -41,5 +45,22 @@
  * or CDBN_URL_BAD / CDBN_URL_TLS_DOMAIN.
  */
 int cdbn_url_to_servers(const char *url, int url_len, char *out, int out_size);
+
+/*
+ * The KV bucket the URL names: its path, "nats:group://[cred@]hosts/bucket
+ * [?opts]", cut at the same places as in cdbn_url_to_servers().  The core
+ * parser's "database" is not used: it ends the authority at the first '/',
+ * so a '/' in the user, password or token turns the rest of the userinfo
+ * into the "database".  A bucket is [A-Za-z0-9_-], 1 to CDBN_BUCKET_MAX
+ * bytes (libnats' rule for the characters).
+ *
+ * On success returns 0 and sets @bucket / @bucket_len to the name inside
+ * @url (not NUL-terminated), or @bucket_len to 0 (@bucket NULL) when the
+ * URL has no path or only "/": the kv_bucket parameter applies.  Returns
+ * CDBN_URL_BAD for an unusable URL, CDBN_URL_BUCKET for an invalid name.
+ * Nothing is logged here: callers must not print the URL.
+ */
+int cdbn_url_bucket(const char *url, int url_len, const char **bucket,
+		int *bucket_len);
 
 #endif
