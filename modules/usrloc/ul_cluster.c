@@ -343,6 +343,7 @@ void replicate_ucontact_update(urecord_t *r, ucontact_t *ct,
 	bin_push_str(&packet, &st);
 
 	bin_push_int(&packet, ct->reg_id);
+	bin_push_int(&packet, ct_match_use_instance(match));
 
 	bin_push_ctmatch(&packet, match);
 
@@ -697,6 +698,7 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	unsigned short _, clabel;
 	unsigned int rlabel;
 	struct ct_match cmatch = {.mode = CT_MATCH_NONE};
+	int sender_instance = 0;
 	short pkg_ver = get_bin_pkg_version(packet);
 
 	memset(&ci, 0, sizeof ci);
@@ -771,8 +773,10 @@ static int receive_ucontact_update(bin_packet_t *packet)
 
 	unpack_indexes(ci.contact_id, &_, &rlabel, &clabel);
 
-	if (pkg_ver >= UL_BIN_V6)
+	if (pkg_ver >= UL_BIN_V6) {
 		bin_pop_int(packet, (int *)&ci.reg_id);
+		bin_pop_int(packet, &sender_instance);
+	}
 
 	if (pkg_ver <= UL_BIN_V2)
 		cmatch = (struct ct_match){.mode = CT_MATCH_CONTACT_CALLID};
@@ -809,11 +813,10 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	} else {
 		rc = get_ucontact(record, &contact_str, &callid, ci.cseq + 1, &cmatch,
 			&contact);
-		if (rc == 1 && ci.instance.s && ci.instance.len) {
-			/* the sender may have matched this contact by +sip.instance and
+		if (rc == 1 && sender_instance && ci.instance.s && ci.instance.len) {
+			/* the sender matched this contact by +sip.instance and
 			 * reg-id (RFC 5626) and changed its URI: find it the same way and
-			 * take the new URI. No bin format change: both come from the
-			 * contact record (the reg-id from its kv storage) */
+			 * take the new URI */
 			cmatch.instance = ci.instance;
 			cmatch.reg_id = ci.reg_id;
 			cmatch.instance_mode = CT_INSTANCE_ON;

@@ -1032,14 +1032,17 @@ next_contact:;
 
 /*! \brief
  * Match a stored contact by its +sip.instance and reg-id (RFC 5626).
- * Expired contacts are skipped, so an expired registration with the same
- * instance does not block a fresh insert.
+ * Expired contacts (also those still waiting for the cleanup) are skipped,
+ * so an expired registration with the same instance does not block a fresh
+ * insert.
  */
 static inline struct ucontact* contact_instance_match(ucontact_t *contacts,
                                        str *instance, unsigned int reg_id)
 {
+	get_act_time();
+
 	while (contacts) {
-		if (contacts->expires != UL_EXPIRED_TIME &&
+		if (VALID_CONTACT(contacts, act_time) &&
 		    contacts->instance.len > 0 &&
 		    contacts->instance.len == instance->len &&
 		    memcmp(contacts->instance.s, instance->s, instance->len) == 0 &&
@@ -1050,6 +1053,19 @@ static inline struct ucontact* contact_instance_match(ucontact_t *contacts,
 	}
 
 	return NULL;
+}
+
+
+/*! \brief
+ * Whether the +sip.instance matching applies for this match: the per-call
+ * ON/OFF wins; otherwise the modparam, unless a matching mode is enforced
+ */
+int ct_match_use_instance(const struct ct_match *match)
+{
+	return match->instance.len && match->instance.s &&
+		(match->instance_mode == CT_INSTANCE_ON ||
+		 (match->instance_mode == CT_INSTANCE_DEFAULT &&
+		  match->mode == CT_MATCH_NONE && sip_instance_matching));
 }
 
 
@@ -1078,10 +1094,7 @@ int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
 	 * reconnect) -> update the stored contact instead of adding a new one.
 	 * Enabled by the "sip_instance_matching" modparam, unless the caller
 	 * enforced a matching mode; a per-call ON/OFF wins over both */
-	use_instance = match.instance.len && match.instance.s &&
-		(match.instance_mode == CT_INSTANCE_ON ||
-		 (match.instance_mode == CT_INSTANCE_DEFAULT &&
-		  match.mode == CT_MATCH_NONE && sip_instance_matching));
+	use_instance = ct_match_use_instance(&match);
 
 	if (match.mode == CT_MATCH_NONE)
 		match.mode = matching_mode;
@@ -1114,6 +1127,10 @@ int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
 		LM_CRIT("unknown contact matching mode %d\n", match.mode);
 		return -1;
 	}
+
+	/* the same URI with another reg-id is another flow, not this contact */
+	if (use_instance && ptr && ptr->reg_id != match.reg_id)
+		ptr = NULL;
 
 matched:
 	if (ptr) {

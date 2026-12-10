@@ -141,6 +141,7 @@ int delete_ucontact(urecord_t* _r, struct ucontact* _c,
  */
 int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
         const struct ct_match *match, struct ucontact** _co);
+int ct_match_use_instance(const struct ct_match *match);
 int get_simple_ucontact(urecord_t* _r, str* _c, struct ucontact** _co);
 
 
