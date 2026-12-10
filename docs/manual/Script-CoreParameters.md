@@ -1101,7 +1101,7 @@ The `socket` definition may accept several optional parameters:
 * `tos n`: optional TOS value to use when sending SIP traffic through this interface. This overrides the global [tos](#tos) core parameter.
 * `accept_subdomain`: also match subdomains of this SIP domain, when the socket is defined as an FQDN.
 * `allow_proxy_protocol`: accept Proxy Protocol information, which tells OpenSIPS the address of the original client when its traffic comes through a proxy or a load balancer. It is read from UDP messages and from TCP-based connections that others open towards OpenSIPS, never from connections OpenSIPS opens itself. Whoever sends this information decides which client address OpenSIPS sees, so enable it only on sockets that nothing but your own trusted proxies can reach.
-* `send_proxy_protocol`: add Proxy Protocol information to outgoing UDP messages and TCP-based connections, so the next server sees the address of the original client. On TCP-based protocols this information is sent once, at the start of a connection, and applies to everything sent over it. Because of that, each client gets its own connection to a given destination (plus one connection for traffic that does not come from a client), up to [tcp_max_proxy_protocol_connections](#tcp_max_proxy_protocol_connections). Replies are still sent back over the connection the request came in on.
+* `send_proxy_protocol`: add Proxy Protocol information to outgoing UDP messages and TCP-based connections, so the next server sees the address of the original client. On TCP-based protocols this information is sent once, at the start of a connection, and applies to everything sent over it. Because of that, each client gets its own connection to a given destination (plus one connection for traffic that does not come from a client); these count towards [tcp_max_connections](#tcp_max_connections). Replies are still sent back over the connection the request came in on.
 * `proxy_protocol`: both allow receiving Proxy Protocol information and provide it on outbound messages.
 
 These options only affect the sockets they are configured for; if they are not defined for a given socket, the global values are used instead.
@@ -1353,23 +1353,6 @@ Example of usage:
 ```opensips
 
     tcp_max_connections = 4096
-
-```
-
-### tcp_max_proxy_protocol_connections
-
-The maximum number of outgoing TCP-based connections that each carry the traffic of a single client, i.e. connections of a socket with `send_proxy_protocol` (see [socket](#socket)). As every client gets its own connection, one client sending from many different ports could otherwise open enough connections to use up [tcp_max_connections](#tcp_max_connections), which would block all other TCP traffic, incoming connections included.
-
-When the limit is reached, a message that needs a new connection of this kind is not sent. OpenSIPS never falls back to sharing a connection between clients, as the next server would then see the wrong client address.
-
-Set it to `0` for no separate limit (only `tcp_max_connections` applies).
-
-Default value is a quarter of `tcp_max_connections` (`512` when `tcp_max_connections` has its default value).
-
-Example of usage:
-```opensips
-
-    tcp_max_proxy_protocol_connections = 256
 
 ```
 

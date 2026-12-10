@@ -271,7 +271,6 @@ TCP_CONNECT_TIMEOUT	"tcp_connect_timeout"
 TCP_CON_LIFETIME    "tcp_connection_lifetime"
 TCP_SOCKET_BACKLOG   "tcp_socket_backlog"
 TCP_MAX_CONNECTIONS "tcp_max_connections"
-TCP_MAX_PP_CONNECTIONS "tcp_max_proxy_protocol_connections"
 TCP_NO_NEW_CONN_BFLAG "tcp_no_new_conn_bflag"
 TCP_NO_NEW_CONN_RPLFLAG "tcp_no_new_conn_rplflag"
 TCP_KEEPALIVE           "tcp_keepalive"
@@ -518,8 +517,6 @@ SPACE		[ ]
 									return POLL_METHOD; }
 <INITIAL>{TCP_MAX_CONNECTIONS}  { count(); yylval.strval=yytext;
 									return TCP_MAX_CONNECTIONS; }
-<INITIAL>{TCP_MAX_PP_CONNECTIONS}  { count(); yylval.strval=yytext;
-									return TCP_MAX_PP_CONNECTIONS; }
 <INITIAL>{TCP_KEEPALIVE}       { count(); yylval.strval=yytext; return TCP_KEEPALIVE; }
 <INITIAL>{REACTOR_DBG_FD_CHECK} { count(); yylval.strval=yytext; return REACTOR_DBG_FD_CHECK; }
 <INITIAL>{TCP_KEEPCOUNT}       { count(); yylval.strval=yytext; return TCP_KEEPCOUNT; }

@@ -99,10 +99,6 @@ int tcp_conn_get(int unsigned id, struct ip_addr* ip, int port,
 		const struct receive_info *pp_ri,
 		struct tcp_connection** conn, const struct socket_info* send_sock);
 
-/* accounts for one more outbound connection advertising a client via Proxy
- * Protocol; -1 if tcp_max_proxy_protocol_connections is reached */
-int tcp_conn_pp_count(void);
-
 /* creates a new tcp conn around a newly connected socket */
 struct tcp_connection* tcp_conn_create(const union sockaddr_union* su,
 		const struct socket_info* si, struct tcp_conn_profile *prof,

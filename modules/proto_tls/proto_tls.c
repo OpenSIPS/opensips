@@ -652,11 +652,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("async TCP connect failed\n");
 				return -1;
 			}
-			if (save_stream_proxy_protocol_origin(c,
-					msg ? &msg->rcv : NULL) < 0) {
-				tcp_conn_destroy(c);
-				return -1;
-			}
+			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
 			rlen = len;
 			if (tls_async_queue_proxy_header(c) < 0) {
 				rlen = -1;
@@ -677,11 +673,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("connect failed\n");
 				return -1;
 			}
-			if (save_stream_proxy_protocol_origin(c,
-					msg ? &msg->rcv : NULL) < 0) {
-				tcp_conn_destroy(c);
-				return -1;
-			}
+			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
 		}
 
 		goto send_it;

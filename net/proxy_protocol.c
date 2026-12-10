@@ -26,8 +26,6 @@
 #include "../socket_info.h"
 #include "tcp_conn_defs.h"
 #include "tcp_common.h"
-#include "net_tcp.h"
-#include "../globals.h"
 #include "../ut.h"
 #include "../tsend.h"
 
@@ -167,29 +165,19 @@ static inline int should_send_stream_proxy_protocol(const struct tcp_connection 
  * To be called by the process which created the connection, right after
  * creating it and before making it public (the connection is not locked
  * here). Once the connection is public, its endpoints never change, as
- * tcp_conn_get() relies on them.
- * Returns -1 if tcp_max_proxy_protocol_connections is reached: the
- * connection must not be used then, as it would advertise someone else. */
-int save_stream_proxy_protocol_origin(struct tcp_connection *c,
+ * tcp_conn_get() relies on them. */
+void save_stream_proxy_protocol_origin(struct tcp_connection *c,
 		const struct receive_info *ri)
 {
 	if (!ri || !should_send_stream_proxy_protocol(c) ||
 			(c->flags & F_CONN_HASHED) || c->pp_out.flags == PP_OK)
-		return 0;
-
-	if (tcp_conn_pp_count() < 0) {
-		LM_ERR("too many connections advertising clients via Proxy "
-			"Protocol (tcp_max_proxy_protocol_connections=%d)\n",
-			tcp_max_pp_connections);
-		return -1;
-	}
+		return;
 
 	c->pp_out.src_ip = *get_rcv_src_ip(ri);
 	c->pp_out.src_port = get_rcv_src_port(ri);
 	c->pp_out.dst_ip = *get_rcv_dst_ip(ri);
 	c->pp_out.dst_port = get_rcv_dst_port(ri);
 	c->pp_out.flags = PP_OK;
-	return 0;
 }
 
 /* Tells if a message received as @ri (NULL if not sent on behalf of a
