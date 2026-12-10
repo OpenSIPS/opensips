@@ -36,6 +36,7 @@
 #include "../../parser/parse_sst.h"
 #include "../../parser/parse_uri.h"
 #include "../../parser/contact/parse_contact.h"
+#include "../dialog/dlg_hash.h"
 
 #include "th_common_logic.h"
 #include "th_store.h"
@@ -59,7 +60,6 @@ str th_state_url = STR_NULL;
 int th_state_ttl = 3600;
 int th_state_ttl_short = 60;
 int th_state_ttl_max = 86400;
-int th_state_options = 1;
 
 extern struct th_ct_params *th_param_list;
 extern struct th_ct_params *th_hdr_param_list;
@@ -249,9 +249,10 @@ static str *th_full_key(const char *key)
 }
 
 /* nothing is ever routed to the Contact of an OPTIONS or its reply */
-int th_store_no_state(struct sip_msg *msg)
+int th_store_no_state(struct sip_msg *msg, unsigned int flags)
 {
-	return !th_state_options && th_msg_method(msg) == METHOD_OPTIONS;
+	return (flags & TOPOH_OPTIONS_NO_STATE) &&
+		th_msg_method(msg) == METHOD_OPTIONS;
 }
 
 int th_store_is_key(const str *val)

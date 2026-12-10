@@ -1220,7 +1220,7 @@ static int th_no_dlg_encode_contact(struct sip_msg *msg, uint16_t flags, str rou
 	prefix = NULL;
 
 	suffix = NULL;
-	if (th_store_no_state(msg)) {
+	if (th_store_no_state(msg, flags)) {
 		suffix = th_store_ct_suffix(msg, &routes, flags, NULL, NULL, 0, NULL,
 			&suffix_len, &not_stored);
 	} else {

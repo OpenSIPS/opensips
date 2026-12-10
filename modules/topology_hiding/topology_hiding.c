@@ -114,7 +114,6 @@ static const param_export_t params[] = {
 	{ "th_state_ttl",                     INT_PARAM,                &th_state_ttl                 },
 	{ "th_state_ttl_short",               INT_PARAM,                &th_state_ttl_short           },
 	{ "th_state_ttl_max",                 INT_PARAM,                &th_state_ttl_max             },
-	{ "th_state_options",                 INT_PARAM,                &th_state_options             },
 	{0, 0, 0}
 };
 
@@ -376,6 +375,10 @@ int w_topology_hiding(struct sip_msg *req, str *flags_s, struct th_params *param
 				case 'A':
 					flags |= TOPOH_KEEP_ADV_B;
 					LM_DBG("Will store advertised contact for calllee\n");
+					break;
+				case 'O':
+					flags |= TOPOH_OPTIONS_NO_STATE;
+					LM_DBG("Will carry no state for an OPTIONS\n");
 					break;
 				default:
 					LM_DBG("unknown topology_hiding flag : [%c] . Skipping\n",*p);

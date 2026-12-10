@@ -370,7 +370,7 @@ modparam("topology_hiding", "th_state_ttl", 7200)
 #### th_state_ttl_short (int)
 
 
-The lifetime, in seconds, of the stored information which is only needed while its transaction runs: OPTIONS, MESSAGE, INFO and PUBLISH, a rejected SUBSCRIBE, and the notifier's side of a subscription being ended.
+The lifetime, in seconds, of the stored information which is only needed while its transaction runs: OPTIONS (unless hidden with the *O* flag), MESSAGE, INFO and PUBLISH, a rejected SUBSCRIBE, and the notifier's side of a subscription being ended.
 
 
 *Default value is "60"*
@@ -395,22 +395,6 @@ The longest lifetime, in seconds, the stored information may get. The lifetimes 
 ```opensips title="Set th_state_ttl_max parameter"
 ...
 modparam("topology_hiding", "th_state_ttl_max", 7200)
-...
-```
-
-
-#### th_state_options (int)
-
-
-When set to 0, an OPTIONS and its reply carry no topology hiding information at all: their Contact is the address of the proxy with no encoded param, and nothing is stored. Nothing is ever routed to such a Contact, so this saves encoding (or storing) what no request will use. Applies to all the encoding types.
-
-
-*Default value is "1" ( OPTIONS are handled like any other request )*
-
-
-```opensips title="Set th_state_options parameter"
-...
-modparam("topology_hiding", "th_state_options", 0)
 ...
 ```
 
@@ -450,6 +434,7 @@ Current options for the string flags are :
 - *D* - Dialog ID (DID) is pushed into Contact username, rather than URI param. This option makes sense only when using topology hiding with dialog support.
 - *a* - Preserve the advertised Contact header advertised to the caller throughout the entire dialog.
 - *A* - Preserve the advertised Contact header advertised to the callee throughout the entire dialog.
+- *O* - An OPTIONS and its reply carry no topology hiding information at all: their Contact is the address of the proxy with no encoded param, and nothing is stored. Nothing is ever routed to such a Contact, so this saves encoding (or storing) what no request will use. Applies to all the encoding types, when no dialog is used. Other methods ignore it, so it can be passed to a call shared with them.
 - *D* - Dialog ID (DID) is pushed into Contact username, rather than URI param. This option makes sense only when using topology hiding with dialog support.
 - *C* - Encode the callid header
 There are many cases where propagating the callid towards the callee side is not a good idea, since sometimes the callid contains the IP of the actual caller side, thus revealing part of the network topology.
