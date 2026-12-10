@@ -168,6 +168,46 @@ A typical rolling-upgrade sequence is:
 4. terminate or upgrade the node
 
 
+### SIP OPTIONS health checks
+
+By default, enabling drain does not change how OpenSIPS replies to OPTIONS.
+To reply `503 Service Unavailable` to health checks while draining and
+`200 OK` otherwise, load these modules in addition to those shown above:
+
+```opensips
+loadmodule "sipmsgops.so"
+loadmodule "signaling.so"
+loadmodule "options.so"
+```
+
+Add this block to your existing request route, after your access checks and
+before any rule that always replies to OPTIONS:
+
+```opensips
+if (is_method("OPTIONS") && !has_totag() &&
+        is_myself("$rd") && $rU == NULL) {
+    if (drain_enabled())
+        sl_send_reply(503, "Service Unavailable");
+    else
+        options_reply();
+    exit;
+}
+```
+
+The rule handles OPTIONS outside a dialog when the request is addressed to
+this server and the Request-URI has no username (for example,
+`sip:sbc.example.com`). Other requests continue through your routing script.
+
+`is_myself("$rd")` checks only the host. Use the core `alias` parameter if
+OpenSIPS does not recognize the name or IP address your peer uses. If several services share
+that host, also check the port or transport. If your peer sends OPTIONS to a
+username, adapt both the match and the `200 OK` reply: `options_reply()`
+requires a Request-URI without a username.
+
+This example assumes the peer treats `200 OK` as healthy and `503` as
+unhealthy. Check that the peer stops sending new calls to this server after
+a `503` and still sends requests for existing calls, such as BYE, to it.
+
 ### Readiness probe note
 
 The Status/Report group is registered as non-public for mutation: generic
