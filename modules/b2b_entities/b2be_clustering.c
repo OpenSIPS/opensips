@@ -35,6 +35,7 @@
 
 #include "../presence/hash.h"
 #include "b2be_clustering.h"
+#include "early.h"
 #include "b2b_entities.h"
 #include "b2be_db.h"
 #include "../../pt.h"
@@ -110,7 +111,8 @@ void bin_pack_entity(bin_packet_t *packet, b2b_dlg_t *dlg, int etype)
 	bin_push_str(packet, &dlg->contact[0]);
 	bin_push_str(packet, &dlg->contact[1]);
 
-	if (dlg->legs) {
+	/* the receiver only reads the leg fields after a non-empty tag */
+	if (dlg->legs && dlg->legs->tag.len) {
 		bin_push_str(packet, &dlg->legs->tag);
 		bin_push_int(packet, dlg->legs->cseq);
 		bin_push_str(packet, &dlg->legs->contact);
@@ -119,80 +121,94 @@ void bin_pack_entity(bin_packet_t *packet, b2b_dlg_t *dlg, int etype)
 		bin_push_str(packet, NULL);
 }
 
-void replicate_entity_create(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
-	bin_packet_t *storage)
+void replicate_send(bin_packet_t *packet)
 {
-	int rc;
-	bin_packet_t packet;
-	b2b_table htable = (etype == B2B_SERVER) ? server_htable : client_htable;
-	str storage_cnt_buf;
+	int rc = cl_api.send_all(packet, b2be_cluster);
 
-	B2BE_LOCK_GET(htable, hash_index);
-
-	if (dlg->replicated) {
-		B2BE_LOCK_RELEASE(htable, hash_index);
-		return;
-	} else
-		dlg->replicated = 1;
-
-	if (bin_init(&packet, &entities_repl_cap, REPL_ENTITY_CREATE,
-		B2BE_BIN_VERSION, 0) != 0) {
-		LM_ERR("Failed to init bin packet\n");
-		B2BE_LOCK_RELEASE(htable, hash_index);
-		return;
+	switch (rc) {
+	case CLUSTERER_CURR_DISABLED:
+		LM_INFO("Current node is disabled in cluster: %d\n", b2be_cluster);
+		break;
+	case CLUSTERER_DEST_DOWN:
+		LM_INFO("All destinations in cluster: %d are down or probing\n",
+			b2be_cluster);
+		break;
+	case CLUSTERER_SEND_ERR:
+		LM_ERR("Error sending in cluster: %d\n", b2be_cluster);
+		break;
 	}
 
-	bin_pack_entity(&packet, dlg, etype);
+	bin_free_packet(packet);
+}
+
+/* Builds the replication packet of a new entity. To be called with the
+ * entity's hash lock held; the packet is then sent with replicate_send(),
+ * once the lock is released. Returns -1 when there is nothing to send. */
+int replicate_entity_create_pack(b2b_dlg_t *dlg, int etype,
+	bin_packet_t *storage, bin_packet_t *packet)
+{
+	str storage_cnt_buf;
+
+	if (dlg->replicated || dlg->deleted)
+		return -1;
+	dlg->replicated = 1;
+
+	/* only an early entity needs the early fields: the rest of the packets
+	 * keep the format of the first version, which older nodes read */
+	if (bin_init(packet, &entities_repl_cap, REPL_ENTITY_CREATE,
+		dlg->state < B2B_CONFIRMED ? B2BE_BIN_VERSION : B2BE_BIN_V1, 0) != 0) {
+		LM_ERR("Failed to init bin packet\n");
+		return -1;
+	}
+
+	bin_pack_entity(packet, dlg, etype);
+
+	if (dlg->state < B2B_CONFIRMED) {
+		/* an early entity: what the other node needs to CANCEL it, or
+		 * to answer its caller */
+		bin_push_str(packet, &dlg->early_cancel);
+		bin_push_str(packet, &dlg->early_dst);
+	}
 
 	if (storage->buffer.s) {  /* the callback was called */
 		bin_get_content_start(storage, &storage_cnt_buf);
 		if (storage_cnt_buf.len > 0 &&  /* content has been pushed */
-			bin_append_buffer(&packet, &storage_cnt_buf) < 0) {
+			bin_append_buffer(packet, &storage_cnt_buf) < 0) {
 			LM_ERR("Failed to push the entity storage content into the packet\n");
-			B2BE_LOCK_RELEASE(htable, hash_index);
-			goto end;
+			bin_free_packet(packet);
+			return -1;
 		}
 	}
 
-	B2BE_LOCK_RELEASE(htable, hash_index);
-
-	rc = cl_api.send_all(&packet, b2be_cluster);
-	switch (rc) {
-	case CLUSTERER_CURR_DISABLED:
-		LM_INFO("Current node is disabled in cluster: %d\n", b2be_cluster);
-		goto end;
-	case CLUSTERER_DEST_DOWN:
-		LM_INFO("All destinations in cluster: %d are down or probing\n",
-			b2be_cluster);
-		goto end;
-	case CLUSTERER_SEND_ERR:
-		LM_ERR("Error sending in cluster: %d\n", b2be_cluster);
-		goto end;
-	}
-
-	LM_DBG("Replicated entity [%.*s] [%.*s]\n", dlg->tag[1].len, dlg->tag[1].s,
+	LM_DBG("Replicating entity [%.*s] [%.*s]\n", dlg->tag[1].len, dlg->tag[1].s,
 		dlg->callid.len, dlg->callid.s);
-
-end:
-	bin_free_packet(&packet);
-	return;
+	return 0;
 }
 
-void replicate_entity_update(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
-	str *b2bl_param, int event_type, bin_packet_t *storage)
+void replicate_entity_create(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
+	bin_packet_t *storage)
 {
-	int rc;
 	bin_packet_t packet;
 	b2b_table htable = (etype == B2B_SERVER) ? server_htable : client_htable;
+	int rc;
+
+	B2BE_LOCK_GET(htable, hash_index);
+	rc = replicate_entity_create_pack(dlg, etype, storage, &packet);
+	B2BE_LOCK_RELEASE(htable, hash_index);
+
+	if (rc == 0)
+		replicate_send(&packet);
+}
+
+/* same as replicate_entity_create_pack(), for an update */
+int replicate_entity_update_pack(b2b_dlg_t *dlg, int etype, str *b2bl_param,
+	int event_type, bin_packet_t *storage, bin_packet_t *packet)
+{
 	str storage_cnt_buf;
 	int pkt_type;
 
-	B2BE_LOCK_GET(htable, hash_index);
-
-	if (dlg->state < B2B_CONFIRMED) {
-		B2BE_LOCK_RELEASE(htable, hash_index);
-		return;
-	}
+	if (dlg->state < B2B_CONFIRMED || dlg->deleted)
+		return -1;
 
 	switch (event_type) {
 	case -1:
@@ -206,55 +222,50 @@ void replicate_entity_update(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 		break;
 	default:
 		LM_ERR("Bad entity event %d\n", event_type);
-		B2BE_LOCK_RELEASE(htable, hash_index);
-		return;
+		return -1;
 	}
 
-	if (bin_init(&packet, &entities_repl_cap, pkt_type, B2BE_BIN_VERSION, 0) < 0) {
+	if (bin_init(packet, &entities_repl_cap, pkt_type, B2BE_BIN_V1, 0) < 0) {
 		LM_ERR("Failed to init bin packet\n");
-		B2BE_LOCK_RELEASE(htable, hash_index);
-		return;
+		return -1;
 	}
 
 	if (pkt_type == REPL_ENTITY_PARAM_UPDATE) {  /* replicate only the b2bl param update */
-		bin_pack_entity_coords(&packet, dlg, etype);
-		bin_push_str(&packet, b2bl_param);
+		bin_pack_entity_coords(packet, dlg, etype);
+		bin_push_str(packet, b2bl_param);
 	} else {
-		bin_pack_entity(&packet, dlg, etype);
+		bin_pack_entity(packet, dlg, etype);
 
 		if (storage->buffer.s) {
 			bin_get_content_start(storage, &storage_cnt_buf);
 			if (storage_cnt_buf.len > 0 &&
-				bin_append_buffer(&packet, &storage_cnt_buf) < 0) {
+				bin_append_buffer(packet, &storage_cnt_buf) < 0) {
 				LM_ERR("Failed to push the entity storage content into the packet\n");
-				B2BE_LOCK_RELEASE(htable, hash_index);
-				goto end;
+				bin_free_packet(packet);
+				return -1;
 			}
 		}
 	}
 
+	LM_DBG("Replicating entity update [%.*s] [%.*s]\n", dlg->tag[1].len,
+		dlg->tag[1].s, dlg->callid.len, dlg->callid.s);
+	return 0;
+}
+
+void replicate_entity_update(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
+	str *b2bl_param, int event_type, bin_packet_t *storage)
+{
+	bin_packet_t packet;
+	b2b_table htable = (etype == B2B_SERVER) ? server_htable : client_htable;
+	int rc;
+
+	B2BE_LOCK_GET(htable, hash_index);
+	rc = replicate_entity_update_pack(dlg, etype, b2bl_param, event_type,
+		storage, &packet);
 	B2BE_LOCK_RELEASE(htable, hash_index);
 
-	rc = cl_api.send_all(&packet, b2be_cluster);
-	switch (rc) {
-	case CLUSTERER_CURR_DISABLED:
-		LM_INFO("Current node is disabled in cluster: %d\n", b2be_cluster);
-		goto end;
-	case CLUSTERER_DEST_DOWN:
-		LM_INFO("All destinations in cluster: %d are down or probing\n",
-			b2be_cluster);
-		goto end;
-	case CLUSTERER_SEND_ERR:
-		LM_ERR("Error sending in cluster: %d\n", b2be_cluster);
-		goto end;
-	}
-
-	LM_DBG("Replicated entity update [%.*s] [%.*s]\n", dlg->tag[1].len, dlg->tag[1].s,
-		dlg->callid.len, dlg->callid.s);
-
-end:
-	bin_free_packet(&packet);
-	return;
+	if (rc == 0)
+		replicate_send(&packet);
 }
 
 void replicate_entity_delete(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
@@ -273,7 +284,7 @@ void replicate_entity_delete(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	}
 
 	if (bin_init(&packet, &entities_repl_cap, REPL_ENTITY_DELETE,
-		B2BE_BIN_VERSION, 0) != 0) {
+		B2BE_BIN_V1, 0) != 0) {
 		LM_ERR("Failed to init bin packet\n");
 		B2BE_LOCK_RELEASE(htable, hash_index);
 		return;
@@ -329,6 +340,68 @@ static const struct socket_info *fetch_socket_info(str *addr)
 	return sock;
 }
 
+/* The key of a server entity without the ".<leg index>" a reply on an
+ * indexed early leg adds to it. A key has the prefix and four more dot
+ * separated numbers. */
+static str b2be_base_key(const str *key)
+{
+	str base = *key;
+	int i, dots = 0, plain = 4;
+
+	for (i = 0; i < b2b_key_prefix.len; i++)
+		if (b2b_key_prefix.s[i] == '.')
+			plain++;
+	for (i = 0; i < key->len; i++)
+		if (key->s[i] == '.')
+			dots++;
+	if (dots <= plain)
+		return base;
+	for (i = key->len - 1; i > 0 && key->s[i] != '.'; i--)
+		if (key->s[i] < '0' || key->s[i] > '9')
+			return base;
+	if (i > 0 && i < key->len - 1)
+		base.len = i;
+	return base;
+}
+
+/* A server entity's callee tag is its key, or its key followed by
+ * ".<leg index>" once a reply went out on an indexed early leg: any of
+ * the forms, on either side, names the same entity. */
+static int b2be_server_key_match(const str *tag, const str *key)
+{
+	str a, b;
+
+	if (!tag->s || !key->s)
+		return 0;
+	a = b2be_base_key(tag);
+	b = b2be_base_key(key);
+	return a.len == b.len && !memcmp(a.s, b.s, a.len);
+}
+
+/* The entity a replicated key names. The indexes in a key are not unique:
+ * entities with the same ones are told apart by the full key, which is
+ * the callee tag of a server entity and the Call-ID of a client one. */
+static b2b_dlg_t *b2be_search_key(b2b_table htable, unsigned int hash_index,
+	unsigned int local_index, int type, const str *key)
+{
+	b2b_dlg_t *dlg = NULL;
+
+	while ((dlg = b2b_search_htable_next(dlg, htable, hash_index,
+			local_index)))
+		if (type == B2B_SERVER ?
+				b2be_server_key_match(&dlg->tag[CALLEE_LEG], key) :
+				str_match(&dlg->callid, key))
+			return dlg;
+	return NULL;
+}
+
+/* an early entity this node holds for another one, with no transaction */
+static inline int b2be_is_early_replica(const b2b_dlg_t *dlg)
+{
+	return dlg->early_replica && dlg->state < B2B_CONFIRMED &&
+		!dlg->uac_tran && !dlg->uas_tran;
+}
+
 static inline void unpack_update_fields(bin_packet_t *packet, b2b_dlg_t *dlg)
 {
 	str s;
@@ -354,12 +427,15 @@ static inline void unpack_update_fields(bin_packet_t *packet, b2b_dlg_t *dlg)
 int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	b2b_table htable, unsigned int hash_index, unsigned int local_index)
 {
-	b2b_dlg_t tmp_dlg, *new_dlg = NULL;
+	b2b_dlg_t tmp_dlg, *new_dlg = NULL, *old_dlg;
+	int promote = 0;
+	str early_cancel = {NULL, 0}, early_dst = {NULL, 0};
 	unsigned int h_idx, l_idx;
 	int rcv_type;
 	str sock_str;
 	str b2be_key;
 	dlg_leg_t leg, *new_leg = NULL;
+	int ver = get_bin_pkg_version(packet);
 
 	if (!dlg) {
 		memset(&tmp_dlg, 0, sizeof(b2b_dlg_t));
@@ -389,9 +465,13 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		}
 
 		B2BE_LOCK_GET(htable, h_idx);
-		dlg = b2b_search_htable(htable, h_idx, l_idx);
+		dlg = b2be_search_key(htable, h_idx, l_idx, rcv_type, &b2be_key);
 		if (dlg) {
-			if (packet->type == SYNC_PACKET_TYPE)
+			if (b2be_is_early_replica(dlg))
+				/* an early replica: if this is the confirmed dialog (a
+				 * create or a sync), it replaces the early one */
+				promote = 1;
+			else if (packet->type == SYNC_PACKET_TYPE)
 				/* treat this as an UPDATE */
 				unpack_update_fields(packet, dlg);
 			else
@@ -399,9 +479,11 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 					b2be_key.len, b2be_key.s);
 
 			B2BE_LOCK_RELEASE(htable, h_idx);
-			return 0;
+			if (!promote)
+				return 0;
+		} else {
+			B2BE_LOCK_RELEASE(htable, h_idx);
 		}
-		B2BE_LOCK_RELEASE(htable, h_idx);
 
 		hash_index = h_idx;
 		local_index = l_idx;
@@ -460,6 +542,20 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		}
 	}
 
+	if (dlg->state < B2B_CONFIRMED) {
+		/* only version 2 and later packets carry the early fields */
+		if (ver >= B2BE_BIN_VERSION) {
+			bin_pop_str(packet, &early_cancel);
+			bin_pop_str(packet, &early_dst);
+		}
+		if (promote) {
+			/* the early replica is already here, nothing new */
+			if (new_leg)
+				shm_free(new_leg);
+			return 0;
+		}
+	}
+
 	new_dlg = b2b_dlg_copy(dlg);
 	if (!new_dlg) {
 		LM_ERR("Failed to create new dialog structure\n");
@@ -469,10 +565,38 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	if (leg.tag.s)
 		new_dlg->legs = new_leg;
 
+	if (dlg->state < B2B_CONFIRMED &&
+		b2b_early_set(new_dlg, type, &early_cancel, &early_dst) < 0) {
+		LM_ERR("Failed to store the early entity\n");
+		b2b_early_free(new_dlg);
+		goto error;
+	}
+
 	B2BE_LOCK_GET(htable, hash_index);
 
+	if (promote) {
+		old_dlg = b2be_search_key(htable, hash_index, local_index, type,
+			&b2be_key);
+		if (old_dlg && b2be_is_early_replica(old_dlg)) {
+			if (old_dlg->ref) {
+				LM_WARN("Early entity [%.*s] is in use, not replacing it\n",
+					b2be_key.len, b2be_key.s);
+				B2BE_LOCK_RELEASE(htable, hash_index);
+				goto error;
+			}
+			/* the logic stays attached to the entity */
+			new_dlg->b2b_cback = old_dlg->b2b_cback;
+			new_dlg->param = old_dlg->param;
+			new_dlg->free_param = old_dlg->free_param;
+			old_dlg->free_param = NULL;
+			b2b_delete_record(old_dlg, htable, hash_index);
+		}
+	}
+
+	/* an early entity is not written to the database (as on the node that
+	 * owns it): the row of the confirmed one is the only one */
 	if (!b2b_htable_insert(htable, new_dlg, hash_index, &b2be_key,
-		type, 1, 1, 0)) {
+		type, 1, new_dlg->state >= B2B_CONFIRMED, 0)) {
 		B2BE_LOCK_RELEASE(htable, hash_index);
 		LM_ERR("Failed to insert new record\n");
 		goto error;
@@ -490,8 +614,12 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 error:
 	if (new_leg)
 		shm_free(new_leg);
-	if (new_dlg)
+	if (new_dlg) {
+		b2b_early_free(new_dlg);
+		if (new_dlg->logic_key.s)
+			shm_free(new_dlg->logic_key.s);
 		shm_free(new_dlg);
+	}
 	return -1;
 }
 
@@ -545,7 +673,7 @@ int receive_entity_update(bin_packet_t *packet)
 
 	B2BE_LOCK_GET(htable, hash_index);
 
-	dlg = b2b_search_htable(htable, hash_index, local_index);
+	dlg = b2be_search_key(htable, hash_index, local_index, type, &b2be_key);
 	if (!dlg) {
 		LM_DBG("Entity [%.*s] not found\n", b2be_key.len, b2be_key.s);
 		B2BE_LOCK_RELEASE(htable, hash_index);
@@ -620,7 +748,7 @@ int receive_entity_delete(bin_packet_t *packet)
 
 	B2BE_LOCK_GET(htable, hash_index);
 
-	dlg = b2b_search_htable(htable, hash_index, local_index);
+	dlg = b2be_search_key(htable, hash_index, local_index, type, b2be_key);
 	if (!dlg) {
 		LM_DBG("Entity [%.*s] not found\n", b2be_key->len, b2be_key->s);
 		B2BE_LOCK_RELEASE(htable, hash_index);
@@ -653,24 +781,24 @@ void b2be_recv_bin_packets(bin_packet_t *pkt)
 
 	switch (pkt->type) {
 	case REPL_ENTITY_CREATE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_create(pkt, NULL, B2B_NONE, NULL, 0, 0);
 		break;
 	case REPL_ENTITY_UPDATE:
 	case REPL_ENTITY_PARAM_UPDATE:
 	case REPL_ENTITY_ACK:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_update(pkt);
 		break;
 	case REPL_ENTITY_DELETE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		rc = receive_entity_delete(pkt);
 		break;
 	case SYNC_PACKET_TYPE:
-		ensure_bin_version(pkt, B2BE_BIN_VERSION);
+		ensure_bin_version2(pkt, B2BE_BIN_V1, B2BE_BIN_VERSION);
 
 		while (cl_api.sync_chunk_iter(pkt))
 			if (receive_entity_create(pkt, NULL, B2B_NONE, NULL, 0, 0) < 0) {
@@ -703,16 +831,14 @@ static int pack_entities_sync(bin_packet_t **sync_packet, int node_id,
 		B2BE_LOCK_GET(htable, i);
 
 		for (dlg = htable[i].first; dlg; dlg = dlg->next) {
-			if (dlg->state < B2B_CONFIRMED) {
-				B2BE_LOCK_RELEASE(htable, i);
+			if (dlg->state < B2B_CONFIRMED)
 				continue;
-			}
 
 			if (*free_prev && storage->buffer.s)
 				bin_free_packet(storage);
 
 			*sync_packet = cl_api.sync_chunk_start(&entities_repl_cap,
-				b2be_cluster, node_id, B2BE_BIN_VERSION);
+				b2be_cluster, node_id, B2BE_BIN_V1);
 			if (!*sync_packet) {
 				B2BE_LOCK_RELEASE(htable, i);
 				return -1;
@@ -724,8 +850,9 @@ static int pack_entities_sync(bin_packet_t **sync_packet, int node_id,
 				lock_release(&htable[i].lock);
 				return -1;
 			} else if (rc == 1) {
-				lock_release(&htable[i].lock);
-				continue;
+				/* the entity was deleted while the callback ran unlocked:
+				 * the lock is held again, but dlg->next is gone with it */
+				break;
 			}
 
 			bin_pack_entity(*sync_packet, dlg, etype);

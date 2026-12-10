@@ -49,6 +49,7 @@
 #include "b2b_entities.h"
 #include "b2be_db.h"
 #include "b2be_clustering.h"
+#include "early.h"
 #include "ua_api.h"
 
 #define BUF_LEN              65535
@@ -1651,9 +1652,15 @@ logic_notify:
 					break;
 				default:
 					/* ACK for an unknown/terminated transaction: treat as
-					 * ACK for a negative reply (previous behaviour) */
+					 * ACK for a negative reply (previous behaviour), unless
+					 * this is the first ACK of a 2xx this dialog sent
+					 * without a transaction (a replicated early server
+					 * entity answered after a takeover) */
 					tm_tran = NULL;
-					b2b_cb_flags |= B2B_NOTIFY_FL_ACK_NEG;
+					if (dlg->state != B2B_CONFIRMED ||
+						dlg->last_reply_code < 200 ||
+						dlg->last_reply_code >= 300)
+						b2b_cb_flags |= B2B_NOTIFY_FL_ACK_NEG;
 					break;
 			}
 			/* if we managed to find a coresponding hop-by-hop INVITE transaction
@@ -2025,9 +2032,9 @@ b2b_dlg_t* b2b_new_dlg(struct sip_msg* msg, str* local_contact,
 			return 0;
 		}
 		b= (contact_body_t* )msg->contact->parsed;
-		if(b == NULL)
+		if(b == NULL || b->star || b->contacts == NULL)
 		{
-			LM_ERR("contact header not parsed\n");
+			LM_ERR("no usable contact in the message\n");
 			return 0;
 		}
 		if(init_dlg) /* called on reply */
@@ -2104,11 +2111,16 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	unsigned int method_value = METHOD_UPDATE;
 	str local_contact;
 	int prev_state;
-	bin_packet_t storage;
+	bin_packet_t storage, repl_packet;
+	int repl_pkt = 0;
 	int b2b_ev = -1;
 	char indexed_to_tag_buf[B2B_MAX_KEY_SIZE + 1 + INT2STR_MAX_LEN];
 	dlg_leg_t *leg = NULL;
 	int contact_hdr_params_len;
+	int stateless = 0;
+	b2b_dlg_t sdlg;
+
+	memset(&sdlg, 0, sizeof sdlg);
 
 	if(et == B2B_SERVER)
 	{
@@ -2257,13 +2269,21 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			B2BE_LOCK_RELEASE(table, hash_index);
 			return 0;
 		}
-		LM_ERR("Tm transaction not saved!\n");
-		B2BE_LOCK_RELEASE(table, hash_index);
-		return -1;
+		if (et == B2B_SERVER && sip_method == METHOD_INVITE &&
+			dlg->early_replica) {
+			/* an early entity replicated from the node that got the
+			 * INVITE: the reply is sent from what it kept */
+			stateless = 1;
+			method_value = METHOD_INVITE;
+		} else {
+			LM_ERR("Tm transaction not saved!\n");
+			B2BE_LOCK_RELEASE(table, hash_index);
+			return -1;
+		}
 	}
 
-	LM_DBG("Send reply %d %.*s, for dlg [%p]->[%.*s]\n", code, tm_tran->method.len,
-			tm_tran->method.s, dlg, b2b_key->len, b2b_key->s);
+	LM_DBG("Send reply %d %s, for dlg [%p]->[%.*s]\n", code,
+			tm_tran ? "" : "(no transaction)", dlg, b2b_key->len, b2b_key->s);
 
 	if(method_value==METHOD_INVITE &&
 			(dlg->state==B2B_CONFIRMED || dlg->state==B2B_ESTABLISHED))
@@ -2298,6 +2318,11 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		}
 	}
 
+	if (stateless) {
+		/* the INVITE of the dead node had no to-tag */
+		msg = NULL;
+		pto = NULL;
+	} else {
 	msg = tm_tran->uas.request;
 	if(msg== NULL)
 	{
@@ -2319,6 +2344,7 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		B2BE_LOCK_RELEASE(table, hash_index);
 		LM_ERR("'To' header COULD NOT parsed\n");
 		return 0;
+	}
 	}
 
 	/* only for the server replies to the initial INVITE */
@@ -2352,20 +2378,53 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 		leg->last_reply_code = code;
 	UPDATE_DBFLAG(dlg);
 
+	if (stateless) {
+		/* what the reply needs is dropped from the dialog once it is
+		 * confirmed, and the lock is not held while sending */
+		sdlg.send_sock = dlg->send_sock;
+		if (pkg_str_dup(&sdlg.early_cancel, &dlg->early_cancel) < 0 ||
+			pkg_str_dup(&sdlg.early_dst, &dlg->early_dst) < 0) {
+			LM_ERR("oom!\n");
+			if (sdlg.early_cancel.s)
+				pkg_free(sdlg.early_cancel.s);
+			B2BE_LOCK_RELEASE(table, hash_index);
+			return -1;
+		}
+	}
+
 	if (B2BE_SERIALIZE_STORAGE()) {
-		if (prev_state < B2B_CONFIRMED && dlg->state == B2B_CONFIRMED &&
+		if (b2be_cluster && et == B2B_SERVER && !stateless && code < 200 &&
+			sip_method == METHOD_INVITE && !dlg->replicated &&
+			dlg->state < B2B_CONFIRMED && msg &&
+			b2b_early_store_reply(dlg, msg, to_tag) == 0) {
+			/* the first provisional reply: replicate the entity while it
+			 * rings, with what a reply to the caller needs */
+			b2b_ev = B2B_EVENT_CREATE;
+			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
+				goto error;
+			}
+		} else if (prev_state < B2B_CONFIRMED && dlg->state == B2B_CONFIRMED &&
 			/* no DB update happens in this case so calling the serialization
 			 * callbacks is not neccesary unless we have replication */
 			b2be_cluster) {
+			/* an early replica was sent: send the confirmed dialog again */
+			dlg->replicated = 0;
+			b2b_early_free(dlg);
 			b2b_ev = B2B_EVENT_CREATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		} else if (prev_state == B2B_MODIFIED && dlg->state == B2B_CONFIRMED) {
 			b2b_ev = B2B_EVENT_UPDATE;
 			if (b2b_run_cb(dlg, hash_index, et, B2BCB_TRIGGER_EVENT, b2b_ev,
-				&storage, serialize_backend) != 0)
+				&storage, serialize_backend) != 0) {
+				B2BE_LOCK_RELEASE(table, hash_index);
 				goto error;
+			}
 		}
 	}
 
@@ -2374,18 +2433,19 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 			LM_ERR("Failed to update in database\n");
 	}
 
+	/* the replication packet is built with the entity still locked, and
+	 * sent once the lock is released */
 	if (b2be_cluster) {
-		B2BE_LOCK_RELEASE(table, hash_index);
-
 		if (b2b_ev == B2B_EVENT_CREATE)
-			replicate_entity_create(dlg, et, hash_index, &storage);
-
-		if (b2b_ev == B2B_EVENT_UPDATE)
-			replicate_entity_update(dlg, et, hash_index, NULL, B2B_EVENT_UPDATE,
-				&storage);
-	} else {
-		B2BE_LOCK_RELEASE(table, hash_index);
+			repl_pkt = replicate_entity_create_pack(dlg, et, &storage,
+				&repl_packet) == 0;
+		else if (b2b_ev == B2B_EVENT_UPDATE)
+			repl_pkt = replicate_entity_update_pack(dlg, et, NULL,
+				B2B_EVENT_UPDATE, &storage, &repl_packet) == 0;
 	}
+	B2BE_LOCK_RELEASE(table, hash_index);
+	if (repl_pkt)
+		replicate_send(&repl_packet);
 
 	if (b2b_ev != -1 && storage.buffer.s)
 		bin_free_packet(&storage);
@@ -2415,6 +2475,16 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	ehdr.s = buffer;
 
 	/* send reply */
+	if (stateless) {
+		if (b2b_early_send_reply(&sdlg, code, rpl_data->text,
+				rpl_data->body, &ehdr) < 0) {
+			LM_ERR("failed to send the reply of a replicated entity\n");
+			goto error;
+		}
+		pkg_free(sdlg.early_cancel.s);
+		pkg_free(sdlg.early_dst.s);
+		sdlg.early_cancel.s = sdlg.early_dst.s = NULL;
+	} else
 	if(run_tm_api(&tmb, t_reply_with_body, tm_tran, code, rpl_data->text, rpl_data->body, &ehdr, to_tag) < 0)
 	{
 		LM_ERR("failed to send reply with tm\n");
@@ -2438,6 +2508,10 @@ int _b2b_send_reply(b2b_dlg_t* dlg, b2b_rpl_data_t* rpl_data)
 	return 0;
 
 error:
+	if (sdlg.early_cancel.s)
+		pkg_free(sdlg.early_cancel.s);
+	if (sdlg.early_dst.s)
+		pkg_free(sdlg.early_dst.s);
 	if(code >= 200)
 	{
 		if (sip_method != METHOD_INVITE) {
@@ -2504,6 +2578,8 @@ static void b2b_free_record(b2b_dlg_t *dlg, b2b_table htable)
 
 	if (dlg->logic_key.s)
 		shm_free(dlg->logic_key.s);
+
+	b2b_early_free(dlg);
 
 	if(dlg->uas_tran) {
 
@@ -2907,6 +2983,7 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 	int b2b_ev = -1;
 	dlg_leg_t* leg = NULL;
 	b2b_state_t send_state;
+	struct early_pending cpend = {{NULL, 0}, {NULL, 0}, NULL};
 
 	if(et == B2B_SERVER)
 	{
@@ -3060,6 +3137,17 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 				if (dlg->state > B2B_CONFIRMED)
 					method_value = METHOD_INVITE;
 			}
+			else if (et == B2B_CLIENT && dlg->early_replica)
+			{
+				/* an early entity replicated from the node that sent the
+				 * INVITE: there is no transaction here, send its CANCEL
+				 * as it was built there, once the lock is released */
+				LM_DBG("send the replicated cancel request\n");
+				if (b2b_early_prepare_cancel(dlg, &cpend) < 0)
+					goto error;
+				b2b_early_remember(dlg);
+				ret = 0;
+			}
 			else
 			{
 				LM_ERR("No transaction saved. Cannot send CANCEL\n");
@@ -3131,13 +3219,20 @@ int _b2b_send_request(b2b_dlg_t* dlg, b2b_req_data_t* req_data)
 	if (b2b_ev != -1 && storage.buffer.s)
 		bin_free_packet(&storage);
 
+	if (cpend.buf.s && b2b_early_send_pending(&cpend) < 0) {
+		LM_ERR("Failed to send the replicated cancel request\n");
+		return -1;
+	}
+
 	return 0;
 error:
+	b2b_early_drop_pending(&cpend);
 	B2BE_LOCK_RELEASE(table, hash_index);
 	return -1;
 deleted:
 	/* The helper returned with the bucket locked, but consumed the final
 	 * dialog reference. */
+	b2b_early_drop_pending(&cpend);
 	B2BE_LOCK_RELEASE(table, hash_index);
 	return -1;
 }
@@ -3191,9 +3286,9 @@ dlg_leg_t* b2b_new_leg(struct sip_msg* msg, str* to_tag, int mem_type)
 			goto error;
 		}
 		b= (contact_body_t* )msg->contact->parsed;
-		if(b == NULL)
+		if(b == NULL || b->star || b->contacts == NULL)
 		{
-			LM_ERR("contact header not parsed\n");
+			LM_ERR("no usable contact in the message\n");
 			goto error;
 		}
 		contact = b->contacts->uri;
@@ -3390,6 +3485,115 @@ static int b2b_send_req(b2b_dlg_t* dlg, enum b2b_entity_type etype,
 	return result;
 }
 
+/* Replies to INVITEs sent by a client entity reach b2b_entities through the
+ * tm transaction of the INVITE. A node that took over from the one that sent
+ * it has none. This is called from the onreply route for such a reply.
+ *
+ * A reply carries nothing that proves this cluster sent the INVITE, so it
+ * only acts for what this node already holds state about:
+ *  - an early entity replicated from the other node (it has no transaction
+ *    here), matched by its full key and From tag: the reply is processed as
+ *    if tm had matched it, a final non-2xx is ACKed first;
+ *  - a final non-2xx answering a CANCEL this node sent for such an entity,
+ *    matched by Call-ID and From tag: it is ACKed.
+ * Anything else, in particular a reply for an INVITE no entity here knows
+ * of, is left alone: answering it would let anyone make this node send
+ * requests to destinations of their choice.
+ * Returns 1 when the reply was consumed (the script should drop it), -1 when
+ * it is not for b2b_entities. */
+int b2b_handle_orphan_reply(struct sip_msg *msg)
+{
+	struct tmcb_params ps;
+	struct early_pending pend;
+	unsigned int hash_index, local_index, cseq_no;
+	struct to_body *pfrom, *pto;
+	b2b_dlg_t *dlg;
+	void *param;
+	str key;
+	int code, have_ack = 0;
+	static str sdp_ct = str_init("Content-Type: application/sdp\r\n");
+
+	/* only entities replicated from another node lack a transaction */
+	if (!b2be_cluster || msg->first_line.type != SIP_REPLY)
+		return -1;
+	if (parse_headers(msg, HDR_EOH_F, 0) < 0 || !msg->cseq || !msg->callid ||
+		!msg->to || !msg->from || parse_from_header(msg) < 0)
+		return -1;
+	if (get_cseq(msg)->method_id != METHOD_INVITE)
+		return -1;
+	pfrom = get_from(msg);
+	if (!pfrom->tag_value.len)
+		return -1;
+
+	key = msg->callid->body;
+	trim(&key);
+	if (b2b_parse_key(&key, client_hsize, &hash_index, &local_index) < 0)
+		return -1;
+
+	code = msg->first_line.u.reply.statuscode;
+
+	B2BE_LOCK_GET(client_htable, hash_index);
+	/* the key only gives the indexes: the Call-ID and the From tag must
+	 * be the entity's own, and other entities may share the indexes */
+	dlg = NULL;
+	while ((dlg = b2b_search_htable_next(dlg, client_htable, hash_index,
+			local_index)))
+		if (str_match(&dlg->callid, &key) &&
+				str_match(&dlg->tag[CALLER_LEG], &pfrom->tag_value))
+			break;
+	if (!dlg) {
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		if (code >= 300)
+			return b2b_early_ack_remembered(msg) == 0 ? 1 : -1;
+		return -1;
+	}
+	if (dlg->uac_tran) {
+		/* tm owns this one */
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		return -1;
+	}
+	if (code >= 200 && code < 300 && dlg->state >= B2B_CONFIRMED &&
+		dlg->state != B2B_TERMINATED) {
+		/* a retransmission of the 2xx the dialog was confirmed with: the
+		 * callee sends it again when it did not get the ACK, so send the
+		 * ACK again, if it was sent for this very INVITE */
+		pto = get_to(msg);
+		if (dlg->state == B2B_ESTABLISHED && dlg->legs && pto &&
+			str_match(&dlg->legs->tag, &pto->tag_value) &&
+			str2int(&get_cseq(msg)->number, &cseq_no) == 0 &&
+			cseq_no == dlg->last_invite_cseq &&
+			b2b_send_req(dlg, B2B_CLIENT, dlg->legs, &ack,
+				dlg->ack_sdp.s ? &sdp_ct : NULL,
+				dlg->ack_sdp.s ? &dlg->ack_sdp : NULL, hash_index) < 0)
+			LM_ERR("Failed to send the ACK of a retransmitted 2xx\n");
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		return 1;
+	}
+	/* a replica is ours while it rings, and after this node cancelled it:
+	 * the 487 still needs its ACK and a 2xx that crossed the CANCEL its
+	 * ACK and BYE */
+	if (!dlg->early_replica ||
+		(dlg->state >= B2B_CONFIRMED && dlg->state != B2B_TERMINATED)) {
+		/* not a replicated early entity: not ours to process */
+		B2BE_LOCK_RELEASE(client_htable, hash_index);
+		return -1;
+	}
+	/* the ACK is sent once the lock is released */
+	if (code >= 300)
+		have_ack = b2b_early_prepare_ack(dlg, msg, &pend) == 0;
+	B2BE_LOCK_RELEASE(client_htable, hash_index);
+	if (have_ack)
+		b2b_early_send_pending(&pend);
+
+	memset(&ps, 0, sizeof ps);
+	param = &key;
+	ps.rpl = msg;
+	ps.code = code;
+	ps.param = &param;
+	b2b_tm_cback(NULL, client_htable, &ps);
+	return 1;
+}
+
 static struct sip_msg dummy_msg;
 static struct hdr_field callid_hdr, from_hdr, to_hdr;
 
@@ -3509,11 +3713,12 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	char dummy_fl_buf[7/*SIP/2.0*/ + 1 + 3/*statuscode*/ + 1 + 7/*Timeout*/];
 	static str sdp_ct = str_init("Content-Type: application/sdp\r\n");
 	int old_route_type;
-	bin_packet_t storage;
+	bin_packet_t storage, repl_packet;
 	int b2b_ev = -1;
 	int lock_taken = 0;
 	struct b2b_context *ctx;
 	int b2b_cb_flags = 0;
+	int early_repl = 0, repl_pkt = 0;
 	unsigned int reqmask;
 	unsigned int ua_flags = 0;
 	int ua_ev_type = -1;
@@ -3552,7 +3757,11 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 		goto done;
 	}
 
-	if(parse_method(t->method.s, t->method.s + t->method.len, &method_id) == 0)
+	if (!t) {
+		/* a reply with no transaction, see b2b_handle_orphan_reply() */
+		method_id = METHOD_INVITE;
+		b2b_cb_flags |= B2B_NOTIFY_FL_NO_TRANS;
+	} else if(parse_method(t->method.s, t->method.s + t->method.len, &method_id) == 0)
 	{
 		LM_ERR("Failed to parse method [%.*s\n]\n", t->method.len, t->method.s);
 		goto done;
@@ -3781,11 +3990,11 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 	ua_flags = dlg->ua_flags;
 
 	LM_DBG("Received reply [%d] for dialog [%p], method [%.*s]\n",
-		statuscode, dlg, t->method.len, t->method.s);
+		statuscode, dlg, t ? t->method.len : 6, t ? t->method.s : "INVITE");
 
 	if(statuscode >= 300)
 	{
-		if(dlg->uac_tran == t )
+		if(t && dlg->uac_tran == t )
 		{
 			tmb.unref_cell(dlg->uac_tran);
 			dlg->uac_tran = NULL;
@@ -3808,7 +4017,8 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 			LM_DBG("Non final negative reply for reINVITE\n");
 			current_dlg = dlg;
 			dlg_state = dlg->state;
-			if(uac_auth_loaded)
+			/* answering a challenge needs the transaction of the request */
+			if(uac_auth_loaded && t)
 			{
 				switch(statuscode)
 				{
@@ -3843,7 +4053,8 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 
 					/* run the b2b route */
 					if(ref_script_route_is_valid(reply_route_ref)) {
-						msg->flags = TM_BRANCH(t,0).br_flags;
+						if (t)
+							msg->flags = TM_BRANCH(t,0).br_flags;
 						swap_route_type(old_route_type, ONREPLY_ROUTE);
 						run_top_route(sroutes->request[reply_route_ref->idx], msg);
 						set_route_type(old_route_type);
@@ -3876,7 +4087,7 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 					dlg->last_invite_cseq = dlg->cseq[CALLER_LEG];
 				}
 			}
-			if(uac_auth_loaded && dlg->state == B2B_NEW)
+			if(uac_auth_loaded && t && dlg->state == B2B_NEW)
 			{
 				switch(statuscode)
 				{
@@ -3914,7 +4125,8 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 
 					/* run the b2b route */
 					if(ref_script_route_is_valid(reply_route_ref)) {
-						msg->flags = TM_BRANCH(t,0).br_flags;
+						if (t)
+							msg->flags = TM_BRANCH(t,0).br_flags;
 						swap_route_type(old_route_type, ONREPLY_ROUTE);
 						run_top_route(sroutes->request[reply_route_ref->idx], msg);
 						set_route_type(old_route_type);
@@ -4120,6 +4332,7 @@ dummy_reply:
 			b2b_delete_legs(&dlg->legs);
 			if (dlg->logic_key.s)
 				shm_free(dlg->logic_key.s);
+			b2b_early_free(dlg);
 			shm_free(dlg);
 			dlg = new_dlg;
 			UPDATE_DBFLAG(dlg);
@@ -4132,6 +4345,15 @@ dummy_reply:
 			if(statuscode < 200)
 			{
 				dlg->state = B2B_EARLY;
+				/* the standby needs what a CANCEL takes while this leg
+				 * still rings, see early.c */
+				if (b2be_cluster && etype == B2B_CLIENT && t &&
+					prev_state < B2B_EARLY && !dlg->replicated &&
+					B2BE_SERIALIZE_STORAGE() &&
+					b2b_early_store(dlg, t) == 0) {
+					b2b_ev = B2B_EVENT_CREATE;
+					early_repl = 1;
+				}
 				/* search if an existing or a new leg */
 				leg = b2b_find_leg(dlg, to_tag);
 				if(leg)
@@ -4321,6 +4543,11 @@ dummy_reply:
 					if (B2BE_SERIALIZE_STORAGE())
 						b2b_ev = B2B_EVENT_CREATE;
 
+					/* an early replica was sent: send the confirmed dialog
+					 * again, the other node replaces it */
+					dlg->replicated = 0;
+					b2b_early_free(dlg);
+
 					UPDATE_DBFLAG(dlg);
 
 					B2BE_LOCK_RELEASE(htable, hash_index);
@@ -4365,7 +4592,8 @@ b2b_tm_done1:
 done1:
 	/* run the b2b route */
 	if(ref_script_route_is_valid(reply_route_ref)) {
-		msg->flags = TM_BRANCH(t,0).br_flags;
+		if (t)
+			msg->flags = TM_BRANCH(t,0).br_flags;
 		swap_route_type(old_route_type, ONREPLY_ROUTE);
 		run_top_route(sroutes->request[reply_route_ref->idx], msg);
 		set_route_type(old_route_type);
@@ -4422,19 +4650,51 @@ b2b_route:
 			}
 		} else if (b2b_ev == B2B_EVENT_CREATE) {
 
-			if (dlg->state != B2B_TERMINATED) {
+			if (early_repl) {
+				/* the reply route and the logic ran unlocked: is it there? */
+				for (aux_dlg = htable[hash_index].first; aux_dlg;
+					aux_dlg = aux_dlg->next)
+					if (aux_dlg == dlg)
+						break;
+				if (!aux_dlg) {
+					b2b_ev = -1;
+					early_repl = 0;
+				} else if (dlg->state != B2B_EARLY) {
+					/* confirmed meanwhile, by the worker that got the 200:
+					 * its CREATE carries what the logic knows once it has
+					 * seen the 200, and goes out as the only one, as the
+					 * entity is not marked as replicated */
+					b2b_ev = -1;
+					early_repl = 0;
+				}
+			}
+
+			if (b2b_ev == -1) {
+				/* nothing to replicate */
+			} else if (dlg->state != B2B_TERMINATED) {
 				if (b2b_run_cb(dlg, hash_index, etype, B2BCB_TRIGGER_EVENT,
 					b2b_ev, &storage, serialize_backend) != 0) {
 					lock_release(&htable[hash_index].lock);
 					goto done;
 				}
 
-				if (b2be_db_mode == WRITE_THROUGH)
+				if (b2be_db_mode == WRITE_THROUGH && !early_repl)
 					b2be_db_insert(dlg, etype);
 			} else {
 				b2b_ev = -1;
 			}
 		}
+	}
+
+	/* the replication packet is built with the entity still locked, and
+	 * sent once the lock is released */
+	if (lock_taken && b2be_cluster) {
+		if (b2b_ev == B2B_EVENT_UPDATE)
+			repl_pkt = replicate_entity_update_pack(dlg, etype, NULL,
+				B2B_EVENT_UPDATE, &storage, &repl_packet) == 0;
+		else if (b2b_ev == B2B_EVENT_CREATE)
+			repl_pkt = replicate_entity_create_pack(dlg, etype, &storage,
+				&repl_packet) == 0;
 	}
 
 	current_dlg = 0;
@@ -4451,6 +4711,8 @@ b2b_route:
 		if(!aux_dlg)
 		{
 			B2BE_LOCK_RELEASE(htable, hash_index);
+			if (repl_pkt)
+				bin_free_packet(&repl_packet);
 			goto done;
 		}
 
@@ -4461,13 +4723,8 @@ b2b_route:
 		B2BE_LOCK_RELEASE(htable, hash_index);
 	}
 
-	if (b2be_cluster) {
-		if (b2b_ev == B2B_EVENT_UPDATE)
-			replicate_entity_update(dlg, etype, hash_index, NULL,
-				B2B_EVENT_UPDATE, &storage);
-		if (b2b_ev == B2B_EVENT_CREATE)
-			replicate_entity_create(dlg, etype, hash_index, &storage);
-	}
+	if (repl_pkt)
+		replicate_send(&repl_packet);
 
 	if (to_hdr_parsed.param_lst) {
 		/* message was built on the fly from T

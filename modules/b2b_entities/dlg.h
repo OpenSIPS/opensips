@@ -112,6 +112,11 @@ typedef struct b2b_dlg
 	str                  storage;
 	str                  mod_name;
 	str                  ack_sdp;
+	/* replicated early client entity: the CANCEL of the INVITE (same R-URI,
+	 * top Via branch, Call-ID, From, To, CSeq number) and where to send it;
+	 * separate shm allocations, see early.c */
+	str                  early_cancel;
+	str                  early_dst;
 	struct cell*         uac_tran;
 	struct cell*         uas_tran;
 	struct cell*         update_tran;
@@ -121,6 +126,9 @@ typedef struct b2b_dlg
 	unsigned int         last_reply_code;
 	int                  db_flag;
 	int                  replicated;
+	/* an early entity held for the node that owns it: early_cancel and
+	 * early_dst came from there, and no transaction exists here */
+	int                  early_replica;
 	unsigned int         ua_flags;
 	struct ua_sess_t_list *ua_timer_list;
 	struct b2b_tracer   *tracer;
@@ -196,8 +204,11 @@ int b2b_entity_exists(enum b2b_entity_type et, str* b2b_key);
 
 b2b_dlg_t* b2b_search_htable(b2b_table table,
 		unsigned int hash_index, unsigned int local_index);
+b2b_dlg_t* b2b_search_htable_next(b2b_dlg_t* start_dlg, b2b_table table,
+		unsigned int hash_index, unsigned int local_index);
 
 void b2b_tm_cback(struct cell* t, b2b_table htable, struct tmcb_params *ps);
+int b2b_handle_orphan_reply(struct sip_msg *msg);
 
 void print_b2b_entities(void);
 

@@ -271,6 +271,41 @@ Consult the [clusterer - Capabilities](../clusterer/README.md#capabilities-layer
 chapter for more details.
 
 
+A call leg is copied to the other nodes as soon as it starts ringing (the
+first provisional reply is received for an outgoing leg, or sent for an
+incoming one), not only once the call is answered. If the node handling
+the call fails while it rings, the node that takes over can still end or
+answer it:
+
+- For an outgoing leg, the other nodes also keep a ready-made CANCEL for
+its INVITE and the address to send it to. If the call is ended on the
+node that took over, that node sends this CANCEL itself. The replies that
+follow reach that node without a matching transaction: call
+[b2b_handle_orphan_reply()](#b2b_handle_orphan_reply) from the
+*onreply_route* to handle them.
+- For an incoming leg, the other nodes keep what is needed to reply to
+the caller, and the caller's address. If the node that took over answers
+the caller, it sends that reply itself, outside a transaction, so the
+reply is not resent if it gets lost.
+
+A leg that has not started ringing yet is not copied.
+
+
+**Upgrading a cluster.** The ringing legs are copied in a newer format
+of the cluster packets (version 2). Everything else that this module
+replicates (answered calls, their updates and ends, the synchronization
+of a node that starts) is still sent in the original format (version 1),
+and a node with this feature accepts both. The nodes can therefore be
+upgraded one at a time, in any order, and answered calls keep being
+copied in both directions between old and new nodes. A node without this
+feature does not understand the format of the ringing legs: it discards
+those packets (with an INFO message "discarding packet type 1, ver 2"),
+so a call that is still ringing on an upgraded node is not copied to a
+node that is not upgraded yet, and cannot be taken over by it. Upgrade
+every node of the cluster before relying on the takeover of ringing
+calls.
+
+
 *Default value is "0" (clustering disabled)*
 
 
@@ -490,6 +525,58 @@ This function can be used from REQUEST_ROUTE, EVENT_ROUTE.
 ua_session_terminate($var(b2b_key));
 ...
 		
+```
+
+
+#### b2b_handle_orphan_reply()
+
+
+Handles a reply to an INVITE that was sent by another node of the
+cluster (see [cluster_id](#cluster_id-int)). When the node that sent the
+INVITE fails, another node takes over the call, and the replies to that
+INVITE now reach the new node, which has no transaction to match them.
+
+It returns *1* when it handled the reply (the script should then *drop*
+it) and *-1* when the reply is not one for b2b_entities, in which case
+nothing was done. It is safe to call for every reply: a reply that
+matches a transaction on this node is left alone, and without
+*cluster_id* the function always returns *-1*.
+
+
+- If the call leg was copied to this node from the failed node, and the
+reply's Call-ID and From tag match that leg, the reply is handled as if
+it had matched a transaction: provisional and final replies are passed
+to the B2B logic (so a late 200 OK still connects the call), and a final
+error reply is acknowledged with an ACK first. This also holds after
+this node cancelled the leg, for as long as the leg is held: the 487 is
+acknowledged, and a 200 OK that crossed the CANCEL is acknowledged and
+followed by a BYE.
+- The ACK of a 200 OK that was handled this way is sent again when the
+far end repeats the 200 OK because it did not get it.
+- If this node cancelled the INVITE and the leg is already gone, the
+final error reply to that INVITE (usually 487 Request Terminated) is
+acknowledged, provided its Call-ID and From tag match the INVITE.
+- Any other reply is ignored, including a 200 OK for a call that was
+never copied to this node. A reply on its own does not prove that the
+cluster sent the INVITE, and acting on it would let anyone make this
+node send requests to an address of their choice. The far end ends such
+an unacknowledged call by itself after about 32 seconds (RFC 3261,
+section 13.3.1.4).
+
+A handled final reply is still passed on by the core after the
+function returns, as *drop* only stops provisional replies, and it is
+then logged as a reply without a transaction (the message is harmless).
+
+This function can be used from ONREPLY_ROUTE.
+
+
+```opensips title="b2b_handle_orphan_reply usage"
+...
+onreply_route {
+	if (b2b_handle_orphan_reply())
+		drop;
+}
+...
 ```
 
 

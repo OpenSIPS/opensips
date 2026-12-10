@@ -39,7 +39,14 @@
 #include "../clusterer/api.h"
 #include "dlg.h"
 
-#define B2BE_BIN_VERSION 1
+/* The newest format: the early entities (the CANCEL template and the
+ * destination) are replicated, and the entity storage of b2b_logic carries
+ * the state of the entity. Only early entities are sent in it. */
+#define B2BE_BIN_VERSION 2
+/* The format of the nodes without early replication; all the other packets
+ * (confirmed entities, updates, deletes, syncs) are still sent in it, so
+ * that those nodes read them. */
+#define B2BE_BIN_V1 1
 
 #define REPL_ENTITY_CREATE 1
 #define REPL_ENTITY_UPDATE 2
@@ -56,6 +63,14 @@ void replicate_entity_create(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	bin_packet_t *storage);
 void replicate_entity_update(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	str *b2bl_param, int event_type, bin_packet_t *storage);
+/* the two above, for a caller holding the entity's hash lock: the packet is
+ * built under the lock, then sent with replicate_send() once it is released,
+ * so the entity is never used unlocked; -1 when there is nothing to send */
+int replicate_entity_create_pack(b2b_dlg_t *dlg, int etype,
+	bin_packet_t *storage, bin_packet_t *packet);
+int replicate_entity_update_pack(b2b_dlg_t *dlg, int etype, str *b2bl_param,
+	int event_type, bin_packet_t *storage, bin_packet_t *packet);
+void replicate_send(bin_packet_t *packet);
 void replicate_entity_delete(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	bin_packet_t *storage);
 
