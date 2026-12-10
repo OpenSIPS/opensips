@@ -47,6 +47,7 @@ static void fake_con(void)
 	memset(&con, 0, sizeof con);
 	memset(&ncon, 0, sizeof ncon);
 	ncon.kv = (kvStore *)cn_ut_fake_kv();
+	ncon.bucket_name = "unit_tests";   /* kv_bucket: the index's bucket */
 	con.data = &ncon;
 }
 

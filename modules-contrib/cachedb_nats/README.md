@@ -929,6 +929,14 @@ a raw `/` (`nats://svc:pa/ss@h:4222/`) as well as `%2F`.  The group
 and bucket each connection uses are logged once at INFO level.
 
 
+The search index ([cachedb_nats_fts](../cachedb_nats_fts/README.md))
+describes kv_bucket only, so a group on another bucket never uses it,
+even when cachedb_nats_fts is loaded: a query on a field other than the
+primary key is served by one pass over the group's bucket, and an update
+selected by such a field is refused (only primary-key updates are
+accepted), as without cachedb_nats_fts.
+
+
 This parameter may be set more than once to register multiple cache
 group names backed by the same NATS connection.
 

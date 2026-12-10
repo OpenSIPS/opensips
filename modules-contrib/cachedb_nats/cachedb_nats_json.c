@@ -69,6 +69,16 @@ extern int   nats_max_value_size; /* defined in cachedb_nats.c (value-size cap) 
  * snapshot walk) moved to the optional cachedb_nats_fts module;
  * non-PK filters are served through the cdbn_fts binds. */
 
+/* The search index describes kv_bucket only: the watcher and the
+ * rebuilds read that bucket, and the index has no bucket dimension.  A
+ * group whose cachedb_url names another bucket must neither read nor
+ * change it -- its rows would be returned for, overwrite or evict rows
+ * of kv_bucket -- so it works as without cachedb_nats_fts. */
+static inline int ncon_uses_index(const nats_cachedb_con *ncon)
+{
+	return cdbn_fts_on && strcmp(ncon->bucket_name, kv_bucket) == 0;
+}
+
 /* PK fast path: single is_pk=1 EQ filter -> one kvStore_Get, no index.
  * Returns 0 on success (including not-found = empty result), -1 on
  * error.  See the rationale comment at the call site. */
@@ -367,7 +377,8 @@ static int query_index_can_answer(const cdb_filter_t *filter)
  * The search index (cachedb_nats_fts) answers AND lists of string
  * equalities, capped by its fts_max_results; any other filter (ranges,
  * integer values) -- or every non-PK filter when the index is not loaded
- * -- is served by one pass over the bucket (query_scan), uncapped.
+ * or the group's bucket is not kv_bucket -- is served by one pass over
+ * the bucket (query_scan), uncapped.
  *
  * Returns 0 on success (even if zero rows match), -1 on error.
  */
@@ -426,7 +437,7 @@ int nats_cache_query(cachedb_con *con, const cdb_filter_t *filter,
 	    filter->val.is_str && filter->op == CDB_OP_EQ)
 		return query_pk_fast_path(ncon, filter, res);
 
-	if (!cdbn_fts_on || !query_index_can_answer(filter))
+	if (!ncon_uses_index(ncon) || !query_index_can_answer(filter))
 		return query_scan(ncon, filter, res);
 
 	if (cdbn_fts.query_match_keys(filter, &match_keys, &match_count) < 0)
@@ -885,7 +896,7 @@ char *cn_ut_apply_pairs_one_pass(const char *json, int json_len,
  * and index misses build "<fts_json_prefix>" + encoded filter value.
  * Returns a pkg_malloc'd key, or NULL on error (logged). */
 static char *update_resolve_target_key(const cdb_filter_t *row_filter,
-	int *out_key_len)
+	int use_index, int *out_key_len)
 {
 	char *target_key = NULL;
 	int target_key_len = 0;
@@ -893,7 +904,7 @@ static char *update_resolve_target_key(const cdb_filter_t *row_filter,
 	/* Try the index first when the filter is non-PK (via the optional
 	 * cachedb_nats_fts binds); on hit, the stored key was assigned at
 	 * insert time and is already KV-safe. */
-	if (!row_filter->key.is_pk && cdbn_fts_on) {
+	if (!row_filter->key.is_pk && use_index) {
 		char kbuf[512];
 		int r = cdbn_fts.resolve_key(&row_filter->key.name,
 			&row_filter->val.s, kbuf, (int)sizeof(kbuf));
@@ -1127,7 +1138,7 @@ int cn_ut_update_fetch_or_seed(nats_cachedb_con *ncon,
 static int update_apply_and_cas(nats_cachedb_con *ncon,
 	const char *target_key, int target_key_len,
 	const char *json_buf, int old_len,
-	const cdb_dict_t *pairs, uint64_t rev)
+	const cdb_dict_t *pairs, uint64_t rev, int use_index)
 {
 	char *new_json;
 	int new_len = 0;
@@ -1201,7 +1212,7 @@ static int update_apply_and_cas(nats_cachedb_con *ncon,
 			NATS_CDB_STATS_INC(create_doc);
 		/* Targeted index update: remove the key from only the entries it
 		 * was in (from the OLD json_buf), then add it from the NEW JSON. */
-		if (cdbn_fts_on) {
+		if (use_index) {
 			cdbn_fts.remove_fields(target_key, target_key_len,
 				json_buf, old_len);
 			cdbn_fts.add(target_key, target_key_len,
@@ -1252,6 +1263,7 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 	uint64_t rev = 0;
 	int retries, attempt = 0;
 	int rc;
+	int use_index;
 
 	if (!con || !row_filter || !pairs) {
 		LM_ERR("null parameter\n");
@@ -1294,14 +1306,24 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 	}
 
 	/* When the search index is absent (cachedb_nats_fts not
-	 * loaded) we reject non-PK
+	 * loaded, or a group on a bucket other than kv_bucket, which the
+	 * index does not describe) we reject non-PK
 	 * updates outright -- there's no way to resolve the document
 	 * without scanning the whole bucket. */
-	if (!row_filter->key.is_pk && !cdbn_fts_on) {
-		LM_ERR("update: non-PK filter rejected -- the search index "
-			"module (cachedb_nats_fts) is not loaded (filter "
-			"field '%.*s'); only is_pk=1 filters are accepted\n",
-			row_filter->key.name.len, row_filter->key.name.s);
+	use_index = ncon_uses_index(ncon);
+	if (!row_filter->key.is_pk && !use_index) {
+		if (cdbn_fts_on)
+			LM_ERR("update: non-PK filter rejected -- the search "
+				"index covers kv_bucket '%s' only, not bucket '%s' "
+				"(filter field '%.*s'); only is_pk=1 filters are "
+				"accepted\n", kv_bucket, ncon->bucket_name,
+				row_filter->key.name.len, row_filter->key.name.s);
+		else
+			LM_ERR("update: non-PK filter rejected -- the search "
+				"index module (cachedb_nats_fts) is not loaded "
+				"(filter field '%.*s'); only is_pk=1 filters are "
+				"accepted\n",
+				row_filter->key.name.len, row_filter->key.name.s);
 		return -1;
 	}
 
@@ -1319,7 +1341,8 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 		return -1;
 	}
 
-	target_key = update_resolve_target_key(row_filter, &target_key_len);
+	target_key = update_resolve_target_key(row_filter, use_index,
+		&target_key_len);
 	if (!target_key)
 		return -1;
 
@@ -1343,7 +1366,7 @@ int nats_cache_update(cachedb_con *con, const cdb_filter_t *row_filter,
 		}
 
 		rc = update_apply_and_cas(ncon, target_key, target_key_len,
-			json_buf, json_len, pairs, rev);
+			json_buf, json_len, pairs, rev, use_index);
 		pkg_free(json_buf);
 		json_buf = NULL;
 		if (rc == 0) {
