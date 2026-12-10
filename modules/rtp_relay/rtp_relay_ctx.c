@@ -2329,8 +2329,9 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 	tmp->ctx->ref--;
 	if (tmp->ctx->ref == 0) {
 		RTP_RELAY_CTX_UNLOCK(tmp->ctx);
-		rtp_relay_ctx_free(tmp->ctx);
+		/* the session is released through its context: free it first */
 		rtp_relay_ctx_free_sess(tmp->ctx, tmp->sess);
+		rtp_relay_ctx_free(tmp->ctx);
 		tmp->ctx = NULL;
 	} else {
 		if (success) {
@@ -2806,18 +2807,36 @@ static int rtp_relay_push_flags(struct rtp_relay_sess *sess, cJSON *flags)
 		rtp_relay_push_flags_type(sess, RTP_RELAY_CALLEE, "callee", flags);
 }
 
+/* refuse bad flags before they are written to any leg */
+static int rtp_relay_check_flags(cJSON *flags)
+{
+	cJSON *o;
+
+	o = cJSON_GetObjectItem(flags, "caller");
+	if (o && !(o->type & cJSON_Object)) {
+		LM_ERR("caller not an object\n");
+		return -1;
+	}
+	o = cJSON_GetObjectItem(flags, "callee");
+	if (o && !(o->type & cJSON_Object)) {
+		LM_ERR("callee not an object\n");
+		return -1;
+	}
+	return 0;
+}
+
 mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 								struct mi_handler *async_hdl)
 {
 	mi_response_t *resp;
 	struct rtp_relay *relay = NULL;
-	struct rtp_relay_ctx *ctx;
+	struct rtp_relay_ctx *ctx = NULL;
 	str *node, flags, callid, tmp;
 	struct rtp_relay_tmp *ctmp = NULL;
 	struct rtp_async_param *p;
 	struct list_head *it;
 	cJSON *jflags = NULL;
-	int set, ret;
+	int set, ret = 0;
 
 	resp = rtp_relay_update_need_dlg();
 	if (resp)
@@ -2842,6 +2861,10 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 			pkg_free(tmp.s);
 			if (!jflags)
 				return init_mi_param_error();
+			if (rtp_relay_check_flags(jflags) < 0) {
+				cJSON_Delete(jflags);
+				return init_mi_param_error();
+			}
 			break;
 	}
 
@@ -2878,10 +2901,19 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 	}
 
 	ctmp = rtp_relay_new_tmp(ctx, set, node);
+	if (ctmp) {
+		/* update relay, if needed */
+		if (relay)
+			ctmp->sess->relay = relay;
+		/* the legs are shared with the established session, so the
+		 * flags are written under its lock */
+		if (jflags)
+			ret = rtp_relay_push_flags(ctmp->sess, jflags);
+	}
 	RTP_RELAY_CTX_UNLOCK(ctx);
 	lock_stop_read(rtp_relay_contexts_lock);
+	cJSON_Delete(jflags);
 	if (!ctmp) {
-		cJSON_Delete(jflags);
 		shm_free(p);
 		return 0;
 	}
@@ -2890,17 +2922,10 @@ mi_response_t *mi_rtp_relay_update_callid(const mi_params_t *params,
 	list_add(&ctmp->list, &p->contexts);
 	p->no = 1;
 
-	/* update relay, if needed */
-	if (relay)
-		ctmp->sess->relay = relay;
-	if (jflags) {
-		ret = rtp_relay_push_flags(ctmp->sess, jflags);
-		cJSON_Delete(jflags);
-		if (ret < 0) {
-			rtp_relay_release_tmp(ctmp, 0);
-			shm_free(p);
-			return init_mi_param_error();
-		}
+	if (ret < 0) {
+		rtp_relay_release_tmp(ctmp, 0);
+		shm_free(p);
+		return 0;
 	}
 
 	return rtp_relay_update_async(p);
