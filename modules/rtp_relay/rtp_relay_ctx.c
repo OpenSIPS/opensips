@@ -623,6 +623,8 @@ struct rtp_relay_b2b_reply {
 	struct rtp_relay_ctx *ctx;
 	struct rtp_relay_sess *sess;
 	int type;
+	/* the request was sent on the session the call had established */
+	int established;
 };
 
 static void rtp_relay_b2b_reply_free(void *param)
@@ -634,6 +636,18 @@ static void rtp_relay_b2b_reply_free(void *param)
 static void rtp_relay_b2b_tm_reply(struct cell* t, int type, struct tmcb_params *p)
 {
 	struct rtp_relay_b2b_reply *rpl = (*p->param);
+
+	if ((p->rpl == FAKED_REPLY || p->rpl->REPLY_STATUS >= 300) &&
+			rpl->established && rpl->sess == rpl->ctx->established) {
+		/* a refused re-INVITE (e.g. 488, 408, 481) does not end the
+		 * call: it goes on with the media it had, so the session
+		 * must stay to be deleted when the call ends. Only forget
+		 * what the re-INVITE's offer started */
+		LM_DBG("negative reply on the established session\n");
+		rtp_sess_reset_late(rpl->sess);
+		rtp_sess_reset_ongoing(rpl->sess);
+		return;
+	}
 	handle_rtp_relay_ctx_leg_reply(rpl->ctx, p->rpl, NULL, rpl->sess, rpl->type);
 }
 
@@ -738,6 +752,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 	param->ctx = ctx;
 	param->sess = sess;
 	param->type = RTP_RELAY_PEER(ltype);
+	param->established = (sess == ctx->established);
 	if (rtp_relay_tmb.register_tmcb(p->req, t, TMCB_LOCAL_RESPONSE_OUT|TMCB_LOCAL_COMPLETED,
 				rtp_relay_b2b_tm_reply, param, rtp_relay_b2b_reply_free)!=1) {
 		RTP_RELAY_CTX_UNREF(ctx);
@@ -1843,16 +1858,6 @@ static int handle_rtp_relay_ctx_leg_reply(struct rtp_relay_ctx *ctx,
 	memset(&info, 0, sizeof info);
 	info.msg = rpl;
 	if (rpl == FAKED_REPLY || rpl->REPLY_STATUS >= 300) {
-		if (sess == ctx->established) {
-			/* a refused re-INVITE (e.g. 488, 408, 481) does not end the
-			 * call: it goes on with the media it had, so the session
-			 * must stay to be deleted when the call ends. Only forget
-			 * what the re-INVITE's offer started */
-			LM_DBG("negative reply on the established session\n");
-			rtp_sess_reset_late(sess);
-			rtp_sess_reset_ongoing(sess);
-			return 2;
-		}
 		if (!rtp_sess_late(sess)) {
 			if (rpl == FAKED_REPLY)
 				info.msg = req;
