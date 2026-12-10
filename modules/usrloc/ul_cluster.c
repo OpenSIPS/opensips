@@ -249,6 +249,8 @@ void bin_push_contact(bin_packet_t *packet, urecord_t *r, ucontact_t *c,
 
 	bin_push_int(packet, c->reg_id);
 
+	bin_push_int(packet, ct_match_use_instance(match));
+
 	bin_push_ctmatch(packet, match);
 }
 
@@ -521,6 +523,18 @@ out_err:
 	return -1;
 }
 
+/* the sender matched by +sip.instance and reg-id (RFC 5626): match the same way */
+static void ctmatch_sender_instance(struct ct_match *cmatch,
+                                    ucontact_info_t *ci, int sender_instance)
+{
+	if (!sender_instance || !ci->instance.s || !ci->instance.len)
+		return;
+
+	cmatch->instance = ci->instance;
+	cmatch->reg_id = ci->reg_id;
+	cmatch->instance_mode = CT_INSTANCE_ON;
+}
+
 static int receive_ucontact_insert(bin_packet_t *packet)
 {
 	static ucontact_info_t ci;
@@ -533,6 +547,7 @@ static int receive_ucontact_insert(bin_packet_t *packet)
 	unsigned short _, clabel;
 	unsigned int rlabel;
 	struct ct_match cmatch = {.mode = CT_MATCH_NONE};
+	int sender_instance = 0;
 	short pkg_ver = get_bin_pkg_version(packet);
 
 	memset(&ci, 0, sizeof ci);
@@ -602,13 +617,17 @@ static int receive_ucontact_insert(bin_packet_t *packet)
 	bin_pop_str(packet, &kv_str);
 	ci.packed_kv_storage = &kv_str;
 
-	if (pkg_ver >= UL_BIN_V6)
+	if (pkg_ver >= UL_BIN_V6) {
 		bin_pop_int(packet, (int *)&ci.reg_id);
+		bin_pop_int(packet, &sender_instance);
+	}
 
 	if (pkg_ver <= UL_BIN_V2)
 		cmatch = (struct ct_match){.mode = CT_MATCH_CONTACT_CALLID};
 	else
 		bin_pop_ctmatch(packet, &cmatch);
+
+	ctmatch_sender_instance(&cmatch, &ci, sender_instance);
 
 	if (skip_replicated_db_ops)
 		ci.flags |= FL_MEM;
@@ -783,6 +802,8 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	else
 		bin_pop_ctmatch(packet, &cmatch);
 
+	ctmatch_sender_instance(&cmatch, &ci, sender_instance);
+
 	lock_udomain(domain, &aor);
 
 	/* failure in retrieving a urecord may be ok, because packet order in UDP
@@ -813,18 +834,8 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	} else {
 		rc = get_ucontact(record, &contact_str, &callid, ci.cseq + 1, &cmatch,
 			&contact);
-		if (rc == 1 && sender_instance && ci.instance.s && ci.instance.len) {
-			/* the sender matched this contact by +sip.instance and
-			 * reg-id (RFC 5626) and changed its URI: find it the same way and
-			 * take the new URI */
-			cmatch.instance = ci.instance;
-			cmatch.reg_id = ci.reg_id;
-			cmatch.instance_mode = CT_INSTANCE_ON;
-			rc = get_ucontact(record, &contact_str, &callid, ci.cseq + 1,
-				&cmatch, &contact);
-			if (rc == 0)
-				ci.c = &contact_str;
-		}
+		if (rc == 0 && cmatch.instance.len)
+			ci.c = &contact_str; /* matched by instance: take the new URI */
 		if (rc == 1) {
 			LM_INFO("contact '%.*s' not found, inserting new (ci: '%.*s')\n",
 				contact_str.len, contact_str.s, callid.len, callid.s);
