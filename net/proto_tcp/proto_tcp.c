@@ -56,7 +56,7 @@ static int proto_tcp_init(struct proto_info *pi);
 static int proto_tcp_init_listener(struct socket_info *si);
 static int proto_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 inline static int _tcp_write_on_socket(struct tcp_connection *c, int fd,
 		char *buf, int len);
 
@@ -341,7 +341,7 @@ inline static int _tcp_write_on_socket(struct tcp_connection *c, int fd,
 static int proto_tcp_send(const struct socket_info* send_sock,
 									char* buf, unsigned int len,
 									const union sockaddr_union* to, unsigned int id,
-									struct sip_msg *msg)
+									const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -360,7 +360,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 		port=su_getport(to);
 		fd = -1;
 		n = tcp_conn_get(id, &ip, port, PROTO_TCP, NULL,
-				msg ? &msg->rcv : NULL, &c, send_sock);
+				ri, &c, send_sock);
 	}else if (id){
 		fd = -1;
 		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
@@ -396,7 +396,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
-			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+			save_stream_proxy_protocol_origin(c, ri);
 
 			/* attach the write buffer to it */
 			if (tcp_async_add_chunk(c, buf, len, 1) < 0) {
@@ -434,7 +434,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
-			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+			save_stream_proxy_protocol_origin(c, ri);
 
 			if ( TRACE_ON( c->flags ) &&
 					check_trace_route( trace_filter_route_ref, c) ) {

@@ -63,16 +63,16 @@ static int hep_tcp_or_tls_read_req(struct tcp_connection* con, int* bytes_read,
 static int hep_udp_read_req(const struct socket_info* si, int* bytes_read);
 static int hep_udp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_tcp_or_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, unsigned int is_tls, struct sip_msg *msg);
+		unsigned int id, unsigned int is_tls, const struct receive_info *ri);
 static int hep_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_receive_msg(char *buf, int len, struct receive_info *ri,
 		void *data, int data_len);
 static void update_recv_info(struct receive_info* ri, struct hep_desc* h);
@@ -379,7 +379,7 @@ static int proto_hep_bind_udp_listener(struct socket_info* si)
 
 static int hep_udp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	int n, tolen;
 
@@ -402,21 +402,21 @@ again:
 
 static int hep_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
-	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 0, msg);
+	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 0, ri);
 }
 
 static int hep_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
-	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 1, msg);
+	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 1, ri);
 }
 
 static int hep_tcp_or_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, unsigned int is_tls, struct sip_msg *msg)
+		unsigned int id, unsigned int is_tls, const struct receive_info *ri)
 {
 	struct tcp_connection* c;
 	int port = 0;
