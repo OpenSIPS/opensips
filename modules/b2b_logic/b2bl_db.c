@@ -129,17 +129,13 @@ static inline str *get_b2bl_map_key(str *tuple_key)
 	return &key;
 }
 
-void b2bl_db_delete(b2bl_tuple_t* tuple)
+static void b2bl_db_delete_key(str *key)
 {
 	str *cdb_key;
 
-	if(!tuple || !tuple->key || b2bl_db_mode==NO_DB ||
-		(b2bl_db_mode==WRITE_BACK && tuple->db_flag==INSERTDB_FLAG))
-		return;
+	LM_DBG("Delete key = %.*s\n", key->len, key->s);
 
-	LM_DBG("Delete key = %.*s\n", tuple->key->len, tuple->key->s);
-
-	qvals[0].val.str_val = *tuple->key;
+	qvals[0].val.str_val = *key;
 
 	if (db_url.s) {
 		if(b2bl_dbf.use_table(b2bl_db, &b2bl_dbtable)< 0)
@@ -151,7 +147,7 @@ void b2bl_db_delete(b2bl_tuple_t* tuple)
 		if(b2bl_dbf.delete(b2bl_db, qcols, 0, qvals, 1) < 0)
 		{
 			LM_ERR("Failed to delete from database table [%.*s]\n",
-					tuple->key->len, tuple->key->s);
+					key->len, key->s);
 		}
 	} else {
 		cdb_key = get_b2bl_map_key(&qvals[0].val.str_val);
@@ -164,6 +160,61 @@ void b2bl_db_delete(b2bl_tuple_t* tuple)
 			LM_ERR("Failed to delete from cachedb\n");
 
 		pkg_free(cdb_key->s);
+	}
+}
+
+void b2bl_db_delete(b2bl_tuple_t* tuple)
+{
+	if(!tuple || !tuple->key || b2bl_db_mode==NO_DB ||
+		(b2bl_db_mode==WRITE_BACK && tuple->db_flag==INSERTDB_FLAG))
+		return;
+
+	b2bl_db_delete_key(tuple->key);
+}
+
+/* records that cannot be restored: they are removed from the store once the
+ * restore is over (not while the rows are being read), so that they are not
+ * reported again at every start */
+struct bad_rec {
+	struct bad_rec *next;
+	str key;
+};
+static struct bad_rec *bad_recs;
+
+static void bad_rec_add(str *key)
+{
+	struct bad_rec *r;
+
+	if (!key->s || !key->len)
+		return;
+
+	r = pkg_malloc(sizeof *r + key->len);
+	if (!r) {
+		LM_ERR("no more pkg memory, record [%.*s] is left in the store\n",
+			key->len, key->s);
+		return;
+	}
+	r->key.s = (char *)(r + 1);
+	r->key.len = key->len;
+	memcpy(r->key.s, key->s, key->len);
+	r->next = bad_recs;
+	bad_recs = r;
+}
+
+static void bad_rec_flush(int remove)
+{
+	struct bad_rec *r;
+
+	while (bad_recs) {
+		r = bad_recs;
+		bad_recs = r->next;
+		if (remove) {
+			if (db_url.s && b2bl_dbf.use_table(b2bl_db, &b2bl_dbtable) < 0)
+				LM_ERR("sql use table failed\n");
+			else
+				b2bl_db_delete_key(&r->key);
+		}
+		pkg_free(r);
 	}
 }
 
@@ -305,11 +356,17 @@ void b2b_logic_dump(int no_lock)
 							qvals[j].nul = 0;
 					}
 
-					if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs))
-						LM_ERR("cachedb set failed\n");
+					j = b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs);
 
 					pkg_free(cdb_key->s);
 					cdb_free_entries(&cdb_pairs, NULL);
+
+					if (j) {
+						/* keep the flag: the next dump must insert the full
+						 * record again, an update would store a partial one */
+						LM_ERR("cachedb set failed\n");
+						goto next;
+					}
 				} else {
 					n_insert_cols = DB_COLS_NO;
 
@@ -363,6 +420,10 @@ next:
 	}
 }
 
+/* returns 0 on success, -1 if the record is malformed (it is skipped and
+ * removed), -2 if it could not be restored for lack of memory (the restore
+ * stops) and -3 if it is valid but does not fit the hash table (it is skipped
+ * and kept in the store) */
 static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 {
 	b2bl_tuple_t* shm_tuple= NULL;
@@ -374,11 +435,26 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 	str* client_id = NULL;
 	unsigned int logic_restored = 0;
 	struct b2b_params init_params;
+	int confirmed = 0;
+	int rc;
 
 	LM_DBG("Add tuple key [%.*s]\n", tuple->key->len, tuple->key->s);
-	if(b2bl_parse_key(tuple->key, &hash_index, &local_index)< 0)
+	rc = b2bl_parse_key(tuple->key, &hash_index, &local_index);
+	if(rc == -2)
 	{
-		LM_ERR("Wrong formatted b2b logic key\n");
+		int need = 1;
+
+		while((1UL << need) <= hash_index)
+			need++;
+		LM_ERR("stored call [%.*s] needs hash_size >= %d (the table "
+			"has %u entries); kept in the store, not restored\n",
+			tuple->key->len, tuple->key->s, need, b2bl_hsize);
+		return -3;
+	}
+	if(rc < 0)
+	{
+		LM_ERR("Wrong formatted b2b logic key [%.*s]\n",
+			tuple->key->len, tuple->key->s);
 		return -1;
 	}
 
@@ -394,11 +470,16 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 	if(shm_tuple == NULL)
 	{
 		LM_ERR("Failed to insert new tuple\n");
-		return -1;
+		return -2;
 	}
 	shm_tuple->lifetime = tuple->lifetime;
 	B2BL_LOCK_RELEASE(hash_index);
 	shm_tuple->state= tuple->state;
+
+	/* the entity state is not stored: the legs of a tuple that is not
+	 * in the middle of a bridge are established dialogs */
+	if (!IS_BRIDGING_STATE(tuple->state) && tuple->state != B2B_CANCEL_STATE)
+		confirmed = 1;
 
 	/* add entities */
 	for(i=0; i< MAX_BRIDGE_ENT; i++)
@@ -435,6 +516,9 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 			goto error;
 		}
 		
+		if (confirmed)
+			entity->state = B2BL_ENT_CONFIRMED;
+
 		shm_tuple->bridge_entities[i]= entity;
 
 		/* put the pointer in clients or servers array */
@@ -479,12 +563,18 @@ static int b2bl_add_tuple(b2bl_tuple_t* tuple)
 
 	return 0;
 error:
-	shm_free(shm_tuple);
-	return -1;
+	/* the tuple is in the hash table: unlink it with everything it holds,
+	 * the entities of b2b_entities are left to their own lifetime */
+	B2BL_LOCK_GET(hash_index);
+	b2bl_delete(shm_tuple, hash_index, 0, 0);
+	B2BL_LOCK_RELEASE(hash_index);
+	return -2;
 }
 
+/* same return values as b2bl_add_tuple() */
 static int load_tuple(int_str_t *vals)
 {
+	int rc;
 	int _time;
 	b2bl_tuple_t tuple;
 	str b2bl_key;
@@ -539,17 +629,20 @@ static int load_tuple(int_str_t *vals)
 		bridge_entities[2].key = vals[20].s;
 	}
 
+	if (!bridge_entities[0].to_uri.len || !bridge_entities[1].to_uri.len) {
+		LM_ERR("record [%.*s] has no entities\n", b2bl_key.len, b2bl_key.s);
+		return -1;
+	}
+
 	tuple.bridge_entities[0] = &bridge_entities[0];
 	tuple.bridge_entities[1] = &bridge_entities[1];
 	tuple.bridge_entities[2] = &bridge_entities[2];
 
-	if(b2bl_add_tuple(&tuple) < 0)
-	{
+	rc = b2bl_add_tuple(&tuple);
+	if(rc < 0 && rc != -3)
 		LM_ERR("Failed to add new tuple\n");
-		return -1;
-	}
 
-	return 0;
+	return rc;
 }
 
 int b2b_logic_restore_db(void)
@@ -560,6 +653,7 @@ int b2b_logic_restore_db(void)
 	db_row_t *rows = NULL;
 	db_val_t *row_vals= NULL;
 	int_str_t vals[DB_COLS_NO];
+	int rc;
 
 	if(b2bl_db == NULL)
 	{
@@ -658,8 +752,17 @@ int b2b_logic_restore_db(void)
 				vals[20].s.s = NULL;
 			}
 
-			if (load_tuple(vals) < 0)
+			rc = load_tuple(vals);
+			if (rc == -2) {
+				LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+					vals[0].s.len, vals[0].s.s);
 				goto error;
+			} else if (rc == -1) {
+				LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
+					"be removed from the database\n",
+					vals[0].s.len, vals[0].s.s);
+				bad_rec_add(&vals[0].s);
+			}
 		}
 		/* any more data to be fetched ?*/
 		if (DB_CAPABILITY(b2bl_dbf, DB_CAP_FETCH)) {
@@ -676,16 +779,21 @@ int b2b_logic_restore_db(void)
 	}while (nr_rows>0);
 
 	b2bl_dbf.free_result(b2bl_db, result);
+	bad_rec_flush(1);
 	LM_DBG("Finished\n");
 
 	return 0;
 error:
 	if(result)
 		b2bl_dbf.free_result(b2bl_db, result);
+	bad_rec_flush(0);
 	return -1;
 }
 
-static int get_val_from_dict(int idx, int is_str, cdb_dict_t *dict,
+/* a field that is absent, or of an unexpected type, is left NULL/0, like
+ * the SQL restore does: a record is only unusable if it has no key or no
+ * legs, which load_tuple() checks */
+static void get_val_from_dict(int idx, int is_str, cdb_dict_t *dict,
 	int_str_t *vals)
 {
 	cdb_key_t key;
@@ -696,29 +804,23 @@ static int get_val_from_dict(int idx, int is_str, cdb_dict_t *dict,
 
 	pair = cdb_dict_fetch(&key, dict);
 	if (!pair) {
-		LM_ERR("Field '%.*s' not found\n", key.name.len, key.name.s);
-		return -1;
+		LM_DBG("Field '%.*s' not found\n", key.name.len, key.name.s);
+		return;
 	}
 
 	if (is_str) {
-		if (pair->val.type == CDB_STR) {
+		if (pair->val.type == CDB_STR)
 			vals[idx].s = pair->val.val.st;
-		} else if (pair->val.type != CDB_NULL) {
-			LM_ERR("Unexpected type [%d] for field '%.*s'\n",
+		else if (pair->val.type != CDB_NULL)
+			LM_WARN("Unexpected type [%d] for field '%.*s', ignoring it\n",
 				pair->val.type, key.name.len, key.name.s);
-			return -1;
-		}
 	} else {
-		if (pair->val.type == CDB_INT32) {
+		if (pair->val.type == CDB_INT32)
 			vals[idx].i = pair->val.val.i32;
-		} else if (pair->val.type != CDB_NULL) {
-			LM_ERR("Unexpected type [%d] for field '%.*s'\n",
+		else if (pair->val.type != CDB_NULL)
+			LM_WARN("Unexpected type [%d] for field '%.*s', ignoring it\n",
 				pair->val.type, key.name.len, key.name.s);
-			return -1;
-		}
 	}
-
-	return 0;
 }
 
 int b2b_logic_restore_cdb(void)
@@ -728,6 +830,8 @@ int b2b_logic_restore_cdb(void)
 	struct list_head *_;
 	cdb_pair_t *pair;
 	int_str_t vals[DB_COLS_NO];
+	int rc;
+	str tkey;
 
 	if (b2bl_cdbf.map_get(b2bl_cdb, NULL, &res) != 0)
 		LM_ERR("Failed to retrieve map keys\n");
@@ -744,38 +848,55 @@ int b2b_logic_restore_cdb(void)
 
 		memset(vals, 0, sizeof vals);
 
-		get_val_from_dict(0, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(1, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(2, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(3, 0, &pair->val.val.dict, vals);
+#define GET_VAL(_idx, _is_str) \
+		get_val_from_dict(_idx, _is_str, &pair->val.val.dict, vals)
 
-		get_val_from_dict(4, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(5, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(6, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(7, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(8, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(9, 1, &pair->val.val.dict, vals);
+		GET_VAL(0, 1);
+		GET_VAL(1, 1);
+		GET_VAL(2, 0);
+		GET_VAL(3, 0);
 
-		get_val_from_dict(10, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(11, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(12, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(13, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(14, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(15, 1, &pair->val.val.dict, vals);
+		GET_VAL(4, 0);
+		GET_VAL(5, 1);
+		GET_VAL(6, 1);
+		GET_VAL(7, 1);
+		GET_VAL(8, 1);
+		GET_VAL(9, 1);
 
-		get_val_from_dict(16, 0, &pair->val.val.dict, vals);
-		get_val_from_dict(17, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(18, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(19, 1, &pair->val.val.dict, vals);
-		get_val_from_dict(20, 1, &pair->val.val.dict, vals);
+		GET_VAL(10, 0);
+		GET_VAL(11, 1);
+		GET_VAL(12, 1);
+		GET_VAL(13, 1);
+		GET_VAL(14, 1);
+		GET_VAL(15, 1);
 
-		if (load_tuple(vals) < 0) {
+		GET_VAL(16, 0);
+		GET_VAL(17, 1);
+		GET_VAL(18, 1);
+		GET_VAL(19, 1);
+		GET_VAL(20, 1);
+#undef GET_VAL
+
+		rc = load_tuple(vals);
+		if (rc == -2) {
+			LM_ERR("out of memory, stopping the restore at record [%.*s]\n",
+				pair->key.name.len, pair->key.name.s);
 			cdb_free_rows(&res);
+			bad_rec_flush(0);
 			return -1;
+		} else if (rc == -1) {
+			LM_ERR("skipping malformed b2b_logic record [%.*s], it will "
+				"be removed from the store\n",
+				pair->key.name.len, pair->key.name.s);
+			/* the map key is [prefix][tuple key] */
+			tkey.s = pair->key.name.s + cdb_key_prefix.len;
+			tkey.len = pair->key.name.len - cdb_key_prefix.len;
+			bad_rec_add(&tkey);
 		}
 	}
 
 	cdb_free_rows(&res);
+	bad_rec_flush(1);
 
 	return 0;
 }
@@ -791,7 +912,7 @@ int b2b_logic_restore(void)
 void b2bl_db_insert(b2bl_tuple_t* tuple)
 {
 	int ci;
-	int i, j;
+	int i, j, failed = 0;
 	cdb_dict_t cdb_pairs;
 	str *cdb_key;
 
@@ -844,8 +965,10 @@ void b2bl_db_insert(b2bl_tuple_t* tuple)
 				qvals[j].nul = 0;
 		}
 
-		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0)
+		if (b2bl_cdbf.map_set(b2bl_cdb, cdb_key, NULL, &cdb_pairs) != 0) {
 			LM_ERR("cachedb set failed\n");
+			failed = 1;
+		}
 
 		pkg_free(cdb_key->s);
 		cdb_free_entries(&cdb_pairs, NULL);
@@ -858,9 +981,16 @@ void b2bl_db_insert(b2bl_tuple_t* tuple)
 
 		if(b2bl_dbf.insert(b2bl_db, qcols, qvals, ci)< 0)
 		{
+			/* the flag is cleared all the same: retrying the insert of a
+			 * row that is already there would never update it */
 			LM_ERR("Sql insert failed\n");
 		}
 	}
+
+	/* cachedb: until the full record is stored, a later change must insert
+	 * it again, as an update would write a partial record */
+	if (!failed)
+		tuple->db_flag = NO_UPDATEDB_FLAG;
 }
 
 void b2bl_db_update(b2bl_tuple_t* tuple)
@@ -872,6 +1002,15 @@ void b2bl_db_update(b2bl_tuple_t* tuple)
 
 	if(!tuple->key) {
 		LM_ERR("No key found\n");
+		return;
+	}
+
+	/* never stored yet (e.g. a tuple started by trigger_scenario, whose
+	 * first write is the update of its first reply): write all the fields
+	 * once both legs exist, a partial record cannot be loaded back */
+	if (tuple->db_flag == INSERTDB_FLAG) {
+		if (tuple->bridge_entities[0] && tuple->bridge_entities[1])
+			b2bl_db_insert(tuple);
 		return;
 	}
 	LM_DBG("key= %.*s\n", tuple->key->len, tuple->key->s);
