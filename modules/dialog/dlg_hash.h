@@ -132,6 +132,7 @@ struct dlg_leg {
 #define TOPOH_DID_IN_USER (1 << 4)
 #define TOPOH_KEEP_ADV_A  (1 << 5)
 #define TOPOH_KEEP_ADV_B  (1 << 6)
+#define TOPOH_OPTIONS_NO_STATE (1 << 7)
 
 struct dlg_cell
 {

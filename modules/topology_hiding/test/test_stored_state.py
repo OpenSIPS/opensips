@@ -128,7 +128,7 @@ route {
 		sl_send_reply(404, "Not here");
 		exit;
 	}
-	topology_hiding();
+	topology_hiding(%(thflags)s);
 	if (!t_relay())
 		sl_reply_error();
 }
@@ -150,11 +150,12 @@ REDIS_URL = 'redis:th://127.0.0.1:%d/' % REDIS_PORT
 
 
 class Proxy:
-    def __init__(self, name, params, must_start=True):
+    def __init__(self, name, params, must_start=True, thflags=''):
         self.log = os.path.join(work, name + '.log')
         cfg = os.path.join(work, name + '.cfg')
         with open(cfg, 'w') as f:
-            f.write(CFG % {'port': BASE, 'mpath': MPATH, 'params': params})
+            f.write(CFG % {'port': BASE, 'mpath': MPATH, 'params': params,
+                           'thflags': '"%s"' % thflags if thflags else ''})
         self.p = subprocess.Popen([OPENSIPS, '-F', '-f', cfg, '-w', work],
                                   stdout=subprocess.DEVNULL,
                                   stderr=open(self.log, 'w'))
@@ -569,14 +570,14 @@ def scen_rejected():
 
 
 def scen_options():
-    print('== OPTIONS with and without th_state_options')
+    print('== OPTIONS with and without the O flag')
     bare = 'sip:127.0.0.1:%d' % BASE
-    for enc, opt in (('S', None), ('S', 0), ('C', 0)):
+    for enc, opt in (('S', None), ('S', 'O'), ('C', 'O')):
         rcli('FLUSHALL')
-        extra = [] if opt is None else [('th_state_options', opt)]
-        tag = '%s%s' % (enc, '' if opt is None else ',th_state_options=0')
+        tag = '%s%s' % (enc, '' if opt is None else ',O')
         px = Proxy('opt_%s_%s' % (enc, opt),
-                   th_params(enc, REDIS_URL if enc == 'S' else None, extra))
+                   th_params(enc, REDIS_URL if enc == 'S' else None),
+                   thflags=opt or '')
         sub, ntf = new_pair()
         try:
             d = Dialog(sub, 'sip:%s@127.0.0.1:%d' % (ntf.name, ntf.port))
@@ -599,6 +600,15 @@ def scen_options():
                       rpl.contact_uri() == bare and not th_keys(),
                       '%s %s %s' % (req.contact_uri(), rpl.contact_uri(),
                                     th_keys()))
+            if opt is not None and enc == 'S':
+                d = Dialog(sub, 'sip:%s@127.0.0.1:%d' % (ntf.name, ntf.port))
+                req, rpl = transact(d, ntf, 'MESSAGE',
+                                    peer_tag=uuid.uuid4().hex[:10])
+                check('[%s] a MESSAGE through the same call is still stored'
+                      % tag, req is not None and rpl is not None and
+                      KEY_RE.match(req.thinfo() or '') and
+                      KEY_RE.match(rpl.thinfo() or ''),
+                      '%s %s' % (req and req.thinfo(), rpl and rpl.thinfo()))
             check('[%s] proxy logged no ERROR' % tag, not px.lines('ERROR:'),
                   px.lines('ERROR:')[:3])
         finally:
