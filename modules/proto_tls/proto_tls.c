@@ -120,7 +120,7 @@ static int proto_tls_init(struct proto_info *pi);
 static int proto_tls_init_listener(struct socket_info *si);
 static int proto_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static void tls_report(int type, unsigned long long conn_id, int conn_flags,
 		void *extra);
 static mi_response_t *tls_trace_mi(const mi_params_t *params,
@@ -599,7 +599,7 @@ static void tls_report(int type, unsigned long long conn_id, int conn_flags,
 
 static int proto_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tls_domain *dom;
@@ -615,7 +615,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 			NULL : tls_mgm_api.find_client_domain( &ip, port);
 		fd = -1;
 		n = tcp_conn_get(id, &ip, port, PROTO_TLS, dom,
-				msg ? &msg->rcv : NULL, &c, send_sock);
+				ri, &c, send_sock);
 		if (dom)
 			tls_mgm_api.release_domain(dom);
 	}else if (id){
@@ -652,7 +652,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("async TCP connect failed\n");
 				return -1;
 			}
-			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+			save_stream_proxy_protocol_origin(c, ri);
 			rlen = len;
 			if (tls_async_queue_proxy_header(c) < 0) {
 				rlen = -1;
@@ -673,7 +673,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("connect failed\n");
 				return -1;
 			}
-			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
+			save_stream_proxy_protocol_origin(c, ri);
 		}
 
 		goto send_it;

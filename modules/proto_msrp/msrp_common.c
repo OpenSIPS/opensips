@@ -585,7 +585,7 @@ error:
 int proto_msrp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len,
 		const union sockaddr_union* to, unsigned int id,
-		struct sip_msg *msg)
+		const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
