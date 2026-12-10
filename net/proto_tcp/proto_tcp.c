@@ -396,11 +396,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
-			if (save_stream_proxy_protocol_origin(c,
-					msg ? &msg->rcv : NULL) < 0) {
-				tcp_conn_destroy(c);
-				return -1;
-			}
+			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
 
 			/* attach the write buffer to it */
 			if (tcp_async_add_chunk(c, buf, len, 1) < 0) {
@@ -438,11 +434,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
-			if (save_stream_proxy_protocol_origin(c,
-					msg ? &msg->rcv : NULL) < 0) {
-				tcp_conn_destroy(c);
-				return -1;
-			}
+			save_stream_proxy_protocol_origin(c, msg ? &msg->rcv : NULL);
 
 			if ( TRACE_ON( c->flags ) &&
 					check_trace_route( trace_filter_route_ref, c) ) {
