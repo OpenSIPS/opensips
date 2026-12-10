@@ -42,7 +42,7 @@
 #define UL_BIN_V3      3 // added "cmatch" (default: CT_MATCH_CONTACT_CALLID)
 #define UL_BIN_V4      4 // changed 'ct.cflags' from int bitmask to string repr
 #define UL_BIN_V5      5 // added 'r.kv_storage' to AoR INSERT packets
-#define UL_BIN_V6      6 // added 'ct.reg_id' (RFC 5626) to contact INSERT/UPDATE packets, and the sender's +sip.instance matching flag to UPDATE
+#define UL_BIN_V6      6 // added 'ct.reg_id' (RFC 5626) to contact INSERT/UPDATE packets, and the sender's +sip.instance matching flag to contact INSERT/UPDATE packets
 #define UL_BIN_VERSION UL_BIN_V6
 
 extern int location_cluster;
