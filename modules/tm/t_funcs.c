@@ -64,21 +64,21 @@ int send_pr_buffer( struct retr_buf *rb, void *buf, int len,
 #endif
 					void* ctx)
 {
-	struct sip_msg *req = NULL;
+	const struct receive_info *rcv = NULL;
 
 	if (buf && len && rb ) {
 		/* a request sent out on behalf of a received one (relayed request,
 		 * its retransmissions, hop-by-hop ACK or CANCEL): let the transport
-		 * layer know (read-only) which was the original request, as it may
-		 * need its receive info (e.g. Proxy Protocol); local transactions
-		 * and replies have no such "original" endpoints */
+		 * layer know the receive info of the original request (e.g. for
+		 * Proxy Protocol); local transactions and replies have no such
+		 * "original" endpoints */
 		if (ctx)
-			req = ctx;
+			rcv = &((struct sip_msg *)ctx)->rcv;
 		else if (rb->my_T && rb != &rb->my_T->uas.response &&
 		!is_local(rb->my_T))
-			req = rb->my_T->uas.request;
+			rcv = &rb->my_T->uas.request->rcv;
 		return msg_send_rcv( rb->dst.send_sock, rb->dst.proto, &rb->dst.to,
-				         rb->dst.proto_reserved1, buf, len, ctx, req);
+				         rb->dst.proto_reserved1, buf, len, ctx, rcv);
 	} else {
 #ifdef EXTRA_DEBUG
 		LM_CRIT("sending an empty buffer from %s: %s (%d)\n",file,

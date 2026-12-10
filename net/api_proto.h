@@ -30,13 +30,15 @@
 
 #define PROTO_PREFIX "proto_"
 
-struct sip_msg;
+struct receive_info;
 
 typedef int (*proto_init_f)(struct socket_info *si);
 typedef int (*proto_bind_f)(struct socket_info *si);
+/* @ri: receive info of the message this one is sent on behalf of (NULL if
+ * none), e.g. for advertising its original endpoints via Proxy Protocol */
 typedef int (*proto_send_f)(const struct socket_info *si, char* buf,unsigned int len,
 		const union sockaddr_union* to, int unsigned id,
-		struct sip_msg *msg);
+		const struct receive_info *ri);
 typedef int (*proto_dst_attr_f)(struct receive_info *rcv,
 		int attr, void *value);
 

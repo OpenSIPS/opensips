@@ -95,7 +95,7 @@ static int proto_ws_init(struct proto_info *pi);
 static int proto_ws_init_listener(struct socket_info *si);
 static int proto_ws_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int ws_read_req(struct tcp_connection* con, int* bytes_read);
 static int ws_async_write(struct tcp_connection* con, int fd);
 static int ws_conn_init(struct tcp_connection* c);
@@ -354,7 +354,7 @@ static void ws_report(int type, unsigned long long conn_id, int conn_flags,
 /*! \brief Finds a tcpconn & sends on it */
 static int proto_ws_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -371,7 +371,7 @@ static int proto_ws_send(const struct socket_info* send_sock,
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
 		n = tcp_conn_get(id, &ip, port, PROTO_WS, NULL,
-				msg ? &msg->rcv : NULL, &c, send_sock);
+				ri, &c, send_sock);
 	}else if (id){
 		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
@@ -398,7 +398,7 @@ static int proto_ws_send(const struct socket_info* send_sock,
 		}
 		LM_DBG("no open tcp connection found, opening new one\n");
 		/* create tcp connection */
-		if ((c=ws_connect(send_sock, to, &prof, msg))==0) {
+		if ((c=ws_connect(send_sock, to, &prof, ri))==0) {
 			LM_ERR("connect failed\n");
 			return -1;
 		}

@@ -88,16 +88,15 @@ int forward_reply( struct sip_msg* msg);
  * \param len - the length of the message to be sent
  * \param msg - the SIP message being processed (if any), handed to the
  *       raw processing callbacks
- * \param rcv_msg - the SIP message (if any) that triggered this sending;
- *       it is only read by the transport layer, in order to learn the
- *       receive info of the original message (e.g. for advertising the
- *       original endpoints via Proxy Protocol). It may be a shm clone.
+ * \param rcv - the receive info of the message (if any) this one is sent
+ *       on behalf of, handed to the transport layer (e.g. for advertising
+ *       its original endpoints via Proxy Protocol)
  * \return 0 if ok, -1 on error
  */
 static inline int msg_send_rcv( const struct socket_info* send_sock, int proto,
 							union sockaddr_union* to, unsigned int id,
 							char* buf, int len, struct sip_msg* msg,
-							struct sip_msg* rcv_msg)
+							const struct receive_info* rcv)
 {
 	str out_buff;
 	unsigned short port;
@@ -145,7 +144,7 @@ static inline int msg_send_rcv( const struct socket_info* send_sock, int proto,
 	}
 
 	if (protos[proto].tran.send(send_sock, out_buff.s, out_buff.len, to, id,
-			rcv_msg) < 0){
+			rcv) < 0){
 		get_su_info(to, ip, port);
 		LM_ERR("send() to %s:%hu for proto %s/%d failed\n",
 				ip, port, proto2a(proto),proto);
@@ -164,13 +163,14 @@ error:
 }
 
 
-/*! \brief same as msg_send_rcv(), with the processed SIP message (if any)
- * also being the one providing the receive info to the transport layer */
+/*! \brief same as msg_send_rcv(), with the receive info of the processed
+ * SIP message (if any) */
 static inline int msg_send( const struct socket_info* send_sock, int proto,
 							union sockaddr_union* to, unsigned int id,
 							char* buf, int len, struct sip_msg* msg)
 {
-	return msg_send_rcv(send_sock, proto, to, id, buf, len, msg, msg);
+	return msg_send_rcv(send_sock, proto, to, id, buf, len, msg,
+			msg ? &msg->rcv : NULL);
 }
 
 
