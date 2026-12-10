@@ -37,7 +37,7 @@ int build_outbound_proxy_protocol_v1_hdr(const struct receive_info *ri,
 		const struct ip_addr *fallback_dst_ip,
 		unsigned short fallback_dst_port,
 		char *buf, int size);
-int save_stream_proxy_protocol_origin(struct tcp_connection *c,
+void save_stream_proxy_protocol_origin(struct tcp_connection *c,
 		const struct receive_info *ri);
 int stream_proxy_protocol_match(const struct tcp_connection *c,
 		const struct receive_info *ri);
