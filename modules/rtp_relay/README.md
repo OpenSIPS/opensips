@@ -609,7 +609,8 @@ the updated SDP.
 > module is not loaded (for example when only
 > *B2B Logic* is used), the command is not supported and
 > fails with a *501* error ("RTP Relay update requires the
-> dialog module"); no session is changed.
+> dialog module") before looking at any session, so nothing is
+> changed.
 
 
 Parameters:
@@ -663,7 +664,8 @@ session.
 > module is not loaded (for example when only
 > *B2B Logic* is used), the command is not supported and
 > fails with a *501* error ("RTP Relay update requires the
-> dialog module"); no session is changed.
+> dialog module") before looking at any session, so nothing is
+> changed.
 
 
 Parameters:
