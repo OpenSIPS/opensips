@@ -106,7 +106,8 @@ The following modules must be loaded before this module:
 
 
 - *Dialog* module or *B2B Logic* module - used to keep track of
-in-dialog requests. If only *B2B Logic* is loaded, the features that
+in-dialog requests. If only *B2B Logic* is loaded, the RTP relay can
+only be engaged for calls handled by *B2B Logic*, and the features that
 rely on the dialog module, such as [rtp_relay:update](#rtp_relayupdate),
 are not available.
 - *RTP Relay* module(s) - such *rtpproxy*, or
@@ -515,6 +516,13 @@ to be used for the call (i.e. *rtpproxy*,
 
 
 This function can be used from REQUEST_ROUTE, FAILURE_ROUTE, BRANCH_ROUTE.
+
+
+> [!NOTE]
+> If the *Dialog* module is not loaded, the RTP relay is only engaged
+> for calls handled by *B2B Logic*. For a call that is proxied, an
+> error is logged and its media is not relayed, as the media session
+> could not be released when the call ends.
 
 
 ```opensips title="rtp_relay_engage usage"
