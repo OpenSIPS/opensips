@@ -963,6 +963,7 @@ static int topo_hiding_no_dlg(struct sip_msg *req,
 {
 	transaction_cb* used_cb;
 	struct th_no_dlg_param *p = NULL;
+	str *callee_user = params ? &params->ct_callee_user : NULL;
 
 	/* parse all headers to be sure that all RR and Contact hdrs are found */
 	if (parse_headers(req, HDR_EOH_F, 0)< 0) {
@@ -980,25 +981,23 @@ static int topo_hiding_no_dlg(struct sip_msg *req,
 		return -1;
 	}
 
-	if (topo_no_dlg_encode_contact(req,extra_flags,NULL, &params->ct_caller_user) < 0) {
+	if (topo_no_dlg_encode_contact(req, extra_flags, NULL, callee_user) < 0) {
 		LM_ERR("Failed to encode contact header \n");
 		return -1;
 	}
 
-	if (extra_flags & TOPOH_KEEP_USER) {
-		used_cb = th_no_dlg_user_onreply;
-	} else {
-		used_cb = th_no_dlg_onreply;
-		if (params && params->ct_callee_user.len) {
-			p = shm_malloc(sizeof *p + params->ct_callee_user.len);
-			if (p) {
-				memset(p, 0, sizeof *p);
-				p->username.s = (char *)(p + 1);
-				p->username.len =  params->ct_callee_user.len;
-				memcpy(p->username.s,  params->ct_callee_user.s,
-						params->ct_callee_user.len);
-			}
+	used_cb = (extra_flags & TOPOH_KEEP_USER) ?
+		th_no_dlg_user_onreply : th_no_dlg_onreply;
+	if (params && params->ct_caller_user.len) {
+		p = shm_malloc(sizeof *p + params->ct_caller_user.len);
+		if (!p) {
+			LM_ERR("no more shm for caller Contact username\n");
+			return -1;
 		}
+		memset(p, 0, sizeof *p);
+		p->username.s = (char *)(p + 1);
+		p->username.len = params->ct_caller_user.len;
+		memcpy(p->username.s, params->ct_caller_user.s, p->username.len);
 	}
 
 	if (extra_flags & TOPOH_HIDE_CALLID)
@@ -1009,6 +1008,7 @@ static int topo_hiding_no_dlg(struct sip_msg *req,
 	if (tm_api.register_tmcb( req, 0, TMCB_RESPONSE_FWDED,
 	used_cb,p, (p?shm_free_wrap:NULL))<0 ) {
 		LM_ERR("failed to register TMCB\n");
+		shm_free_wrap(p);
 		return -1;
 	}
 
