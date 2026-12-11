@@ -946,14 +946,16 @@ int b2b_extra_headers(struct sip_msg* msg, str* b2bl_key, str* custom_hdrs,
 
 			if (i == 0)
 			{
-				/* check if added twice */
+				/* check if added twice: this very header, not another
+				 * one of the same name (a header may come more than once:
+				 * Diversion, History-Info, P-Asserted-Identity ...) */
 				for(i = 0; i < hdrs_no; i++)
 				{
-					if ( hdrs[i]->name.len == hdr->name.len &&
-					strncmp(hdrs[i]->name.s, hdr->name.s, hdr->name.len)==0 )
+					if (hdrs[i] == hdr)
 						break;
 				}
-				if (i == hdrs_no) /* Doubles not found -> add it */
+				if (i == hdrs_no && /* Doubles not found -> add it */
+				hdrs_no < HDR_LST_LEN + HDR_DEFAULT_LEN)
 					hdrs[hdrs_no++] = hdr;
 			}
 		}
