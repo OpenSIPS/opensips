@@ -248,7 +248,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 	p = prefix;
 	memcpy( p, "<sip:", 5);
 	p += 5;
-	if (dlg_api.is_mod_flag_set(dlg,TOPOH_KEEP_USER) && ct_username_len > 0) {
+	if (ct_username_len > 0) {
 		memcpy( p, ct_username, ct_username_len);
 		p += ct_username_len;
 	}
