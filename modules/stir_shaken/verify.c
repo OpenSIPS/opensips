@@ -22,7 +22,8 @@ struct vs_snapshot {
 	int count;
 	struct parsed_identity tokens[DIV_MAX_PASSPORTS];
 	str raw[DIV_MAX_PASSPORTS];
-	int parsed[DIV_MAX_PASSPORTS];
+	unsigned char decoded[DIV_MAX_PASSPORTS];
+	int profile_result[DIV_MAX_PASSPORTS];
 	int status[DIV_MAX_PASSPORTS];
 	const char *chain_status;
 	str attest;
@@ -171,9 +172,9 @@ static struct vs_snapshot *snapshot(struct sip_msg *msg)
 		memcpy(s->raw[i].s, hf->body.s, hf->body.len);
 		s->raw[i].s[hf->body.len] = s->raw[i].s[hf->body.len+1] = 0;
 		s->count++;
-		s->parsed[i] = passport_parse_identity(&s->raw[i], &s->tokens[i]) < 0 ? -4 : 0;
-		if (!s->parsed[i]) s->parsed[i] = profile(&s->tokens[i]);
-		s->status[i] = s->parsed[i];
+		s->decoded[i] = passport_parse_identity(&s->raw[i], &s->tokens[i]) == 0;
+		s->profile_result[i] = s->decoded[i] ? profile(&s->tokens[i]) : -4;
+		s->status[i] = s->profile_result[i];
 	}
 	context_put_ptr(CONTEXT_GLOBAL, current_processing_ctx, snapshot_ctx, s);
 	return s;
@@ -216,7 +217,7 @@ int stir_shaken_verify_passport(struct sip_msg *msg, int *index, str *cert,
 	else {
 		p = &s->tokens[*index];
 		s->chain_status = "unverified"; s->attest = STR_NULL;
-		rc = s->parsed[*index];
+		rc = s->profile_result[*index];
 		if (!rc) {
 			div_get_claim(p->payload, cJSON_GetObjectItem(p->payload, "div") ? "div" : "orig",
 				0, 0, &authority);
@@ -384,17 +385,17 @@ int pv_get_identity_all(struct sip_msg *msg, pv_param_t *param, pv_value_t *res)
 			i < 0 || i >= s->count) return pv_get_null(msg, param, res);
 	} else {
 		for (i = 0; i < s->count; i++)
-			if (!s->parsed[i] && !str_strcmp(&s->tokens[i].ppt_hdr_param, const_str("shaken"))) break;
+			if (s->decoded[i] && !str_strcmp(&s->tokens[i].ppt_hdr_param, const_str("shaken"))) break;
 		if (i == s->count) return pv_get_null(msg, param, res);
 	}
 	p = &s->tokens[i];
 	if (field == VS_RAW) { out = s->raw[i]; goto string; }
 	if (field == VS_STATUS) {
 		init_str(&out, s->status[i] == 1 ? "verified" : s->status[i] == 0 ? "unverified" :
-			s->status[i] == -5 ? "unsupported" : s->parsed[i] ? "malformed" : "failed");
+			s->status[i] == -5 ? "unsupported" : s->profile_result[i] ? "malformed" : "failed");
 		goto string;
 	}
-	if (s->parsed[i] == -4) return pv_get_null(msg, param, res);
+	if (!s->decoded[i]) return pv_get_null(msg, param, res);
 	switch (field) {
 	case VS_PPT: value = cJSON_GetObjectItem(p->header, "ppt"); break;
 	case VS_X5U: value = p->x5u; break;

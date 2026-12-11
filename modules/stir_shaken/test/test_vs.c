@@ -111,6 +111,32 @@ static int pv_is(struct sip_msg *msg, const char *field, int index, const char *
 		!memcmp(value.rs.s, expected, value.rs.len);
 }
 
+static void test_identity_bad_sip_alg(str *token, str *cert, const char *x5u)
+{
+	struct sip_msg msg = {0};
+	char buf[2048], *alg;
+	int order = 0, index = 0;
+
+	push_new_global_context();
+	if (make_message(&msg, buf, sizeof(buf), token, &order, 1, "12155551213") ||
+		!(alg = strstr(buf, ";alg=ES256;"))) {
+		ok(0, "build a SHAKEN Identity with an unsupported SIP algorithm");
+		goto done;
+	}
+	memcpy(alg + sizeof(";alg=") - 1, "XX564", 5);
+	ok(stir_shaken_verify_passport(&msg, &index, cert, NULL, NULL) == -4 &&
+		pv_is(&msg, "status", 0, "malformed") &&
+		stir_shaken_verify_chain(&msg, NULL, NULL, NULL, NULL, NULL, NULL) == -4,
+		"an unsupported SIP algorithm still fails PASSporT and chain verification");
+	ok(pv_is(&msg, "attest", -1, "A") &&
+		pv_is(&msg, "x5u", -1, x5u) &&
+		pv_is(&msg, "x5u", 0, x5u),
+		"a rejected SIP algorithm leaves decoded SHAKEN fields readable");
+done:
+	free_sip_msg(&msg);
+	pop_pushed_global_context();
+}
+
 static void test_authority(str *pem)
 {
 	BIO *bio = BIO_new_mem_buf(pem->s, pem->len);
@@ -522,6 +548,7 @@ void test_vs(str *keybuf)
 	built = passport_build_identity(key, now-600, &a, &x5u, &orig, &b, &origid);
 	if (!built) goto setup_error;
 	tokens[0] = *built;
+	test_identity_bad_sip_alg(&tokens[0], &cert, x5u.s);
 	built = passport_build_div(key, now-300, &x5u, &orig, &b, &c);
 	if (!built) goto setup_error;
 	tokens[1] = *built;
