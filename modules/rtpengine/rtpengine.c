@@ -3383,6 +3383,9 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 		}
 		if (i == rtpengine_retr) {
 			LM_ERR("timeout waiting reply from a RTP proxy\n");
+			/* Re-resolve the address on the next attempt. */
+			if (rtpe_socks[node->idx] != -1)
+				disconnect_rtpe_socket(node->idx);
 			goto badproxy;
 		}
 	}
