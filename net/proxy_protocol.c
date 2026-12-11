@@ -144,32 +144,93 @@ int build_outbound_proxy_protocol_v1_hdr(const struct receive_info *ri,
 			buf, size);
 }
 
-static inline int should_send_stream_proxy_protocol(const struct tcp_connection *c)
+/* outbound connection of a send_proxy_protocol socket, i.e. one which
+ * advertises the original endpoints of its traffic in a PROXY header */
+static inline int is_stream_proxy_protocol_out(const struct tcp_connection *c)
 {
 	return c && c->rcv.bind_address &&
 		(c->flags & F_CONN_ACCEPTED) == 0 &&
-		(c->rcv.bind_address->flags & SI_PROXY_OUT) &&
+		(c->rcv.bind_address->flags & SI_PROXY_OUT);
+}
+
+static inline int should_send_stream_proxy_protocol(const struct tcp_connection *c)
+{
+	return is_stream_proxy_protocol_out(c) &&
 		(c->flags & F_CONN_PROXY_OUT_SENT) == 0;
 }
 
+/* Attaches to a newly created outbound connection the endpoints of the
+ * message which triggered it, as the PROXY header is sent only later, when
+ * the connect completes (with no message around anymore).
+ * To be called by the process which created the connection, right after
+ * creating it and before making it public (the connection is not locked
+ * here). Once the connection is public, its endpoints never change, as
+ * tcp_conn_get() relies on them. */
+void save_stream_proxy_protocol_origin(struct tcp_connection *c,
+		const struct receive_info *ri)
+{
+	if (!ri || !should_send_stream_proxy_protocol(c) ||
+			(c->flags & F_CONN_HASHED) || c->pp_out.flags == PP_OK)
+		return;
+
+	c->pp_out.src_ip = *get_rcv_src_ip(ri);
+	c->pp_out.src_port = get_rcv_src_port(ri);
+	c->pp_out.dst_ip = *get_rcv_dst_ip(ri);
+	c->pp_out.dst_port = get_rcv_dst_port(ri);
+	c->pp_out.flags = PP_OK;
+}
+
+/* Tells if a message received as @ri (NULL if not sent on behalf of a
+ * received one) may be sent over connection @c. As a PROXY header describes
+ * the whole connection, an outbound connection of a send_proxy_protocol
+ * socket only carries the traffic of the original endpoints it advertises,
+ * or, if it has none, only traffic with no original endpoints - otherwise
+ * the next hop would attribute a message to a different client.
+ * Called with the connection locked by the TCP hashes lock. */
+int stream_proxy_protocol_match(const struct tcp_connection *c,
+		const struct receive_info *ri)
+{
+	if (!is_stream_proxy_protocol_out(c))
+		return 1;
+
+	if (!ri)
+		return c->pp_out.flags != PP_OK;
+
+	return c->pp_out.flags == PP_OK &&
+		c->pp_out.src_port == get_rcv_src_port(ri) &&
+		c->pp_out.dst_port == get_rcv_dst_port(ri) &&
+		ip_addr_cmp(&c->pp_out.src_ip, get_rcv_src_ip(ri)) &&
+		ip_addr_cmp(&c->pp_out.dst_ip, get_rcv_dst_ip(ri));
+}
+
+/* builds the PROXY header of an outbound connection: its original
+ * endpoints, or the connection's own ones if it has none */
+int build_stream_proxy_protocol_v1_hdr(const struct tcp_connection *c,
+		char *buf, int size)
+{
+	if (c->pp_out.flags == PP_OK)
+		return build_proxy_protocol_v1_hdr(&c->pp_out.src_ip,
+				c->pp_out.src_port, &c->pp_out.dst_ip, c->pp_out.dst_port,
+				buf, size);
+
+	return build_proxy_protocol_v1_hdr(&c->rcv.dst_ip, c->rcv.dst_port,
+			&c->rcv.src_ip, c->rcv.src_port, buf, size);
+}
+
+/* sends the PROXY header of an outbound connection; only the process doing
+ * the actual write on the connection (TCP main) does it, ahead of the first
+ * data - having it queued from another process too would race with that,
+ * ending up with a duplicated or misplaced header */
 int send_stream_proxy_protocol_v1(struct tcp_connection *c, int fd,
-		int write_timeout, int lock, const struct receive_info *ri,
-		const char *proto_name)
+		int write_timeout, int lock, const char *proto_name)
 {
 	char pp_hdr[PROXY_PROTOCOL_BUF_MAX];
 	int pp_len, rc, dbg_len;
-	const char *action;
 
 	if (!should_send_stream_proxy_protocol(c))
 		return 0;
 
-	if (fd < 0 && ((c->flags & F_CONN_INIT) == 0 || c->fd < 0))
-		return 0;
-
-	pp_len = build_outbound_proxy_protocol_v1_hdr(ri,
-			&c->rcv.dst_ip, c->rcv.dst_port,
-			&c->rcv.src_ip, c->rcv.src_port,
-			pp_hdr, sizeof(pp_hdr));
+	pp_len = build_stream_proxy_protocol_v1_hdr(c, pp_hdr, sizeof(pp_hdr));
 	if (pp_len < 0) {
 		LM_ERR("failed to build outbound PROXY header\n");
 		return -1;
@@ -180,33 +241,20 @@ int send_stream_proxy_protocol_v1(struct tcp_connection *c, int fd,
 			pp_hdr[dbg_len - 1] == '\n')
 		dbg_len -= 2;
 
-	action = (fd < 0) ? "queueing" : "sending";
-	LM_DBG("%s outbound PROXY header on %s conn %u: %.*s\n",
-			action, proto_name ? proto_name : "stream", c->id,
-			dbg_len, pp_hdr);
+	LM_DBG("sending outbound PROXY header on %s conn %u: %.*s\n",
+			proto_name ? proto_name : "stream", c->id, dbg_len, pp_hdr);
 
-	if (fd < 0) {
-		rc = tcp_async_add_chunk(c, pp_hdr, pp_len, lock);
-	} else {
-		if (lock)
-			lock_get(&c->write_lock);
-		rc = tsend_stream(fd, pp_hdr, pp_len, write_timeout);
-		if (lock)
-			lock_release(&c->write_lock);
-		if (rc != pp_len) {
-			LM_ERR("failed to send outbound PROXY header on %s\n",
-					proto_name ? proto_name : "stream");
-			return -1;
-		}
-		tcp_conn_reset_lifetime(c);
-		rc = 0;
-	}
-
-	if (rc < 0) {
+	if (lock)
+		lock_get(&c->write_lock);
+	rc = tsend_stream(fd, pp_hdr, pp_len, write_timeout);
+	if (lock)
+		lock_release(&c->write_lock);
+	if (rc != pp_len) {
 		LM_ERR("failed to send outbound PROXY header on %s\n",
 				proto_name ? proto_name : "stream");
 		return -1;
 	}
+	tcp_conn_reset_lifetime(c);
 
 	c->flags |= F_CONN_PROXY_OUT_SENT;
 	return 0;
@@ -433,8 +481,12 @@ int check_tcp_proxy_protocol(struct tcp_connection *c)
 	if (c->flags & F_CONN_DATA_READY)
 		return 1;
 
+	/* a PROXY header is only expected from whoever connected to us: on a
+	 * connection we opened, the peer could otherwise make up the identity
+	 * of any client */
 	if (!c->rcv.bind_address ||
-			(c->rcv.bind_address->flags & SI_PROXY_IN) == 0) {
+			(c->rcv.bind_address->flags & SI_PROXY_IN) == 0 ||
+			(c->flags & F_CONN_ACCEPTED) == 0) {
 		c->flags |= F_CONN_DATA_READY;
 		return 1;
 	}

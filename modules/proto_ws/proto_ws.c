@@ -95,7 +95,7 @@ static int proto_ws_init(struct proto_info *pi);
 static int proto_ws_init_listener(struct socket_info *si);
 static int proto_ws_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int ws_read_req(struct tcp_connection* con, int* bytes_read);
 static int ws_async_write(struct tcp_connection* con, int fd);
 static int ws_conn_init(struct tcp_connection* c);
@@ -279,7 +279,7 @@ static int ws_conn_connect(struct tcp_connection* c)
 		return 0;
 
 	if (send_stream_proxy_protocol_v1(c, c->fd, _ws_common_proxy_send_tout, 0,
-			NULL, _ws_common_module) < 0) {
+			_ws_common_module) < 0) {
 		LM_ERR("failed to send outbound PROXY header\n");
 		return -1;
 	}
@@ -354,7 +354,7 @@ static void ws_report(int type, unsigned long long conn_id, int conn_flags,
 /*! \brief Finds a tcpconn & sends on it */
 static int proto_ws_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -370,9 +370,10 @@ static int proto_ws_send(const struct socket_info* send_sock,
 	if (to){
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
-		n = tcp_conn_get(id, &ip, port, PROTO_WS, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_WS, NULL,
+				ri, &c, send_sock);
 	}else if (id){
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("prot_tls_send called with null id & to\n");
 		get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
@@ -397,7 +398,7 @@ static int proto_ws_send(const struct socket_info* send_sock,
 		}
 		LM_DBG("no open tcp connection found, opening new one\n");
 		/* create tcp connection */
-		if ((c=ws_connect(send_sock, to, &prof, msg))==0) {
+		if ((c=ws_connect(send_sock, to, &prof, ri))==0) {
 			LM_ERR("connect failed\n");
 			return -1;
 		}

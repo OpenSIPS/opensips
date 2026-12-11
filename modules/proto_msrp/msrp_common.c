@@ -585,7 +585,7 @@ error:
 int proto_msrp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len,
 		const union sockaddr_union* to, unsigned int id,
-		struct sip_msg *msg)
+		const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -605,11 +605,11 @@ int proto_msrp_send(const struct socket_info* send_sock,
 		port=su_getport(to);
 		dom = (msrp_check_cert_on_reusage==0 || send_sock->proto==PROTO_MSRP)?
 			NULL : tls_mgm_api.find_client_domain( &ip, port);
-		n = tcp_conn_get(id, &ip, port, PROTO_MSRP, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_MSRP, NULL, NULL, &c, send_sock);
 		if (dom)
 			tls_mgm_api.release_domain(dom);
 	}else if (id){
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("tcp_send called with null id & to\n");
 		get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);

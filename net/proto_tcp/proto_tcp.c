@@ -56,7 +56,7 @@ static int proto_tcp_init(struct proto_info *pi);
 static int proto_tcp_init_listener(struct socket_info *si);
 static int proto_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 inline static int _tcp_write_on_socket(struct tcp_connection *c, int fd,
 		char *buf, int len);
 
@@ -341,7 +341,7 @@ inline static int _tcp_write_on_socket(struct tcp_connection *c, int fd,
 static int proto_tcp_send(const struct socket_info* send_sock,
 									char* buf, unsigned int len,
 									const union sockaddr_union* to, unsigned int id,
-									struct sip_msg *msg)
+									const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -359,10 +359,11 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
 		fd = -1;
-		n = tcp_conn_get(id, &ip, port, PROTO_TCP, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_TCP, NULL,
+				ri, &c, send_sock);
 	}else if (id){
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("tcp_send called with null id & to\n");
 		get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
@@ -395,13 +396,7 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
-			if (send_stream_proxy_protocol_v1(c, -1,
-					tcp_send_timeout, 1,
-					msg ? &msg->rcv : NULL, "TCP") < 0) {
-				LM_ERR("Failed to add the outbound PROXY header chunk\n");
-				len = -1; /* report an error - let the caller decide what to do */
-				goto async_connect_done;
-			}
+			save_stream_proxy_protocol_origin(c, ri);
 
 			/* attach the write buffer to it */
 			if (tcp_async_add_chunk(c, buf, len, 1) < 0) {
@@ -430,7 +425,6 @@ static int proto_tcp_send(const struct socket_info* send_sock,
 			/* connect is still in progress, break the sending
 			 * flow now (the actual write will be done when
 			 * connect will be completed */
-async_connect_done:
 			sh_log(c->hist, TCP_RELEASED, "send 1, (%d)", c->refcnt);
 			tcp_conn_release(c, 0);
 			return len;
@@ -440,6 +434,7 @@ async_connect_done:
 				get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
 				return -1;
 			}
+			save_stream_proxy_protocol_origin(c, ri);
 
 			if ( TRACE_ON( c->flags ) &&
 					check_trace_route( trace_filter_route_ref, c) ) {
@@ -480,15 +475,6 @@ async_connect_done:
 		LM_DBG("We have acquired a TCP connection which is still "
 			"pending to connect - delaying write \n");
 
-		if (send_stream_proxy_protocol_v1(c, -1,
-				tcp_send_timeout, 1,
-				msg ? &msg->rcv : NULL, "TCP") < 0) {
-			LM_ERR("Failed to add the outbound PROXY header chunk\n");
-			sh_log(c->hist, TCP_RELEASED, "send 4, (%d)", c->refcnt);
-			tcp_conn_release(c, 0);
-			return -1;
-		}
-
 		n = tcp_async_add_chunk(c,buf,len,1);
 		if (n < 0) {
 			LM_ERR("Failed to add another write chunk to %p\n",c);
@@ -518,16 +504,6 @@ async_connect_done:
 
 send_it:
 	LM_DBG("sending on conn %p...\n", c);
-	if (send_stream_proxy_protocol_v1(c, -1,
-			tcp_send_timeout, 1,
-			msg ? &msg->rcv : NULL, "TCP") < 0) {
-		LM_ERR("failed to send outbound PROXY header\n");
-		c->state=S_CONN_BAD;
-		sh_log(c->hist, TCP_RELEASED, "send 5, (%d)", c->refcnt);
-		tcp_conn_release(c, 0);
-		return -1;
-	}
-
 	start_expire_timer(snd,prof.send_threshold);
 
 	n = tcp_write_on_socket(c, -1, buf, len,

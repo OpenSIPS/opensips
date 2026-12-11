@@ -1103,8 +1103,8 @@ The `socket` definition may accept several optional parameters:
 * `reuse_port`: for TCP-based sockets only, allow outgoing TCP connections to reuse the listening port as the source port instead of using an ephemeral port.
 * `tos n`: optional TOS value to use when sending SIP traffic through this interface. This overrides the global [tos](#tos) core parameter.
 * `accept_subdomain`: also match subdomains of this SIP domain, when the socket is defined as an FQDN.
-* `allow_proxy_protocol`: allow receiving Proxy Protocol information.
-* `send_proxy_protocol`: provide Proxy Protocol information on outbound UDP messages/connections.
+* `allow_proxy_protocol`: accept Proxy Protocol information, which tells OpenSIPS the address of the original client when its traffic comes through a proxy or a load balancer. It is read from UDP messages and from TCP-based connections that others open towards OpenSIPS, never from connections OpenSIPS opens itself. Whoever sends this information decides which client address OpenSIPS sees, so enable it only on sockets that nothing but your own trusted proxies can reach.
+* `send_proxy_protocol`: add Proxy Protocol information to outgoing UDP messages and TCP-based connections, so the next server sees the address of the original client. On TCP-based protocols this information is sent once, at the start of a connection, and applies to everything sent over it. Because of that, each client gets its own connection to a given destination (plus one connection for traffic that does not come from a client); these count towards [tcp_max_connections](#tcp_max_connections). Replies are still sent back over the connection the request came in on.
 * `proxy_protocol`: both allow receiving Proxy Protocol information and provide it on outbound messages.
 
 These options only affect the sockets they are configured for; if they are not defined for a given socket, the global values are used instead.

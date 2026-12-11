@@ -900,7 +900,7 @@ static int smpp_send_msg(smpp_session_t *smsc, str *buffer)
 	struct tcp_connection *conn;
 
 	ret = tcp_conn_get(smsc->conn_id, &smsc->ip, smsc->port, PROTO_SMPP,
-		NULL, &conn, NULL);
+		NULL, NULL, &conn, NULL);
 	if (ret <= 0) {
 		conn = smpp_connect(smsc);
 		if (!conn) {

@@ -66,6 +66,7 @@
 #include "tcp_conn.h"
 #include "tcp_conn_profile.h"
 #include "trans.h"
+#include "proxy_protocol.h"
 #include "net_tcp_dbg.h"
 
 struct struct_hist_list *con_hist;
@@ -289,6 +290,9 @@ int is_tcp_main = 0;
  * current process - attention, this is a really ugly HACK here */
 unsigned int last_outgoing_tcp_id = 0;
 
+/* tcp_conn_get() PROXY endpoints matching any connection */
+const struct receive_info tcp_conn_pp_any;
+
 static struct scaling_profile *s_profile = NULL;
 
 /****************************** helper functions *****************************/
@@ -454,7 +458,7 @@ int tcp_dispatch_msg(char *msg, int len,
 
 	if (rcv->proto_reserved1 &&
 			tcp_conn_get(rcv->proto_reserved1, NULL, 0, PROTO_NONE,
-				NULL, &conn, NULL) > 0) {
+				NULL, NULL, &conn, NULL) > 0) {
 		payload->conn = conn;
 	}
 
@@ -694,9 +698,23 @@ int tcp_get_main_proc_no(void)
 }
 
 
-/*! \brief _tcpconn_find with locks and acquire a shared connection reference */
+static inline int tcp_conn_pp_match(const struct tcp_connection *c,
+		const struct receive_info *pp_ri)
+{
+	return pp_ri == TCP_CONN_PP_ANY || stream_proxy_protocol_match(c, pp_ri);
+}
+
+/*! \brief _tcpconn_find with locks and acquire a shared connection reference
+ * A lookup by id is for the connection a request was received on (replies
+ * are sent back on it, hop by hop), so it is not filtered. When looking up by
+ * destination (ip given), @pp_ri is the receive info of the message the
+ * connection is wanted for (NULL if none, TCP_CONN_PP_ANY for any
+ * connection) - outbound send_proxy_protocol connections advertising
+ * different original endpoints are skipped, see
+ * stream_proxy_protocol_match() */
 int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
 		enum sip_protos proto, void *proto_extra_id,
+		const struct receive_info *pp_ri,
 		struct tcp_connection** conn, const struct socket_info* send_sock)
 {
 	struct tcp_connection* c;
@@ -748,6 +766,7 @@ int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
 				    port == a->port &&
 				    proto == c->type &&
 				    ip_addr_cmp(ip, &c->rcv.src_ip) &&
+				    tcp_conn_pp_match(c, pp_ri) &&
 				    (proto_extra_id == NULL ||
 				     ((c->flags & F_CONN_INIT) &&
 				      (protos[proto].net.stream.conn.match == NULL ||
@@ -2875,7 +2894,7 @@ int tcp_close_connection(str *ipport)
 			return -1;
 		}
 
-		switch (tcp_conn_get(id, NULL, 0, PROTO_NONE, NULL, &conn, NULL)) {
+		switch (tcp_conn_get(id, NULL, 0, PROTO_NONE, NULL, NULL, &conn, NULL)) {
 		case 1:
 			goto found;
 		case -1:
@@ -2918,7 +2937,8 @@ int tcp_close_connection(str *ipport)
 		if (!is_tcp_based_proto(p))
 			continue;
 
-		switch (tcp_conn_get(0, ip, port, p, NULL, &conn, NULL)) {
+		switch (tcp_conn_get(0, ip, port, p, NULL, TCP_CONN_PP_ANY, &conn,
+				NULL)) {
 		case 1:
 			goto found;
 		case -1:
