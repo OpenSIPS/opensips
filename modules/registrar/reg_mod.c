@@ -176,7 +176,11 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_STR|CMD_PARAM_STATIC, domain_fixup, 0},
 		{CMD_PARAM_STR|CMD_PARAM_OPT, lookup_flags_fixup, lookup_flags_fixup_free},
 		{CMD_PARAM_STR|CMD_PARAM_OPT,0,0}, {0,0,0}},
-		REQUEST_ROUTE|ONREPLY_ROUTE|FAILURE_ROUTE},
+		/* LOCAL_ROUTE: a request OpenSIPS makes itself inside a call (B2BUA,
+		 * dialog pings) can be sent to where its target is registered now;
+		 * tm takes the new request URI, destination and socket from there.
+		 * There is no forking in local_route: use the "no-branches" flag. */
+		REQUEST_ROUTE|ONREPLY_ROUTE|FAILURE_ROUTE|LOCAL_ROUTE},
 	{"add_sock_hdr", (cmd_function)add_sock_hdr, {
 		{CMD_PARAM_STR,0,0}, {0,0,0}},
 		REQUEST_ROUTE|FAILURE_ROUTE|ONREPLY_ROUTE|BRANCH_ROUTE|LOCAL_ROUTE},
