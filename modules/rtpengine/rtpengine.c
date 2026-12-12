@@ -2880,7 +2880,14 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 		 */
 		if (spvar && (socket_val.rs.len > 0)) {
 			LM_DBG("Sending command [%d] to RTPEngine socket: [%.*s] set id: [%d]\n", op, (int)(socket_val.rs.len), (char *)(socket_val.rs.s), set->id_set);
-			node = lookup_rtpe_node(set, &socket_val.rs);
+			/* the node may come from a reload this process has not applied yet,
+			 * with no socket of its own in rtpe_socks[] */
+			if (my_version != *list_version && update_rtpengines(0) < 0) {
+				LM_ERR("cannot update rtpengines list\n");
+				node = NULL;
+			} else {
+				node = lookup_rtpe_node(set, &socket_val.rs);
+			}
 			socket_val.rs.s = NULL;
 			socket_val.rs.len = 0;
 			if (node && ((node->rn_disabled = rtpe_test(node, node->rn_disabled, 0)) ||
