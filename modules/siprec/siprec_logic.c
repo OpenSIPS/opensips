@@ -338,10 +338,14 @@ static int srec_b2b_req(struct sip_msg *msg, struct src_sess *ss)
 				&ss->media, &body) < 0) {
 			LM_ERR("could not offer new SDP!\n");
 			code = 488;
+			/* do not send the SRS its own SDP back */
+			body.len = 0;
 			goto reply;
 		}
 		if (srec_get_body(ss, &body) < 0) {
 			LM_ERR("could not refresh recording!\n");
+			code = 500;
+			body.len = 0;
 			goto reply;
 		}
 		code = 200;
@@ -362,6 +366,7 @@ static int srec_b2b_notify(struct sip_msg *msg, str *key, int type,
 	struct b2b_req_data req;
 	struct src_sess *ss;
 	int ret = -1;
+	int was_ongoing;
 	str ack = str_init(ACK);
 	str bye = str_init(BYE);
 
@@ -400,7 +405,7 @@ static int srec_b2b_notify(struct sip_msg *msg, str *key, int type,
 	if (msg->REPLY_STATUS < 200) {
 		/* wait for a final reply */
 		return 0;
-	} else if (msg->REPLY_STATUS > 300) {
+	} else if (msg->REPLY_STATUS >= 300) {
 		/* if this is a re-invite, it was simply declined - do not update
 		 * ongoing media sessions */
 		if (ss->flags & SIPREC_ONGOING)
@@ -448,6 +453,9 @@ static int srec_b2b_notify(struct sip_msg *msg, str *key, int type,
 	}
 	if (ss->flags & SIPREC_STOPPED)
 		goto no_recording;
+	/* replies to re-INVITEs (re-negotiation, pause/resume) also end up here,
+	 * but the recording has already started */
+	was_ongoing = ss->flags & SIPREC_ONGOING;
 	ss->flags |= SIPREC_ONGOING;
 
 	if (srs_handle_media(msg, ss) < 0) {
@@ -459,7 +467,8 @@ static int srec_b2b_notify(struct sip_msg *msg, str *key, int type,
 		LM_ERR("cannot register callback for terminating session\n");
 		goto no_recording;
 	}
-	raise_siprec_start_event(ss);
+	if (!was_ongoing)
+		raise_siprec_start_event(ss);
 
 	return 0;
 no_recording:
@@ -584,6 +593,8 @@ static int srs_send_invite(struct src_sess *sess)
 
 	if (srs_build_body(sess, &sess->initial_sdp, &body) < 0) {
 		LM_ERR("cannot generate request body!\n");
+		if (ci.extra_headers != &extra_headers)
+			pkg_free(ci.extra_headers->s);
 		return -2;
 	}
 	ci.body = &body;
@@ -753,7 +764,7 @@ static void srs_send_update_invite(struct src_sess *sess, str *body)
 	req.body = body;
 
 	if (run_b2be_api(&srec_b2b, send_request, &req) < 0)
-		LM_ERR("Cannot end recording session for key %.*s\n",
+		LM_ERR("Cannot update recording session for key %.*s\n",
 				req.b2b_key->len, req.b2b_key->s);
 }
 
