@@ -77,6 +77,9 @@ typedef struct b2b_dlg_leg {
 	 * needs its own UAS transaction and its own last reply code */
 	struct cell* update_tran;
 	unsigned int last_reply_code;
+	/* the peer's Contact after a target refresh: memory of its own, since the
+	 * leg is one block that cannot grow (contact.s points here then) */
+	char *contact_own;
 	struct b2b_dlg_leg* next;
 }dlg_leg_t;
 
@@ -128,6 +131,8 @@ typedef struct b2b_dlg
 	b2b_param_free_cb    free_param;
 	unsigned int         ref;
 	int                  deleted;
+	/* a server entity's peer Contact after a target refresh, as for a leg */
+	char                *contact_own;
 }b2b_dlg_t;
 
 typedef struct b2b_entry
