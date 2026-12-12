@@ -833,10 +833,14 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 			!memcmp(dlg->mod_name.s, cb->mod_name.s, cb->mod_name.len))
 			break;
 
-	if (b2be_db_mode == WRITE_THROUGH) {
-		dlg->storage.s = NULL;
-		dlg->storage.len = 0;
-	}
+	/* dlg->storage is the entity's own copy in shared memory, in every DB
+	 * mode. With WRITE_THROUGH it used to point into the caller's packet,
+	 * which the caller frees once the record is written: the next write of
+	 * the record that no callback preceded (b2be_db_update() after a reply
+	 * or a request inside the dialog, an OPTIONS for one) then stored
+	 * whatever lay at that address in the process that happened to run,
+	 * and the logic's values of the entity were lost at the next restart
+	 * ("Bad tuple replication type"). */
 
 	if (cbs_type == B2BCB_TRIGGER_EVENT) {
 		if (!cb) {
@@ -857,15 +861,13 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 			if (b2be_db_mode != NO_DB && event_type != B2B_EVENT_DELETE) {
 				/* prepare the buffer to be written to DB for storage data
 				 * received through replication */
-				if (b2be_db_mode == WRITE_THROUGH) {
-					dlg->storage = st;
-				} else {
-					if (dlg->storage.s)
-						shm_free(dlg->storage.s);
-					if (shm_str_dup(&dlg->storage, &st) < 0) {
-						LM_ERR("oom!\n");
-						return -1;
-					}
+				if (dlg->storage.s)
+					shm_free(dlg->storage.s);
+				dlg->storage.s = NULL;
+				dlg->storage.len = 0;
+				if (shm_str_dup(&dlg->storage, &st) < 0) {
+					LM_ERR("oom!\n");
+					return -1;
 				}
 			}
 		} else {
@@ -915,16 +917,21 @@ int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
 	}
 
 	if (cbs_type == B2BCB_TRIGGER_EVENT && event_type != B2B_EVENT_DELETE &&
-		b2be_db_mode != NO_DB && bin_get_content_start(storage, &st) > 0) {
-		if (b2be_db_mode == WRITE_THROUGH) {
-			dlg->storage = st;
-		} else {
+		b2be_db_mode != NO_DB) {
+		if (bin_get_content_start(storage, &st) > 0) {
 			if (dlg->storage.s)
 				shm_free(dlg->storage.s);
+			dlg->storage.s = NULL;
+			dlg->storage.len = 0;
 			if (shm_str_dup(&dlg->storage, &st) < 0) {
 				LM_ERR("oom!\n");
 				return -1;
 			}
+		} else if (b2be_db_mode == WRITE_THROUGH && dlg->storage.s) {
+			/* the callback ran and has nothing to store now */
+			shm_free(dlg->storage.s);
+			dlg->storage.s = NULL;
+			dlg->storage.len = 0;
 		}
 	}
 
@@ -976,9 +983,13 @@ static void run_create_cb_all(struct b2b_callback *cb, int etype)
 
 			if (dlg->storage.len) {
 				bin_free_packet(&storage);
-				shm_free(dlg->storage.s);
-				dlg->storage.s = NULL;
-				dlg->storage.len = 0;
+				/* with WRITE_THROUGH the copy stays: the next write of the
+				 * record puts it back as it is, not as NULL */
+				if (b2be_db_mode != WRITE_THROUGH) {
+					shm_free(dlg->storage.s);
+					dlg->storage.s = NULL;
+					dlg->storage.len = 0;
+				}
 			}
 		}
 }
@@ -1881,7 +1892,7 @@ void destroy_b2b_htables(void)
 				aux = dlg->next;
 				if(dlg->tag[CALLEE_LEG].s)
 					shm_free(dlg->tag[CALLEE_LEG].s);
-				if (b2be_db_mode == WRITE_BACK && dlg->storage.s)
+				if (dlg->storage.s)
 					shm_free(dlg->storage.s);
 				if(dlg->ack_sdp.s)
 					shm_free(dlg->ack_sdp.s);
@@ -1906,6 +1917,8 @@ void destroy_b2b_htables(void)
 			{
 				aux = dlg->next;
 				b2b_delete_legs(&dlg->legs);
+				if (dlg->storage.s)
+					shm_free(dlg->storage.s);
 				if(dlg->ack_sdp.s)
 					shm_free(dlg->ack_sdp.s);
 				if (dlg->logic_key.s)
@@ -2498,7 +2511,7 @@ static void b2b_free_record(b2b_dlg_t *dlg, b2b_table htable)
 
 	b2b_delete_legs(&dlg->legs);
 
-	if (b2be_db_mode == WRITE_BACK && dlg->storage.s)
+	if (dlg->storage.s)
 		shm_free(dlg->storage.s);
 
 	if(dlg->uac_tran)
