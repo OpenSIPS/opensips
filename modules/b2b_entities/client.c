@@ -111,7 +111,7 @@ str* _client_new(client_info_t* ci,b2b_notify_t b2b_cback,
 	size = sizeof(b2b_dlg_t) + ci->to_uri.len + ci->from_uri.len
 		+ ci->from_dname.len + ci->to_dname.len + ci->dst_uri.len +
 		from_tag.len + ci->local_contact.len + B2B_MAX_KEY_SIZE +
-		mod_name->len;
+		mod_name->len + ci->req_uri.len;
 
 	/* create record in hash table */
 	dlg = (b2b_dlg_t*)shm_malloc(size);
@@ -131,6 +131,11 @@ str* _client_new(client_info_t* ci,b2b_notify_t b2b_cback,
 		CONT_COPY(dlg, dlg->from_dname, ci->from_dname);
 	if(ci->dst_uri.s)
 		CONT_COPY(dlg, dlg->proxy, ci->dst_uri);
+	/* the request URI of the first request: a request sent again before any
+	 * answer gave a Contact (the INVITE with credentials after a 401/407)
+	 * must go to the same one */
+	if(ci->req_uri.s && ci->req_uri.len)
+		CONT_COPY(dlg, dlg->ruri, ci->req_uri);
 	CONT_COPY(dlg, dlg->tag[CALLER_LEG], from_tag);
 	CONT_COPY(dlg, dlg->contact[CALLER_LEG], ci->local_contact);
 
@@ -350,6 +355,14 @@ dlg_t* b2b_client_build_dlg(b2b_dlg_t* dlg, dlg_leg_t* leg, unsigned int maxfwd)
 
 		LM_DBG("Rem_target = %.*s\n", leg->contact.len, leg->contact.s);
 		td->rem_target = leg->contact;
+	}
+	else if(dlg->ruri.s && dlg->ruri.len)
+	{
+		/* no leg yet: the far end has not given a Contact. Without a target
+		 * tm falls back to the To URI, which has none of the parameters of
+		 * the request URI (transport=tls, user=phone) and is not the URI
+		 * the digest of an Authorization header was computed over. */
+		td->rem_target = dlg->ruri;
 	}
 	td->state= DLG_CONFIRMED ;
 	td->send_sock = dlg->send_sock;
