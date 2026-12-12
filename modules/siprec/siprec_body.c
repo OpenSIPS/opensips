@@ -263,11 +263,13 @@ static int srs_build_xml(struct src_sess *sess, struct srec_buffer *buf)
 		if (sess->participants[p].xml_val.s)
 			SIPREC_COPY_STR(sess->participants[p].xml_val, buf);
 		else {
+			/* the AoR and the display name come from the From/To headers of
+			 * the call, so they must be escaped */
 			SIPREC_COPY("\t\t<nameID aor=\"", buf);
-			SIPREC_COPY_STR(sess->participants[p].aor, buf);
+			SIPREC_COPY_VAL(sess->participants[p].aor, buf);
 			if (sess->participants[p].name.s) {
 				SIPREC_COPY("\">\r\n\t\t\t<name>", buf);
-				SIPREC_COPY_STR(sess->participants[p].name, buf);
+				SIPREC_COPY_VAL(sess->participants[p].name, buf);
 				SIPREC_COPY("</name>\r\n\t\t</nameID>", buf);
 			} else
 				SIPREC_COPY("\"/>", buf);
