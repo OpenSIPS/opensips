@@ -298,6 +298,8 @@ int src_add_participant(struct src_sess *sess, str *aor, str *name,
 					str *xml_val, siprec_uuid *uuid, time_t *start)
 {
 	struct src_part *part;
+	str dname;
+
 	if (sess->participants_no >= SRC_MAX_PARTICIPANTS) {
 		LM_ERR("no more space for new participants (have %d)!\n",
 				sess->participants_no);
@@ -330,14 +332,16 @@ int src_add_participant(struct src_sess *sess, str *aor, str *name,
 		part->aor.len = aor->len;
 		memcpy(part->aor.s, aor->s, aor->len);
 		if (name && name->len) {
-			/* remove the quotes, if provided */
-			if (name->len > 2 && name->s[0] == '"') {
-				name->s++;
-				name->len -= 2;
+			/* remove the quotes, if provided - work on a copy, as name
+			 * may point inside the parsed From/To header of the message */
+			dname = *name;
+			if (dname.len > 2 && dname.s[0] == '"') {
+				dname.s++;
+				dname.len -= 2;
 			}
-			part->name.len = name->len;
+			part->name.len = dname.len;
 			part->name.s = part->aor.s + part->aor.len;
-			memcpy(part->name.s, name->s, name->len);
+			memcpy(part->name.s, dname.s, dname.len);
 		}
 	}
 	if (start)
