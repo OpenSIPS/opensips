@@ -1876,6 +1876,7 @@ void destroy_b2b_htables(void)
 		for(i= 0; i< server_hsize; i++)
 		{
 			lock_destroy(&server_htable[i].lock);
+			b2be_gone_destroy(&server_htable[i]);
 			dlg = server_htable[i].first;
 			while(dlg)
 			{
@@ -1902,6 +1903,7 @@ void destroy_b2b_htables(void)
 		for(i = 0; i< client_hsize; i++)
 		{
 			lock_destroy(&client_htable[i].lock);
+			b2be_gone_destroy(&client_htable[i]);
 			dlg = client_htable[i].first;
 			while(dlg)
 			{

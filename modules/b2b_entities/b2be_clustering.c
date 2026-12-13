@@ -39,6 +39,7 @@
 #include "b2b_entities.h"
 #include "b2be_db.h"
 #include "../../pt.h"
+#include "../../timer.h"
 
 #define NO_REPL_CONSTANT_STRS 10
 
@@ -402,6 +403,81 @@ static inline int b2be_is_early_replica(const b2b_dlg_t *dlg)
 		!dlg->uac_tran && !dlg->uas_tran;
 }
 
+/* The CREATE and the DELETE of an entity are sent by the processes that
+ * handled its replies, each once it released the entity, and are handled
+ * here by any process: the DELETE may be handled first, or while the
+ * CREATE is. A CREATE handled after the DELETE would bring back an entity
+ * that nothing deletes any more, so the keys deleted lately are kept in
+ * their bucket, under its lock, for this many seconds. An entity is copied
+ * while it rings, so its CREATE and its DELETE can be milliseconds apart. */
+#define B2BE_GONE_LIFETIME 32
+
+struct b2be_gone {
+	str key;
+	unsigned int expires;
+	struct b2be_gone *next;
+};
+
+static void b2be_gone_prune(b2b_entry_t *bucket)
+{
+	struct b2be_gone **pp = &bucket->gone, *g;
+	unsigned int now = get_ticks();
+
+	while ((g = *pp)) {
+		if (g->expires <= now) {
+			*pp = g->next;
+			shm_free(g);
+		} else {
+			pp = &g->next;
+		}
+	}
+}
+
+static struct b2be_gone *b2be_gone_find(b2b_entry_t *bucket, int type,
+	const str *key)
+{
+	struct b2be_gone *g;
+
+	b2be_gone_prune(bucket);
+	for (g = bucket->gone; g; g = g->next)
+		if (type == B2B_SERVER ? b2be_server_key_match(&g->key, key) :
+				str_match(&g->key, key))
+			return g;
+	return NULL;
+}
+
+/* remembers that the entity of @key was deleted */
+static void b2be_gone_add(b2b_entry_t *bucket, int type, const str *key)
+{
+	struct b2be_gone *g;
+
+	g = b2be_gone_find(bucket, type, key);
+	if (!g) {
+		g = shm_malloc(sizeof *g + key->len);
+		if (!g) {
+			LM_ERR("no more shm, a late copy of [%.*s] may be kept\n",
+				key->len, key->s);
+			return;
+		}
+		g->key.s = (char *)(g + 1);
+		memcpy(g->key.s, key->s, key->len);
+		g->key.len = key->len;
+		g->next = bucket->gone;
+		bucket->gone = g;
+	}
+	g->expires = get_ticks() + B2BE_GONE_LIFETIME;
+}
+
+void b2be_gone_destroy(b2b_entry_t *bucket)
+{
+	struct b2be_gone *g;
+
+	while ((g = bucket->gone)) {
+		bucket->gone = g->next;
+		shm_free(g);
+	}
+}
+
 static inline void unpack_update_fields(bin_packet_t *packet, b2b_dlg_t *dlg)
 {
 	str s;
@@ -436,6 +512,7 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	str b2be_key;
 	dlg_leg_t leg, *new_leg = NULL;
 	int ver = get_bin_pkg_version(packet);
+	int rc = 0;
 
 	if (!dlg) {
 		memset(&tmp_dlg, 0, sizeof(b2b_dlg_t));
@@ -574,23 +651,37 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 
 	B2BE_LOCK_GET(htable, hash_index);
 
+	/* the entity was looked up without the lock held: it may have been
+	 * deleted since (or before, see b2be_gone_add()), or created or
+	 * confirmed by another process */
+	if (b2be_gone_find(&htable[hash_index], type, &b2be_key)) {
+		LM_DBG("Entity [%.*s] already deleted, dropping its copy\n",
+			b2be_key.len, b2be_key.s);
+		B2BE_LOCK_RELEASE(htable, hash_index);
+		goto drop;
+	}
+	old_dlg = b2be_search_key(htable, hash_index, local_index, type,
+		&b2be_key);
+	if (promote ? !old_dlg || !b2be_is_early_replica(old_dlg) : !!old_dlg) {
+		LM_DBG("Entity [%.*s] already %s, dropping this copy\n",
+			b2be_key.len, b2be_key.s, old_dlg ? "created" : "gone");
+		B2BE_LOCK_RELEASE(htable, hash_index);
+		goto drop;
+	}
+
 	if (promote) {
-		old_dlg = b2be_search_key(htable, hash_index, local_index, type,
-			&b2be_key);
-		if (old_dlg && b2be_is_early_replica(old_dlg)) {
-			if (old_dlg->ref) {
-				LM_WARN("Early entity [%.*s] is in use, not replacing it\n",
-					b2be_key.len, b2be_key.s);
-				B2BE_LOCK_RELEASE(htable, hash_index);
-				goto error;
-			}
-			/* the logic stays attached to the entity */
-			new_dlg->b2b_cback = old_dlg->b2b_cback;
-			new_dlg->param = old_dlg->param;
-			new_dlg->free_param = old_dlg->free_param;
-			old_dlg->free_param = NULL;
-			b2b_delete_record(old_dlg, htable, hash_index);
+		if (old_dlg->ref) {
+			LM_WARN("Early entity [%.*s] is in use, not replacing it\n",
+				b2be_key.len, b2be_key.s);
+			B2BE_LOCK_RELEASE(htable, hash_index);
+			goto error;
 		}
+		/* the logic stays attached to the entity */
+		new_dlg->b2b_cback = old_dlg->b2b_cback;
+		new_dlg->param = old_dlg->param;
+		new_dlg->free_param = old_dlg->free_param;
+		old_dlg->free_param = NULL;
+		b2b_delete_record(old_dlg, htable, hash_index);
 	}
 
 	/* an early entity is not written to the database (as on the node that
@@ -612,6 +703,8 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 	return 0;
 
 error:
+	rc = -1;
+drop:
 	if (new_leg)
 		shm_free(new_leg);
 	if (new_dlg) {
@@ -620,7 +713,7 @@ error:
 			shm_free(new_dlg->logic_key.s);
 		shm_free(new_dlg);
 	}
-	return -1;
+	return rc;
 }
 
 static inline int recv_b2bl_param_update(bin_packet_t *packet, b2b_dlg_t *dlg)
@@ -747,6 +840,9 @@ int receive_entity_delete(bin_packet_t *packet)
 	}
 
 	B2BE_LOCK_GET(htable, hash_index);
+
+	/* a CREATE of this entity may still be on its way */
+	b2be_gone_add(&htable[hash_index], type, b2be_key);
 
 	dlg = b2be_search_key(htable, hash_index, local_index, type, b2be_key);
 	if (!dlg) {

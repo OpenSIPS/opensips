@@ -138,12 +138,16 @@ typedef struct b2b_dlg
 	int                  deleted;
 }b2b_dlg_t;
 
+struct b2be_gone;
+
 typedef struct b2b_entry
 {
 	b2b_dlg_t* first;
 	gen_lock_t lock;
 	int locked_by;
 	int checked;
+	/* keys of entities another node deleted lately, see b2be_clustering.c */
+	struct b2be_gone *gone;
 }b2b_entry_t;
 
 typedef b2b_entry_t* b2b_table;

@@ -73,5 +73,7 @@ int replicate_entity_update_pack(b2b_dlg_t *dlg, int etype, str *b2bl_param,
 void replicate_send(bin_packet_t *packet);
 void replicate_entity_delete(b2b_dlg_t *dlg, int etype, unsigned int hash_index,
 	bin_packet_t *storage);
+/* frees the deleted keys a bucket remembers */
+void b2be_gone_destroy(b2b_entry_t *bucket);
 
 #endif /* _B2BE_CLUSTERING_H_ */
