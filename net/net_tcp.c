@@ -36,6 +36,7 @@
 #include <time.h>   /*time() */
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include <string.h>
 #include <strings.h>
 #include <pthread.h>
@@ -420,7 +421,7 @@ int tcp_dispatch_msg(char *msg, int len,
 	struct tcp_ipc_payload *payload;
 	struct tcp_connection *conn = NULL;
 	unsigned int alloc_len;
-	int n;
+	int n, fd, tries;
 	uintptr_t payload_ptr;
 
 	if (len < 0) {
@@ -463,8 +464,32 @@ int tcp_dispatch_msg(char *msg, int len,
 	}
 
 	payload_ptr = (uintptr_t)payload;
-	n = send(tcp_worker_dispatch ? tcp_dispatch_pick_fd() : tcp_dispatch_sock[1],
-		&payload_ptr, sizeof(payload_ptr), 0);
+	fd = tcp_worker_dispatch ? tcp_dispatch_pick_fd() : tcp_dispatch_sock[1];
+	n = send(fd, &payload_ptr, sizeof(payload_ptr), 0);
+	/* The socket to the worker(s) is full: they are behind, as when thousands
+	 * of connections come back at once after a restart. Wait for room, up
+	 * to two seconds. Giving up at once loses a SIP message on a transport
+	 * that does not lose messages, and the caller then closes the
+	 * connection the message came on; while we wait here the sender is
+	 * held back by TCP itself. With a socket per worker, another worker
+	 * may have room: try the next one first. */
+	for (tries = 0; n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK ||
+			errno == EINTR) && tries < 200; tries++) {
+		struct pollfd pf;
+
+		if (tcp_worker_dispatch) {
+			fd = tcp_dispatch_pick_fd();
+			n = send(fd, &payload_ptr, sizeof(payload_ptr), 0);
+			if (n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK &&
+					errno != EINTR))
+				break;
+		}
+		pf.fd = fd;
+		pf.events = POLLOUT;
+		pf.revents = 0;
+		poll(&pf, 1, 10);
+		n = send(fd, &payload_ptr, sizeof(payload_ptr), 0);
+	}
 	if (n != (int)sizeof(payload_ptr)) {
 		LM_ERR("failed to dispatch TCP message to worker socket: %s\n",
 			(n < 0) ? strerror(errno) : "short write");
