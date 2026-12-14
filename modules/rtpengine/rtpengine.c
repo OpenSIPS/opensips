@@ -1574,6 +1574,10 @@ void rtpengine_timer(unsigned int ticks, void *param)
 /* hack to get the rtpengine node used for the offer */
 static pv_spec_t media_pvar;
 
+/* call-id of the RTP relay command being sent: passed as is, as it may hold
+ * spaces, which separate the flags in the flags string */
+static str *rtpe_relay_callid;
+
 static int mod_preinit(void)
 {
 	static str rtpengine_relay_pvar_str = str_init("$var(___rtpengine_relay_var__)");
@@ -2940,6 +2944,8 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 	struct rtpe_ignore_node *ignore_list = NULL;
 	int ret, forced_socket;
 	memset(&ng_flags, 0, sizeof(ng_flags));
+	if (rtpe_relay_callid)
+		ng_flags.call_id = *rtpe_relay_callid;
 	error.len = 0;
 	error.s = "";
 
@@ -5318,8 +5324,7 @@ static str *rtpengine_get_call_flags(struct rtp_relay_session *sess,
 	char *p;
 	str b;
 
-	ret.s = pkg_malloc((sess->callid? (9/* 'call-id= ' */ + sess->callid->len): 0) +
-			(sess->from_tag? (10/* 'from-tag= ' */ + sess->from_tag->len): 0) +
+	ret.s = pkg_malloc((sess->from_tag? (10/* 'from-tag= ' */ + sess->from_tag->len): 0) +
 			(sess->to_tag? (8/* 'to-tag= ' */ + sess->to_tag->len): 0) +
 			(in_iface? (10/* 'in-iface= ' */ + in_iface->len): 0) +
 			(out_iface? (11/* 'out-iface= ' */ + out_iface->len): 0) +
@@ -5331,7 +5336,6 @@ static str *rtpengine_get_call_flags(struct rtp_relay_session *sess,
 	if (!ret.s)
 		return NULL;
 	p = ret.s;
-	RTPE_APPEND_STRP("call-id", sess->callid);
 	RTPE_APPEND_STRP("from-tag", sess->from_tag);
 	RTPE_APPEND_STRP("to-tag", sess->to_tag);
 	RTPE_APPEND_STRP("in-iface", in_iface);
@@ -5400,8 +5404,10 @@ static int rtpengine_api_offer(struct rtp_relay_session *sess,
 			global_flags, flags, extra_flags);
 	if (!newflags)
 		return -1;
+	rtpe_relay_callid = sess->callid;
 	ret = rtpengine_offer_answer_body(sess->msg, newflags, node,
 			&media_pvar, sess->body, body, rset, OP_OFFER);
+	rtpe_relay_callid = NULL;
 	pkg_free(newflags->s);
 	if (ret >= 0) {
 		if (pv_get_spec_value(sess->msg, &media_pvar, &val) >= 0)
@@ -5431,8 +5437,10 @@ static int rtpengine_api_answer(struct rtp_relay_session *sess,
 			global_flags, flags, extra_flags);
 	if (!newflags)
 		return -1;
+	rtpe_relay_callid = sess->callid;
 	ret = rtpengine_offer_answer_body(sess->msg, newflags, &server->node,
 			NULL, sess->body, body, rset, OP_ANSWER);
+	rtpe_relay_callid = NULL;
 	pkg_free(newflags->s);
 	return ret;
 }
@@ -5456,7 +5464,9 @@ static int rtpengine_api_delete(struct rtp_relay_session *sess, struct rtp_relay
 	if (!newflags)
 		return -1;
 	msg = (sess->msg?sess->msg:get_dummy_sip_msg());
+	rtpe_relay_callid = sess->callid;
 	ret = rtpengine_delete(msg, newflags, rset, &server->node, NULL);
+	rtpe_relay_callid = NULL;
 	if (is_dummy_sip_msg(msg) == 0)
 		release_dummy_sip_msg(msg);
 	pkg_free(newflags->s);
