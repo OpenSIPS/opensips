@@ -143,9 +143,11 @@ FILE* mi_init_fifo_server(char *fifo_name, int fifo_mode,
 	FILE *fifo_stream;
 
 
-	/* allocate all static buffers */
+	/* allocate all static buffers; the reply name buffer holds the reply
+	 * dir followed by a reply file name of up to MAX_MI_FILENAME - 1 chars */
+	reply_fifo_len = strlen(fifo_reply_dir);
 	mi_buf = pkg_malloc(MAX_MI_FIFO_BUFFER + 1);
-	reply_fifo_s = pkg_malloc(MAX_MI_FILENAME);
+	reply_fifo_s = pkg_malloc(reply_fifo_len + MAX_MI_FILENAME);
 	if ( mi_buf==NULL|| reply_fifo_s==NULL) {
 		LM_ERR("no more private memory\n");
 		return 0;
@@ -162,7 +164,6 @@ FILE* mi_init_fifo_server(char *fifo_name, int fifo_mode,
 	}
 
 	/* init fifo reply dir buffer */
-	reply_fifo_len = strlen(fifo_reply_dir);
 	memcpy( reply_fifo_s, fifo_reply_dir, reply_fifo_len);
 
 	if (signal(SIGHUP, mi_sig_hup) == SIG_ERR ) {
@@ -446,8 +447,8 @@ static inline char *get_reply_filename( char * file, int len )
 		return 0;
 	}
 
-	if (reply_fifo_len + len + 1 > MAX_MI_FILENAME) {
-		LM_ERR("reply fifoname too long %d\n",reply_fifo_len + len);
+	if (len + 1 > MAX_MI_FILENAME) {
+		LM_ERR("reply fifo file name too long %d\n", len);
 		return 0;
 	}
 
