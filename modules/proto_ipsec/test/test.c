@@ -198,7 +198,11 @@ static struct ipsec_ctx *test_ipsec_ctx(struct ipsec_user **user,
 		return NULL;
 	}
 	/* the creation reference stays ours, the user (and tmp) list add theirs */
-	ipsec_ctx_push_user(*user, ctx, state);
+	if (ipsec_ctx_push_user(*user, ctx, state) < 0) {
+		IPSEC_CTX_UNREF(ctx);
+		ipsec_release_user(*user);
+		return NULL;
+	}
 	return ctx;
 }
 
@@ -291,7 +295,7 @@ static void test_ipsec_ctx_release_tmp(void)
 	ok(find_user(&ip) == NULL, "user released with its last ctx");
 }
 
-/* an association confirmed before its tmp entry is removed stays in its user */
+/* A confirmed association owns its user-list and contact references. */
 static void test_ipsec_ctx_confirmed_tmp(void)
 {
 	struct ipsec_user *user;
@@ -304,12 +308,10 @@ static void test_ipsec_ctx_confirmed_tmp(void)
 	if (!ctx)
 		return;
 
-	lock_get(&ctx->lock);
-	ctx->state = IPSEC_STATE_OK;
-	lock_release(&ctx->lock);
+	ok(ipsec_ctx_bind(ctx, NULL, NULL) == 0, "confirm tmp ctx");
 	ipsec_ctx_timer(get_ticks() + ipsec_tmp_timeout + 1, NULL);
-	ok(ctx->state == IPSEC_STATE_OK && ctx->ref == 2,
-			"timer drops only the tmp reference of a confirmed ctx");
+	ok(ctx->state == IPSEC_STATE_OK && ctx->contacts == 1 && ctx->ref == 3,
+			"timer leaves a confirmed ctx and its owners intact");
 
 	memset(&ri, 0, sizeof ri);
 	ri.src_port = ctx->ue.port_c;
@@ -319,39 +321,46 @@ static void test_ipsec_ctx_confirmed_tmp(void)
 	if (found)
 		IPSEC_CTX_UNREF(found);
 
-	ok(ipsec_ctx_unlink(user, ctx->ue.port_c) == 1 && ctx->ref == 1,
-			"confirmed ctx is removed with its list reference");
+	ipsec_ctx_unbind(ctx);
+	ok(ctx->ref == 1 && ctx->state == IPSEC_STATE_DETACHED,
+			"removing the contact releases the user-list and contact references");
 	ip = ctx->ue.ip;
 	IPSEC_CTX_UNREF(ctx);
 	ipsec_release_user(user);
 	ok(find_user(&ip) == NULL, "user released with its last ctx");
 }
 
-/* an SA shared by several contacts of the user is removed only once */
-static void test_ipsec_ctx_unlink_shared(void)
+/* A shared SA stays usable until its final contact is removed. */
+static void test_ipsec_ctx_shared(void)
 {
 	struct ipsec_user *user;
 	struct ipsec_ctx *ctx, *found;
 	struct receive_info ri;
 	struct ip_addr ip;
-	int ref;
-
-	ctx = test_ipsec_ctx(&user, IPSEC_STATE_OK);
+	ctx = test_ipsec_ctx(&user, IPSEC_STATE_TMP);
 	ok(ctx != NULL, "ctx created");
 	if (!ctx)
 		return;
-	ref = ctx->ref;
 
-	ok(ipsec_ctx_unlink(user, ctx->ue.port_c) == 1 && ctx->ref == ref - 1,
-			"first contact removes the SA and its list reference");
-	ok(ipsec_ctx_unlink(user, ctx->ue.port_c) == 0 && ctx->ref == ref - 1,
-			"second contact finds no SA and keeps our reference");
+	ok(ipsec_ctx_bind(ctx, NULL, NULL) == 0, "attach first contact");
+	ok(ipsec_ctx_bind(ctx, NULL, NULL) == 0, "attach second contact");
+	ok(ctx->contacts == 2 && ctx->ref == 4, "both contacts own references");
+	ipsec_ctx_unbind(ctx);
+	ok(ctx->contacts == 1 && ctx->ref == 3 && ctx->state == IPSEC_STATE_OK,
+			"first removal keeps the SA for the other contact");
 
 	memset(&ri, 0, sizeof ri);
 	ri.src_port = ctx->ue.port_c;
 	ri.dst_port = ctx->me.port_s;
 	found = ipsec_get_ctx_user(user, &ri);
-	ok(found == NULL, "removed SA is not found in the user");
+	ok(found == ctx, "remaining contact can still find the SA");
+	if (found)
+		IPSEC_CTX_UNREF(found);
+	ipsec_ctx_unbind(ctx);
+	ok(ctx->contacts == 0 && ctx->ref == 1 && ctx->state == IPSEC_STATE_DETACHED,
+			"last removal detaches the SA");
+	found = ipsec_get_ctx_user(user, &ri);
+	ok(found == NULL, "detached SA is no longer found in the user");
 	if (found)
 		IPSEC_CTX_UNREF(found);
 
@@ -376,5 +385,5 @@ void mod_tests(void)
 	test_ipsec_ctx_lookup_ref();
 	test_ipsec_ctx_release_tmp();
 	test_ipsec_ctx_confirmed_tmp();
-	test_ipsec_ctx_unlink_shared();
+	test_ipsec_ctx_shared();
 }

@@ -23,7 +23,6 @@
 #include <unistd.h>
 #include <netinet/tcp.h>
 #include <poll.h>
-#include <fcntl.h>
 
 #include "../../pt.h"
 #include "../../timer.h"
@@ -49,12 +48,24 @@
 #define IPSEC_CTX_TM_PUT(t, ctx) tm_ipsec.t_ctx_put_ptr(t, ipsec_ctx_tm_idx, ctx)
 
 
-extern int is_tcp_main;
 static int ipsec_default_client_port = 0;
 static int ipsec_default_server_port = 0;
 static str ipsec_allowed_algorithms;
 static struct tm_binds tm_ipsec;
 static usrloc_api_t ul_ipsec;
+/* Separate API export preserves the layout used by existing usrloc clients. */
+static int (*ipsec_put_contact_keys)(ucontact_t *, const str *,
+		const int_str_t *, unsigned int);
+/* Shared by workers; serializes attachments and restore lookup/create. */
+struct ipsec_binding {
+	struct list_head list;
+	uint64_t id;
+	str domain;
+	struct ipsec_ctx *ctx;
+};
+static struct list_head *ipsec_bindings;
+static gen_lock_t *ipsec_bindings_lock;
+
 static int ipsec_ctx_tm_idx = -1;
 
 static int ipsec_port = IPSEC_DEFAULT_PORT;
@@ -62,7 +73,6 @@ static int mod_init(void);
 static void mod_destroy(void);
 static int proto_ipsec_init(struct proto_info *pi);
 static int proto_ipsec_init_listener(struct socket_info *si);
-static int proto_ipsec_bind_listener(struct socket_info *si);
 static int proto_ipsec_send(const struct socket_info* source,
 		char* buf, unsigned int len, const union sockaddr_union* to,
 		unsigned int id, struct sip_msg *msg);
@@ -72,7 +82,7 @@ static void ipsec_usrloc_handler(void *binding, ul_cb_type type, ul_cb_extra *_)
 int ipsec_tmp_timeout = IPSEC_DEFAULT_TMP_TOUT;
 
 static int ipsec_aka_auth_match_f(const struct authenticate_body *auth,
-    const struct match_auth_hf_desc *md);
+	const struct match_auth_hf_desc *md);
 static struct match_auth_hf_desc ipsec_aka_auth_match =
 	MATCH_AUTH_HF(ipsec_aka_auth_match_f, NULL);
 
@@ -252,6 +262,19 @@ static int mod_init(void)
 		LM_ERR("can't load usrloc API\n");
 		return -1;
 	}
+	ipsec_put_contact_keys = (int (*)(ucontact_t *, const str *,
+	        const int_str_t *, unsigned int))find_export("ul_put_ucontact_keys", 0);
+	if (!ipsec_put_contact_keys) {
+		LM_ERR("updated usrloc module with atomic contact keys API required\n");
+		return -1;
+	}
+
+	ipsec_bindings = shm_malloc(sizeof *ipsec_bindings);
+	ipsec_bindings_lock = lock_alloc();
+	if (!ipsec_bindings || !ipsec_bindings_lock ||
+			!lock_init(ipsec_bindings_lock))
+		return -1;
+	INIT_LIST_HEAD(ipsec_bindings);
 
 	if (ul_ipsec.register_ulcb(UL_CONTACT_INSERT|UL_CONTACT_UPDATE|
 			UL_CONTACT_DELETE|UL_CONTACT_EXPIRE, ipsec_usrloc_handler) < 0) {
@@ -351,7 +374,6 @@ static int proto_ipsec_init(struct proto_info *pi)
 	pi->default_port		= ipsec_port;
 
 	pi->tran.init_listener	= proto_ipsec_init_listener;
-	pi->tran.bind_listener	= proto_ipsec_bind_listener;
 	pi->tran.dst_attr		= tcp_conn_fcntl;
 	pi->tran.send			= proto_ipsec_send;
 
@@ -367,30 +389,8 @@ static int proto_ipsec_init(struct proto_info *pi)
 
 static int proto_ipsec_init_listener(struct socket_info *si)
 {
-	int ret;
-	/* force reuse port for all connections */
-	si->flags |= SI_REUSEPORT;
-	ret = tcp_init_listener(si);
-	if (ret < 0) {
-		LM_ERR("cannot initialize IPSec TCP listener\n");
-		return ret;
-	}
-	si->extra_data = (void *)(long)si->socket;
-	si->socket = -1;
-	/* re-initialize as UDP now */
-	return udp_init_listener(si, O_NONBLOCK);
-}
-
-static int proto_ipsec_bind_listener(struct socket_info *si)
-{
-	int socket = si->socket; /* backup socket */
-	if (udp_bind_listener(si) < 0)
-		return -1;
-	if (is_tcp_main) {
-		if (tcp_bind_listener(si) < 0)
-			return -1;
-		si->socket = socket;
-	}
+	/* The hidden UDP and TCP listeners own the sockets. Keep the pair
+	 * in extra_data for receive-side lookup and for sending. */
 	return 0;
 }
 
@@ -478,7 +478,7 @@ static int proto_ipsec_send(const struct socket_info* source,
 }
 
 static int ipsec_aka_auth_match_f(const struct authenticate_body *auth,
-    const struct match_auth_hf_desc *md)
+	const struct match_auth_hf_desc *md)
 {
 	return ALG_IS_AKAv1(auth->algorithm);
 }
@@ -768,14 +768,18 @@ static int w_ipsec_create(struct sip_msg *msg, int *_port_ps, int *_port_pc,
 	ret = -2;
 	ss = find_ipsec_socket_info(&req->rcv.dst_ip, port_ps, port_pc, prev_port_pc);
 	if (!ss) {
-			LM_INFO("could not find a server listener on %s:%d!\n",
-				ip_addr2a(&req->rcv.dst_ip), port_ps);
+		LM_ERR("no eligible IPSec server listener on %s:%d "
+			"(excluded client ports %d and %hu); protected rekey needs "
+			"three eligible local ports\n", ip_addr2a(&req->rcv.dst_ip),
+			port_ps, port_pc, prev_port_pc);
 		goto release_user;
 	}
 	sc = find_ipsec_socket_info(&req->rcv.dst_ip, port_pc, ss->port_no, prev_port_pc);
 	if (!sc) {
-		LM_INFO("could not find a client listener on %s:%d!\n",
-				ip_addr2a(&req->rcv.dst_ip), port_pc);
+		LM_ERR("no eligible IPSec client listener on %s:%d "
+			"(excluded server %hu and previous client %hu); configure "
+			"another client port and avoid pinning the previous port\n",
+			ip_addr2a(&req->rcv.dst_ip), port_pc, ss->port_no, prev_port_pc);
 		goto release_user;
 	}
 
@@ -812,7 +816,8 @@ static int w_ipsec_create(struct sip_msg *msg, int *_port_ps, int *_port_pc,
 		goto close;
 	}
 	/* add the context as temporarily */
-	ipsec_ctx_push_user(user, ctx, IPSEC_STATE_TMP);
+	if (ipsec_ctx_push_user(user, ctx, IPSEC_STATE_TMP) < 0)
+		goto close;
 	ipsec_sock_close(sock);
 
 	ipsec_release_user(user);
@@ -1105,6 +1110,7 @@ static int ipsec_handle_register(struct sip_msg *msg, struct socket_info *si)
 	case IPSEC_STATE_OK:
 		break;
 	case IPSEC_STATE_INVALID:
+	case IPSEC_STATE_DETACHED:
 		LM_WARN("received message on an expired association!\n");
 		goto drop_release;
 	case IPSEC_STATE_NEW:
@@ -1123,13 +1129,13 @@ NOTE 13: According to clause 7.4 on SA handling, at most six SAs per direction p
 a P-CSCF for one IMPI at any one time.
 */
 
-	/* pushing in global context, with the reference of the lookup */
-	ipsec_ctx_push(ctx);
+	/* Transfer the owned lookup reference into the processing slot. */
 	lock_release(&ctx->lock);
+	ipsec_ctx_push(ctx);
+	ipsec_release_user(user);
 
 	if (extend_tmp)
 		ipsec_ctx_extend_tmp(ctx);
-	ipsec_release_user(user);
 
 	/* we need to add the integrity-protected - search for Authorization header */
 	if (!is_secure) {
@@ -1277,7 +1283,7 @@ static struct ipsec_user *ipsec_usrloc_get_user(ucontact_t *contact)
 	return ipsec_get_user(ip, &impi, &impu);
 }
 
-static void ipsec_usrloc_restore(ucontact_t *contact)
+static struct ipsec_ctx *ipsec_usrloc_restore(ucontact_t *contact)
 {
 	str ck, ik;
 	int spi_pc, spi_ps, port_pc;
@@ -1296,34 +1302,54 @@ static void ipsec_usrloc_restore(ucontact_t *contact)
 	sa.mechanism_str = str_init("ipsec-3gpp");
 	sa.ts3gpp.pref = 1000;
 	sa.ts3gpp.pref_str = str_init("1000");
-	ck = UL_GET_S(contact, ipsec_usrloc_ck, "CK");
-	ik = UL_GET_S(contact, ipsec_usrloc_ik, "IK");
-	sa.ts3gpp.alg_str = UL_GET_S(contact, ipsec_usrloc_alg, "ALG");
+	ck = UL_GET_S_RET(contact, ipsec_usrloc_ck, "CK", return NULL);
+	ik = UL_GET_S_RET(contact, ipsec_usrloc_ik, "IK", return NULL);
+	sa.ts3gpp.alg_str = UL_GET_S_RET(contact, ipsec_usrloc_alg, "ALG", return NULL);
 	sa.ts3gpp.prot_str = str_init("esp");
 	sa.ts3gpp.mod_str = str_init("trans");
-	sa.ts3gpp.ealg_str = UL_GET_S(contact, ipsec_usrloc_ealg, "EALG");
-	spi_pc = UL_GET_I(contact, ipsec_usrloc_spi_pc, "SPI-PC");
-	spi_ps = UL_GET_I(contact, ipsec_usrloc_spi_ps, "SPI-PS");
-	sa.ts3gpp.spi_c = UL_GET_I(contact, ipsec_usrloc_spi_uc, "SPI-UC");
-	sa.ts3gpp.spi_s = UL_GET_I(contact, ipsec_usrloc_spi_us, "SPI-US");
-	port_pc = UL_GET_I(contact, ipsec_usrloc_port_pc, "port_pc");
-	sa.ts3gpp.port_c = UL_GET_I(contact, ipsec_usrloc_port_uc, "port_uc");
-	sa.ts3gpp.port_s = UL_GET_I(contact, ipsec_usrloc_port_us, "port_us");
+	sa.ts3gpp.ealg_str = UL_GET_S_RET(contact, ipsec_usrloc_ealg, "EALG", return NULL);
+	spi_pc = UL_GET_I_RET(contact, ipsec_usrloc_spi_pc, "SPI-PC", return NULL);
+	spi_ps = UL_GET_I_RET(contact, ipsec_usrloc_spi_ps, "SPI-PS", return NULL);
+	sa.ts3gpp.spi_c = UL_GET_I_RET(contact, ipsec_usrloc_spi_uc, "SPI-UC", return NULL);
+	sa.ts3gpp.spi_s = UL_GET_I_RET(contact, ipsec_usrloc_spi_us, "SPI-US", return NULL);
+	port_pc = UL_GET_I_RET(contact, ipsec_usrloc_port_pc, "port_pc", return NULL);
+	sa.ts3gpp.port_c = UL_GET_I_RET(contact, ipsec_usrloc_port_uc, "port_uc", return NULL);
+	sa.ts3gpp.port_s = UL_GET_I_RET(contact, ipsec_usrloc_port_us, "port_us", return NULL);
 
 	ss = (struct socket_info *)contact->sock;
+	if (!ss)
+		return NULL;
 	sc = find_ipsec_socket_info(&ss->address, port_pc, 0, 0);
 	if (!sc) {
 		LM_INFO("could not find a client listener on %.*s:%d!\n",
 				ss->name.len, ss->name.s, port_pc);
-		return;
+		return NULL;
 	}
 
 	user = ipsec_usrloc_get_user(contact);
 	if (!user) {
 		LM_ERR("could not get new user\n");
-		return;
+		return NULL;
 	}
 
+	/* The attachment lock serializes restore lookup/create across all IMPUs. */
+	ctx = ipsec_ctx_find_spi(user, spi_pc, spi_ps);
+	if (ctx) {
+		if (ctx->server != ss || ctx->client != sc ||
+				ctx->ue.port_c != sa.ts3gpp.port_c ||
+				ctx->ue.port_s != sa.ts3gpp.port_s ||
+				ctx->ue.spi_c != sa.ts3gpp.spi_c ||
+				ctx->ue.spi_s != sa.ts3gpp.spi_s ||
+				!str_match(&ctx->ck, &ck) || !str_match(&ctx->ik, &ik) ||
+				!str_match(_str(ctx->alg->name), &sa.ts3gpp.alg_str) ||
+				!str_match(_str(ctx->ealg->name), &sa.ts3gpp.ealg_str)) {
+			LM_ERR("conflicting restored IPSec metadata\n");
+			ipsec_ctx_release(ctx);
+			goto release_user;
+		}
+		ipsec_release_user(user);
+		return ctx;
+	}
 	ctx = ipsec_ctx_new(&sa, &user->ip, ss, sc, &ck, &ik, spi_pc, spi_ps);
 	if (!ctx) {
 		LM_ERR("could not allocate new IPSec ctx\n");
@@ -1342,113 +1368,136 @@ static void ipsec_usrloc_restore(ucontact_t *contact)
 		goto close;
 
 	/* add the context as temporarily */
-	ipsec_ctx_push_user(user, ctx, IPSEC_STATE_OK);
+	if (ipsec_ctx_push_user(user, ctx, IPSEC_STATE_TMP) < 0)
+		goto close;
 	ipsec_sock_close(sock);
-	/* the user's list keeps its own reference */
-	ipsec_ctx_release(ctx);
-
 	ipsec_release_user(user);
-	return;
+	return ctx;
 close:
 	ipsec_sock_close(sock);
 release_ctx:
 	ipsec_ctx_release(ctx);
 release_user:
 	ipsec_release_user(user);
+	return NULL;
+}
+
+static struct ipsec_binding *ipsec_binding_find(ucontact_t *contact)
+{
+	struct list_head *it;
+	struct ipsec_binding *binding;
+	list_for_each(it, ipsec_bindings) {
+		binding = list_entry(it, struct ipsec_binding, list);
+		if (binding->id == contact->contact_id &&
+				str_match(&binding->domain, contact->domain))
+			return binding;
+	}
+	return NULL;
+}
+
+static int ipsec_usrloc_metadata(struct ipsec_ctx *ctx, void *param)
+{
+	ucontact_t *contact = param;
+	str keys[] = {ipsec_usrloc_ck, ipsec_usrloc_ik, ipsec_usrloc_impi,
+		ipsec_usrloc_impu, ipsec_usrloc_alg, ipsec_usrloc_ealg,
+		ipsec_usrloc_spi_pc, ipsec_usrloc_spi_ps, ipsec_usrloc_spi_uc,
+		ipsec_usrloc_spi_us, ipsec_usrloc_port_pc, ipsec_usrloc_port_uc,
+		ipsec_usrloc_port_us};
+	int_str_t values[13];
+	str strings[] = {ctx->ck, ctx->ik, ctx->user->impi, ctx->user->impu,
+		*_str(ctx->alg->name), *_str(ctx->ealg->name)};
+	unsigned int integers[] = {ctx->me.spi_c, ctx->me.spi_s, ctx->ue.spi_c,
+		ctx->ue.spi_s, ctx->me.port_c, ctx->ue.port_c, ctx->ue.port_s};
+	unsigned int i;
+	memset(values, 0, sizeof values);
+	for (i = 0; i < 6; i++) {
+		values[i].is_str = 1;
+		values[i].s = strings[i];
+	}
+	for (i = 0; i < 7; i++)
+		values[i + 6].i = integers[i];
+	return ipsec_put_contact_keys(contact, keys, values, 13);
 }
 
 static void ipsec_usrloc_insert(ucontact_t *contact)
 {
-	struct cell *t;
-	struct ipsec_ctx *ctx;
-	int remove_tmp = 0, expired;
+	struct cell *t = tm_ipsec.t_gett();
+	struct ipsec_ctx *ctx = NULL, *old = NULL;
+	struct ipsec_binding *binding, *allocated = NULL;
+	int from_tm = t && t != T_UNDEFINED;
 
-	/* if we have a transaction, we need to have a context as well */
-	t = tm_ipsec.t_gett();
-	if (!t || t == T_UNDEFINED) {
-		/* this is an insert after a load */
-		ipsec_usrloc_restore(contact);
-		return;
+	lock_get(ipsec_bindings_lock);
+	binding = ipsec_binding_find(contact);
+	if (from_tm) {
+		ctx = IPSEC_CTX_TM_GET(t);
+		if (ctx) {
+			IPSEC_CTX_REF(ctx);
+		}
+	} else if (ul_ipsec.get_ucontact_key(contact, &ipsec_usrloc_spi_pc)) {
+		ctx = ipsec_usrloc_restore(contact);
 	}
-	ctx = IPSEC_CTX_TM_GET(t);
-	LM_DBG("searched IPSec context %p in t=%p\n", ctx, t);
-	if (!ctx) {
-		LM_DBG("no IPSec context for %.*s (%.*s)\n",
-				contact->aor->len, contact->aor->s,
-				contact->c.len, contact->c.s);
-		return;
+	if (!ctx)
+		goto out; /* metadata-only updates preserve the old attachment */
+	if (binding && binding->ctx == ctx) {
+		if (from_tm && ipsec_usrloc_metadata(ctx, contact) < 0)
+			LM_ERR("could not update IPSec metadata\n");
+		goto out;
 	}
-	LM_DBG("saving IPSec context for %.*s (%.*s)\n",
-			contact->aor->len, contact->aor->s,
-			contact->c.len, contact->c.s);
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_ck, INT_STR_S(&ctx->ck));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_ik, INT_STR_S(&ctx->ik));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_impi, INT_STR_S(&ctx->user->impi));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_impu, INT_STR_S(&ctx->user->impu));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_alg, INT_STR_S(_str(ctx->alg->name)));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_ealg, INT_STR_S(_str(ctx->ealg->name)));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_spi_pc, INT_STR_I(ctx->me.spi_c));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_spi_ps, INT_STR_I(ctx->me.spi_s));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_spi_uc, INT_STR_I(ctx->ue.spi_c));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_spi_us, INT_STR_I(ctx->ue.spi_s));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_port_pc, INT_STR_I(ctx->me.port_c));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_port_uc, INT_STR_I(ctx->ue.port_c));
-	ul_ipsec.put_ucontact_key(contact, &ipsec_usrloc_port_us, INT_STR_I(ctx->ue.port_s));
-	
-	/* all good mark the SA as OK, unless it was dropped meanwhile */
-	lock_get(&ctx->lock);
-	remove_tmp = (ctx->state == IPSEC_STATE_TMP);
-	expired = (ctx->state == IPSEC_STATE_INVALID);
-	if (!expired)
-		ctx->state = IPSEC_STATE_OK;
-	lock_release(&ctx->lock);
-	if (remove_tmp)
-		ipsec_ctx_remove_tmp(ctx);
-	if (expired)
-		LM_WARN("IPSec context for %.*s (%.*s) expired before it was saved\n",
-				contact->aor->len, contact->aor->s,
-				contact->c.len, contact->c.s);
+	if (!binding) {
+		allocated = shm_malloc(sizeof *allocated + contact->domain->len);
+		if (!allocated) {
+			LM_ERR("could not allocate IPSec contact attachment\n");
+			goto out;
+		}
+		binding = allocated;
+		binding->domain.s = (char *)(binding + 1);
+		binding->domain.len = contact->domain->len;
+		memcpy(binding->domain.s, contact->domain->s, contact->domain->len);
+		binding->id = contact->contact_id;
+	}
+	if (ipsec_ctx_bind(ctx, from_tm ? ipsec_usrloc_metadata : NULL, contact) < 0) {
+		LM_ERR("could not publish IPSec contact binding or context expired\n");
+		goto out;
+	}
+	if (allocated) {
+		list_add_tail(&binding->list, ipsec_bindings);
+		allocated = NULL;
+	} else {
+		old = binding->ctx;
+	}
+	binding->ctx = ctx; /* bind acquired the contact owner */
+out:
+	if (allocated)
+		shm_free(allocated);
+	lock_release(ipsec_bindings_lock);
+	if (old)
+		ipsec_ctx_unbind(old);
+	if (ctx)
+		ipsec_ctx_release(ctx); /* lookup/TM pin, not the attachment */
 }
 
 static void ipsec_usrloc_update(ucontact_t *contact,
 		str *prev_host, unsigned short prev_port)
 {
-	struct ipsec_user *user;
-
-	LM_DBG("updating IPSec context for %.*s (%.*s)\n",
-			contact->aor->len, contact->aor->s,
-			contact->c.len, contact->c.s);
-	user = ipsec_usrloc_get_user(contact);
-	if (!user) {
-		LM_ERR("could not find an IPSec user for this contact!\n");
-		return;
-	}
-	/* the SA may be shared by several contacts: only the first one removes it */
-	if (!ipsec_ctx_unlink(user, prev_port))
-		LM_DBG("no SA left on port %hu\n", prev_port);
-	ipsec_release_user(user);
-	/* now overwrite the information with the new SA */
+	/* The attachment survives routing/KV changes. Never search by prev_port:
+	 * it is the SIP next-hop port, not the negotiated UE client port. */
 	ipsec_usrloc_insert(contact);
 }
 
 static void ipsec_usrloc_delete(ucontact_t *contact)
 {
-	struct ipsec_user *user;
-	unsigned short port_uc;
-
-	LM_DBG("removing IPSec context for %.*s (%.*s)\n",
-			contact->aor->len, contact->aor->s,
-			contact->c.len, contact->c.s);
-	user = ipsec_usrloc_get_user(contact);
-	if (!user) {
-		LM_ERR("could not find an IPSec user for this contact!\n");
-		return;
+	struct ipsec_binding *binding;
+	struct ipsec_ctx *ctx = NULL;
+	lock_get(ipsec_bindings_lock);
+	binding = ipsec_binding_find(contact);
+	if (binding) {
+		ctx = binding->ctx;
+		list_del(&binding->list);
+		shm_free(binding);
 	}
-	port_uc = UL_GET_I(contact, ipsec_usrloc_port_uc, "port_uc");
-	/* the SA may be shared by several contacts: only the first one removes it */
-	if (!ipsec_ctx_unlink(user, port_uc))
-		LM_DBG("no SA left on port %hu\n", port_uc);
-	ipsec_release_user(user);
+	lock_release(ipsec_bindings_lock);
+	if (ctx)
+		ipsec_ctx_unbind(ctx);
 }
 #undef INT_STR_I
 #undef INT_STR_S
