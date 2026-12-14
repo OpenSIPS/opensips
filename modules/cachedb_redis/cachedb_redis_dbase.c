@@ -33,13 +33,18 @@
 #include "../../lib/csv.h"
 
 #include <string.h>
+#include <strings.h>
+#include <limits.h>
 #include <sys/param.h>
 #include <hiredis/hiredis.h>
 
 #define QUERY_ATTEMPTS 2
+#define SENTINEL_ROLE_RETRIES 2
+#define SENTINEL_ROLE_RETRY_DELAY_US 100000
 
 int redis_query_tout = CACHEDB_REDIS_DEFAULT_TIMEOUT;
 int redis_connnection_tout = CACHEDB_REDIS_DEFAULT_TIMEOUT;
+int redis_sentinel_tout = CACHEDB_REDIS_SENTINEL_DEFAULT_TIMEOUT;
 int shutdown_on_error = 0;
 int use_tls = 0;
 int fts_max_results = 10000;
@@ -62,46 +67,48 @@ static unsigned int redis_escape_string_json(char *dst, const str *src);
 static unsigned int redis_escape_string_fts_filter(char *dst, const str *src);
 static unsigned int redis_calc_escaped_len_json(str *s);
 
-redisContext *redis_get_ctx(char *ip, int port)
+static redisContext *redis_get_ctx_timeout(const char *host, int port,
+	int connect_timeout, int query_timeout, const char *endpoint_type)
 {
 	struct timeval tv;
-	static char warned = 0;
+	static int warned = 0;
 	redisContext *ctx;
 
 	if (!port)
 		port = REDIS_DF_PORT;
 
-	if (!redis_connnection_tout) {
+	if (!connect_timeout) {
 		if (!warned++)
-			LM_WARN("Connecting to redis without timeout might block your server\n");
-		ctx = redisConnect(ip,port);
+			LM_WARN("Connecting to Redis without a timeout might block your server\n");
+		ctx = redisConnect(host, port);
 	} else {
-		tv.tv_sec = redis_connnection_tout / 1000;
-		tv.tv_usec = (redis_connnection_tout * 1000) % 1000000;
-		ctx = redisConnectWithTimeout(ip,port,tv);
+		tv.tv_sec = connect_timeout / 1000;
+		tv.tv_usec = (connect_timeout % 1000) * 1000;
+		ctx = redisConnectWithTimeout(host, port, tv);
 	}
-	if (!ctx) {
-		LM_ERR("failed to connect to redis %s:%hu - out of memory\n",
-				ip, (unsigned short)port);
-		return NULL;
-	}
-	if (ctx->err != REDIS_OK) {
-		LM_ERR("failed to open redis connection %s:%hu - %s\n",ip,
-				(unsigned short)port,ctx->errstr);
+	if (ctx && ctx->err != REDIS_OK) {
+		LM_ERR("failed to connect to Redis %s %s:%hu - %s\n",
+			endpoint_type, host, (unsigned short)port, ctx->errstr);
 		redisFree(ctx);
 		return NULL;
 	}
 
-	if (redis_query_tout) {
-		tv.tv_sec = redis_query_tout / 1000;
-		tv.tv_usec = (redis_query_tout * 1000) % 1000000;
+	if (!ctx) {
+		LM_ERR("failed to connect to Redis %s %s:%hu - out of memory\n",
+			endpoint_type, host, (unsigned short)port);
+		return NULL;
+	}
+
+	if (query_timeout) {
+		tv.tv_sec = query_timeout / 1000;
+		tv.tv_usec = (query_timeout % 1000) * 1000;
 		if (redisSetTimeout(ctx, tv) != REDIS_OK) {
-			LM_ERR("Cannot set query timeout to %dms\n", redis_query_tout);
+			LM_ERR("cannot set Redis %s query timeout to %dms\n",
+				endpoint_type, query_timeout);
 			redisFree(ctx);
 			return NULL;
 		}
 	}
-
 	if (redis_keepalive > 0) {
 #if defined(HIREDIS_MAJOR) && (HIREDIS_MAJOR > 1 || \
 	(HIREDIS_MAJOR == 1 && defined(HIREDIS_MINOR) && HIREDIS_MINOR >= 2))
@@ -110,7 +117,7 @@ redisContext *redis_get_ctx(char *ip, int port)
 		if (redisEnableKeepAlive(ctx) != REDIS_OK)
 #endif
 			LM_WARN("failed to enable TCP keepalive on redis connection "
-				"%s:%hu\n", ip, (unsigned short)port);
+				"%s:%hu\n", host, (unsigned short)port);
 	}
 
 	return ctx;
@@ -173,22 +180,22 @@ static void tls_print_errstack(void)
 	}
 }
 
-static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
+static int redis_init_ssl(const char *tls_domain, redisContext *ctx,
 	struct tls_domain **tls_dom)
 {
 	str tls_dom_name;
 	SSL *ssl;
 	void *ssl_ctx;
 	struct tls_domain *d;
+	int acquired = 0;
 
-	if (tls_dom == NULL || *tls_dom == NULL) {
-		if (strncmp(url_extra_opts, CACHEDB_TLS_DOM_PARAM,
-				CACHEDB_TLS_DOM_PARAM_LEN)) {
-			LM_ERR("Invalid Redis URL parameter: %s\n", url_extra_opts);
-			return -1;
-		}
+	if (!tls_domain || !tls_dom) {
+		LM_ERR("missing TLS domain for Redis connection\n");
+		return -1;
+	}
 
-		tls_dom_name.s = url_extra_opts + CACHEDB_TLS_DOM_PARAM_LEN;
+	if (*tls_dom == NULL) {
+		tls_dom_name.s = (char *)tls_domain;
 		tls_dom_name.len = strlen(tls_dom_name.s);
 		if (!tls_dom_name.len) {
 			LM_ERR("Empty TLS domain name in Redis URL\n");
@@ -203,6 +210,7 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 		}
 
 		*tls_dom = d;
+		acquired = 1;
 	} else {
 		d = *tls_dom;
 	}
@@ -210,7 +218,10 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 	ssl_ctx = openssl_api.ctx_new(d);
 	if (!ssl_ctx) {
 		LM_ERR("failed to create TLS context\n");
-		tls_api.release_domain(*tls_dom);
+		if (acquired) {
+			tls_api.release_domain(*tls_dom);
+			*tls_dom = NULL;
+		}
 		return -1;
 	}
 
@@ -219,14 +230,20 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 	if (!ssl) {
 		LM_ERR("failed to create SSL structure (%d:%s)\n", errno, strerror(errno));
 		tls_print_errstack();
-		tls_api.release_domain(*tls_dom);
+		if (acquired) {
+			tls_api.release_domain(*tls_dom);
+			*tls_dom = NULL;
+		}
 		return -1;
 	}
 
 	if (redisInitiateSSL(ctx, ssl) != REDIS_OK) {
-		printf("Failed to init Redis SSL: %s\n", ctx->errstr);
+		LM_ERR("failed to initialize Redis TLS: %s\n", ctx->errstr);
 		SSL_free(ssl);
-		tls_api.release_domain(*tls_dom);
+		if (acquired) {
+			tls_api.release_domain(*tls_dom);
+			*tls_dom = NULL;
+		}
 		return -1;
 	}
 
@@ -236,54 +253,104 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 }
 #endif
 
+static int redis_auth_context(redisContext *ctx, const char *username,
+	const char *password, const char *endpoint_type)
+{
+	redisReply *rpl;
+
+	if (!password)
+		return 0;
+
+	if (username && username[0]) {
+		rpl = redisCommand(ctx, "AUTH %b %b", username, strlen(username),
+			password, strlen(password));
+	} else {
+		rpl = redisCommand(ctx, "AUTH %b", password, strlen(password));
+	}
+
+	if (!rpl || rpl->type == REDIS_REPLY_ERROR) {
+		LM_ERR("failed to authenticate to Redis %s - %.*s\n",
+			endpoint_type, rpl ? (unsigned)rpl->len : 7,
+			rpl ? rpl->str : "FAILURE");
+		if (rpl)
+			freeReplyObject(rpl);
+		return -1;
+	}
+
+	LM_DBG("authenticated to Redis %s\n", endpoint_type);
+	freeReplyObject(rpl);
+	return 0;
+}
+
+static redisContext *redis_open_context(redis_con *con, const char *host,
+	unsigned short port, int sentinel, struct tls_domain **tls_dom)
+{
+	redisContext *ctx;
+#ifdef HAVE_REDIS_SSL
+	const char *tls_domain;
+#endif
+	const char *username;
+	const char *password;
+	int timeout;
+
+	timeout = sentinel ? redis_sentinel_tout : redis_connnection_tout;
+	ctx = redis_get_ctx_timeout(host, port, timeout,
+		sentinel ? redis_sentinel_tout : redis_query_tout,
+		sentinel ? "Sentinel" : "server");
+	if (!ctx)
+		return NULL;
+
+#ifdef HAVE_REDIS_SSL
+	tls_domain = sentinel ? con->sentinel_tls_domain : con->tls_domain;
+	if (sentinel && !tls_domain)
+		tls_domain = con->tls_domain;
+
+	if (use_tls && tls_domain &&
+			redis_init_ssl(tls_domain, ctx, tls_dom) < 0)
+		goto error;
+#endif
+
+	username = sentinel ? con->sentinel_username : con->id->username;
+	password = sentinel ? con->sentinel_password : con->id->password;
+	if (redis_auth_context(ctx, username, password,
+			sentinel ? "Sentinel" : "server") < 0)
+		goto error;
+
+	return ctx;
+
+error:
+	redisFree(ctx);
+	if (use_tls && tls_dom && *tls_dom) {
+		tls_api.release_domain(*tls_dom);
+		*tls_dom = NULL;
+	}
+	return NULL;
+}
+
 int redis_connect_node(redis_con *con,cluster_node *node)
 {
 	redisReply *rpl;
 
 	if (node->unix_socket_path) {
 		node->context = redis_get_ctx_unix(node->unix_socket_path);
+		if (node->context && redis_auth_context(node->context,
+				con->id->username, con->id->password, "Unix socket") < 0)
+			goto error;
 	} else {
-		node->context = redis_get_ctx(node->ip,node->port);
+		node->context = redis_open_context(con, node->ip, node->port, 0,
+			&node->tls_dom);
 	}
 	if (!node->context)
 		return -1;
 
-#ifdef HAVE_REDIS_SSL
-	if (use_tls && !node->unix_socket_path && con->id->extra_options &&
-		redis_init_ssl(con->id->extra_options, node->context,
-			&node->tls_dom) < 0) {
-		redisFree(node->context);
-		node->context = NULL;
-		return -1;
-	}
-#endif
-
-	if (con->id->username && *con->id->username && con->id->password) {
-		/* Redis 6+ ACL: AUTH username password */
-		rpl = redisCommand(node->context,"AUTH %s %s",
-			con->id->username, con->id->password);
-	} else if (con->id->password) {
-		rpl = redisCommand(node->context,"AUTH %s",con->id->password);
-	} else {
-		rpl = NULL;
-	}
-	if (rpl != NULL) {
-		if (rpl->type == REDIS_REPLY_ERROR) {
-			LM_ERR("failed to auth to redis - %.*s\n",
-				rpl?(unsigned)rpl->len:7,rpl?rpl->str:"FAILURE");
-			freeReplyObject(rpl);
-			goto error;
-		}
-		LM_DBG("AUTH [password] -  %.*s\n",(unsigned)rpl->len,rpl->str);
-		freeReplyObject(rpl);
-	}
-
 	if ((con->flags & REDIS_SINGLE_INSTANCE) && con->id->database) {
-		rpl = redisCommand(node->context,"SELECT %s",con->id->database);
+		rpl = redisCommand(node->context, "SELECT %b", con->id->database,
+			strlen(con->id->database));
 		if (rpl == NULL || rpl->type == REDIS_REPLY_ERROR) {
 			LM_ERR("failed to select database %s - %.*s\n",con->id->database,
 				rpl?(unsigned)rpl->len:7,rpl?rpl->str:"FAILURE");
-			freeReplyObject(rpl);
+			if (rpl)
+				freeReplyObject(rpl);
 			goto error;
 		}
 
@@ -303,6 +370,441 @@ error:
 	return -1;
 }
 
+static void redis_free_sentinel_nodes(redis_con *con)
+{
+	redis_sentinel_node *node, *next;
+
+	for (node = con->sentinels; node; node = next) {
+		next = node->next;
+		pkg_free(node);
+	}
+	con->sentinels = NULL;
+	con->preferred_sentinel = NULL;
+}
+
+static int redis_add_sentinel_node(redis_con *con, const char *host,
+	size_t host_len, unsigned short port)
+{
+	redis_sentinel_node *node, *last;
+
+	if (!host || !host_len || !port || memchr(host, '\0', host_len)) {
+		LM_ERR("invalid Redis Sentinel endpoint\n");
+		return -1;
+	}
+
+	for (node = con->sentinels; node; node = node->next) {
+		if (node->port == port && strlen(node->host) == host_len &&
+				!strncasecmp(node->host, host, host_len))
+			return 0;
+	}
+
+	node = pkg_malloc(sizeof(*node) + host_len + 1);
+	if (!node) {
+		LM_ERR("no more pkg memory for Redis Sentinel endpoint\n");
+		return -1;
+	}
+	memset(node, 0, sizeof(*node) + host_len + 1);
+	node->host = (char *)(node + 1);
+	memcpy(node->host, host, host_len);
+	node->host[host_len] = '\0';
+	node->port = port;
+
+	if (!con->sentinels) {
+		con->sentinels = node;
+	} else {
+		for (last = con->sentinels; last->next; last = last->next)
+			;
+		last->next = node;
+	}
+
+	LM_DBG("added Redis Sentinel endpoint %s:%hu\n", node->host, node->port);
+	return 0;
+}
+
+static int redis_reply_string(const redisReply *rpl, const char **value,
+	size_t *value_len)
+{
+	if (!rpl || (rpl->type != REDIS_REPLY_STRING &&
+			rpl->type != REDIS_REPLY_STATUS) || !rpl->str)
+		return -1;
+
+	*value = rpl->str;
+	*value_len = rpl->len;
+	return 0;
+}
+
+static int redis_reply_port(const redisReply *rpl, unsigned short *port)
+{
+	str value;
+	unsigned int parsed;
+
+	if (rpl && rpl->type == REDIS_REPLY_INTEGER) {
+		if (rpl->integer <= 0 || rpl->integer > USHRT_MAX)
+			return -1;
+		*port = (unsigned short)rpl->integer;
+		return 0;
+	}
+
+	if (!rpl || (rpl->type != REDIS_REPLY_STRING &&
+			rpl->type != REDIS_REPLY_STATUS) || !rpl->str ||
+			rpl->len == 0 || rpl->len > 5)
+		return -1;
+
+	value.s = rpl->str;
+	value.len = rpl->len;
+	if (str2int(&value, &parsed) != 0 || parsed == 0 || parsed > USHRT_MAX)
+		return -1;
+
+	*port = (unsigned short)parsed;
+	return 0;
+}
+
+static void redis_refresh_sentinels(redis_con *con, redisContext *ctx)
+{
+	redisReply *rpl, *entry, *key, *value;
+	const char *host;
+	size_t host_len;
+	unsigned short port;
+	size_t i, j;
+
+	rpl = redisCommand(ctx, "SENTINEL sentinels %b", con->sentinel_group,
+		strlen(con->sentinel_group));
+	if (!rpl || rpl->type == REDIS_REPLY_ERROR) {
+		LM_DBG("could not refresh Redis Sentinel list for '%s': %.*s\n",
+			con->sentinel_group, rpl ? (unsigned)rpl->len : 7,
+			rpl ? rpl->str : "FAILURE");
+		if (rpl)
+			freeReplyObject(rpl);
+		return;
+	}
+
+	if (rpl->type != REDIS_REPLY_ARRAY) {
+		LM_WARN("invalid SENTINEL sentinels reply for '%s'\n",
+			con->sentinel_group);
+		freeReplyObject(rpl);
+		return;
+	}
+
+	for (i = 0; i < rpl->elements; i++) {
+		entry = rpl->element[i];
+		host = NULL;
+		host_len = 0;
+		port = 0;
+		if (!entry || entry->type != REDIS_REPLY_ARRAY)
+			continue;
+
+		for (j = 0; j + 1 < entry->elements; j += 2) {
+			key = entry->element[j];
+			value = entry->element[j + 1];
+			if (!key || key->type != REDIS_REPLY_STRING || !key->str)
+				continue;
+			if (key->len == 2 && !memcmp(key->str, "ip", 2))
+				redis_reply_string(value, &host, &host_len);
+			else if (key->len == 4 && !memcmp(key->str, "port", 4))
+				redis_reply_port(value, &port);
+		}
+
+		if (host && port &&
+				redis_add_sentinel_node(con, host, host_len, port) < 0)
+			LM_WARN("failed to add a Sentinel learned from %s\n",
+				con->sentinel_group);
+	}
+
+	freeReplyObject(rpl);
+}
+
+/*
+ * Return 0 with an allocated master host on success, 1 when this Sentinel
+ * does not know the requested group, and -1 for communication/protocol errors.
+ */
+static int redis_sentinel_get_master(redis_con *con,
+	redis_sentinel_node *sentinel, redisContext *ctx, char **master_host,
+	unsigned short *master_port)
+{
+	redisReply *rpl;
+	const char *host;
+	size_t host_len;
+
+	rpl = redisCommand(ctx, "SENTINEL get-master-addr-by-name %b",
+		con->sentinel_group, strlen(con->sentinel_group));
+	if (!rpl) {
+		LM_WARN("Redis Sentinel %s:%hu did not answer discovery: %s\n",
+			sentinel->host, sentinel->port, ctx->errstr);
+		return -1;
+	}
+	if (rpl->type == REDIS_REPLY_ERROR) {
+		LM_WARN("Redis Sentinel %s:%hu rejected discovery for '%s': %.*s\n",
+			sentinel->host, sentinel->port, con->sentinel_group,
+			(unsigned)rpl->len, rpl->str);
+		freeReplyObject(rpl);
+		return -1;
+	}
+
+	con->preferred_sentinel = sentinel;
+	if (rpl->type == REDIS_REPLY_NIL) {
+		freeReplyObject(rpl);
+		return 1;
+	}
+	if (rpl->type != REDIS_REPLY_ARRAY || rpl->elements != 2 ||
+			redis_reply_string(rpl->element[0], &host, &host_len) < 0 ||
+			redis_reply_port(rpl->element[1], master_port) < 0 ||
+			!host_len || memchr(host, '\0', host_len)) {
+		LM_WARN("invalid master address returned by Redis Sentinel %s:%hu\n",
+			sentinel->host, sentinel->port);
+		freeReplyObject(rpl);
+		return -1;
+	}
+
+	*master_host = pkg_malloc(host_len + 1);
+	if (!*master_host) {
+		LM_ERR("no more pkg memory for discovered Redis master\n");
+		freeReplyObject(rpl);
+		return -1;
+	}
+	memcpy(*master_host, host, host_len);
+	(*master_host)[host_len] = '\0';
+	freeReplyObject(rpl);
+
+	/* Optional in the client specification, but useful when the configured
+	 * Sentinel list changes while OpenSIPS is running. */
+	redis_refresh_sentinels(con, ctx);
+	return 0;
+}
+
+/* Return 1 for master, 0 for another role and -1 if the role is unverifiable. */
+static int redis_context_is_master(redisContext *ctx, const char *host,
+	unsigned short port)
+{
+	redisReply *rpl;
+	const char *role, *line, *line_end, *next, *end;
+	size_t role_len;
+
+	rpl = redisCommand(ctx, "ROLE");
+	if (!rpl)
+		return -1;
+	if (rpl->type == REDIS_REPLY_ARRAY && rpl->elements >= 1 &&
+			rpl->element[0] &&
+			redis_reply_string(rpl->element[0], &role, &role_len) == 0) {
+		if (role_len == 6 && !memcmp(role, "master", 6)) {
+			freeReplyObject(rpl);
+			return 1;
+		}
+		LM_WARN("Redis Sentinel target %s:%hu reports role '%.*s'\n",
+			host, port, (int)role_len, role);
+		freeReplyObject(rpl);
+		return 0;
+	}
+
+	/* ROLE was introduced in Redis 2.8.12.  Follow the Sentinel client
+	 * specification and fall back to INFO replication when unavailable. */
+	freeReplyObject(rpl);
+	rpl = redisCommand(ctx, "INFO replication");
+	if (!rpl || rpl->type != REDIS_REPLY_STRING || !rpl->str) {
+		LM_ERR("cannot verify role of Redis Sentinel target %s:%hu\n",
+			host, port);
+		if (rpl)
+			freeReplyObject(rpl);
+		return -1;
+	}
+
+	line = rpl->str;
+	end = rpl->str + rpl->len;
+	while (line < end) {
+		line_end = memchr(line, '\n', end - line);
+		if (line_end) {
+			next = line_end + 1;
+			if (line_end > line && line_end[-1] == '\r')
+				line_end--;
+		} else {
+			line_end = end;
+			next = end;
+		}
+
+		if (line_end - line == 11 && !memcmp(line, "role:master", 11)) {
+			freeReplyObject(rpl);
+			return 1;
+		}
+		if (line_end - line >= 5 && !memcmp(line, "role:", 5)) {
+			LM_WARN("Redis Sentinel target %s:%hu is not a master\n",
+				host, port);
+			freeReplyObject(rpl);
+			return 0;
+		}
+		line = next;
+	}
+
+	LM_ERR("INFO replication omitted the role for Redis target %s:%hu\n",
+		host, port);
+	freeReplyObject(rpl);
+	return -1;
+}
+
+/* Connect, authenticate and verify that the discovered endpoint is a master. */
+static int redis_use_sentinel_master(redis_con *con, const char *host,
+	unsigned short port)
+{
+	redisContext *ctx;
+	redisReply *rpl;
+	cluster_node *node;
+	struct tls_domain *tls_dom = NULL;
+	char *new_host;
+	str endpoint = { (char *)host, strlen(host) }, node_host;
+	int json_support = 0, role;
+
+	ctx = redis_open_context(con, host, port, 0, &tls_dom);
+	if (!ctx)
+		return -1;
+
+	role = redis_context_is_master(ctx, host, port);
+	if (role == 0)
+		goto not_master;
+	if (role < 0)
+		goto error;
+
+	if (con->id->database) {
+		rpl = redisCommand(ctx, "SELECT %b", con->id->database,
+			strlen(con->id->database));
+		if (!rpl || rpl->type == REDIS_REPLY_ERROR) {
+			LM_ERR("failed to select database %s on discovered Redis master - %.*s\n",
+				con->id->database, rpl ? (unsigned)rpl->len : 7,
+				rpl ? rpl->str : "FAILURE");
+			if (rpl)
+				freeReplyObject(rpl);
+			goto error;
+		}
+		freeReplyObject(rpl);
+	}
+
+	rpl = redisCommand(ctx, "JSON.DEBUG help");
+	if (!rpl) {
+		LM_WARN("lost discovered Redis master %s:%hu during capability check\n",
+			host, port);
+		goto error;
+	}
+	if (rpl->type != REDIS_REPLY_ERROR)
+		json_support = 1;
+	freeReplyObject(rpl);
+
+	node = pkg_malloc(sizeof(*node));
+	new_host = pkg_malloc(strlen(host) + 1);
+	if (!node || !new_host) {
+		LM_ERR("no more pkg memory for discovered Redis master\n");
+		if (node)
+			pkg_free(node);
+		if (new_host)
+			pkg_free(new_host);
+		goto error;
+	}
+	if (pkg_nt_str_dup(&node_host, &endpoint) != 0) {
+		LM_ERR("no more pkg memory for discovered Redis master address\n");
+		pkg_free(node);
+		pkg_free(new_host);
+		goto error;
+	}
+	memset(node, 0, sizeof(*node));
+	node->ip = node_host.s;
+	node->port = port;
+	node->context = ctx;
+	node->tls_dom = tls_dom;
+	strcpy(new_host, host);
+
+	destroy_cluster_nodes(con);
+	if (con->host)
+		pkg_free(con->host);
+	con->host = new_host;
+	con->port = port;
+	con->nodes = node;
+	con->flags &= ~(REDIS_CLUSTER_INSTANCE | REDIS_SINGLE_INSTANCE |
+		REDIS_INIT_NODES | REDIS_JSON_SUPPORT);
+	con->flags |= REDIS_SINGLE_INSTANCE | REDIS_INIT_NODES;
+	if (json_support)
+		con->flags |= REDIS_JSON_SUPPORT;
+
+	LM_INFO("Redis Sentinel group '%s' resolved to verified master %s:%hu\n",
+		con->sentinel_group, con->host, con->port);
+	return 0;
+
+not_master:
+	redisFree(ctx);
+	if (use_tls && tls_dom)
+		tls_api.release_domain(tls_dom);
+	return 1;
+
+error:
+	redisFree(ctx);
+	if (use_tls && tls_dom)
+		tls_api.release_domain(tls_dom);
+	return -1;
+}
+
+static int redis_connect_sentinel(redis_con *con)
+{
+	redis_sentinel_node *sentinel, *start;
+	redisContext *ctx;
+	struct tls_domain *tls_dom;
+	char *master_host;
+	unsigned short master_port;
+	int round, rc, reachable = 0, valid_reply = 0, address_found = 0;
+	int role_mismatch = 0;
+
+	if (!con->sentinel_group || !con->sentinels) {
+		LM_ERR("incomplete Redis Sentinel configuration\n");
+		return -1;
+	}
+
+	start = con->preferred_sentinel ? con->preferred_sentinel : con->sentinels;
+	for (round = 0; round < SENTINEL_ROLE_RETRIES; round++) {
+		sentinel = start;
+		do {
+			tls_dom = NULL;
+			ctx = redis_open_context(con, sentinel->host, sentinel->port, 1,
+				&tls_dom);
+			if (!ctx)
+				goto next_sentinel;
+			reachable = 1;
+			master_host = NULL;
+			master_port = 0;
+			rc = redis_sentinel_get_master(con, sentinel, ctx, &master_host,
+				&master_port);
+			if (rc >= 0)
+				valid_reply = 1;
+			redisFree(ctx);
+			if (use_tls && tls_dom)
+				tls_api.release_domain(tls_dom);
+
+			if (rc == 0) {
+				address_found = 1;
+				rc = redis_use_sentinel_master(con, master_host, master_port);
+				pkg_free(master_host);
+				if (rc == 0)
+					return 0;
+				if (rc == 1)
+					role_mismatch = 1;
+			}
+
+next_sentinel:
+			sentinel = sentinel->next ? sentinel->next : con->sentinels;
+		} while (sentinel != start);
+
+		if (!role_mismatch || round + 1 == SENTINEL_ROLE_RETRIES)
+			break;
+		sleep_us(SENTINEL_ROLE_RETRY_DELAY_US);
+		start = con->preferred_sentinel ?
+			con->preferred_sentinel : con->sentinels;
+	}
+
+	if (!reachable)
+		LM_ERR("all Redis Sentinels are unreachable for group '%s'\n",
+			con->sentinel_group);
+	else if (valid_reply && !address_found)
+		LM_ERR("Redis Sentinels do not know master group '%s'\n",
+			con->sentinel_group);
+	else
+		LM_ERR("no Redis Sentinel supplied a usable master for group '%s'\n",
+			con->sentinel_group);
+	return -1;
+}
+
 int redis_reconnect_node(redis_con *con,cluster_node *node)
 {
 	LM_DBG("reconnecting node %s:%d \n",node->ip,node->port);
@@ -313,6 +815,9 @@ int redis_reconnect_node(redis_con *con,cluster_node *node)
 		node->context = NULL;
 	}
 
+	if (con->flags & REDIS_SENTINEL_INSTANCE)
+		return redis_connect_sentinel(con);
+
 	return redis_connect_node(con,node);
 }
 
@@ -320,9 +825,7 @@ int redis_connect(redis_con *con)
 {
 	redisContext *ctx;
 	redisReply *rpl;
-#ifdef HAVE_REDIS_SSL
 	struct tls_domain *tls_dom = NULL;
-#endif
 
 	/* Unix socket: skip cluster probe, force single instance */
 	if (con->flags & REDIS_UNIX_SOCKET) {
@@ -332,25 +835,10 @@ int redis_connect(redis_con *con)
 		if (!ctx)
 			return -1;
 
-		/* auth using password, if any */
-		if (con->id->username && *con->id->username && con->id->password) {
-			rpl = redisCommand(ctx,"AUTH %s %s",
-				con->id->username, con->id->password);
-		} else if (con->id->password) {
-			rpl = redisCommand(ctx,"AUTH %s",con->id->password);
-		} else {
-			rpl = NULL;
-		}
-		if (rpl != NULL) {
-			if (rpl->type == REDIS_REPLY_ERROR) {
-				LM_ERR("failed to auth to redis via Unix socket - %.*s\n",
-					(unsigned)rpl->len, rpl->str);
-				freeReplyObject(rpl);
-				redisFree(ctx);
-				return -1;
-			}
-			LM_DBG("AUTH [password] -  %.*s\n",(unsigned)rpl->len,rpl->str);
-			freeReplyObject(rpl);
+		if (redis_auth_context(ctx, con->id->username, con->id->password,
+				"Unix socket") < 0) {
+			redisFree(ctx);
+			return -1;
 		}
 
 		rpl = redisCommand(ctx, "JSON.DEBUG help");
@@ -412,43 +900,20 @@ int redis_connect(redis_con *con)
 		return 0;
 	}
 
+	if (con->flags & REDIS_SENTINEL_INSTANCE)
+		return redis_connect_sentinel(con);
+
 	/* connect to redis DB */
-	ctx = redis_get_ctx(con->host,con->port);
+	ctx = redis_open_context(con, con->host, con->port, 0, &tls_dom);
 	if (!ctx)
 		return -1;
 
-#ifdef HAVE_REDIS_SSL
-	if (use_tls && con->id->extra_options &&
-		redis_init_ssl(con->id->extra_options, ctx, &tls_dom) < 0) {
-		redisFree(ctx);
-		return -1;
-	}
-#endif
-
-	/* auth using password, if any */
-	if (con->id->username && *con->id->username && con->id->password) {
-		/* Redis 6+ ACL: AUTH username password */
-		rpl = redisCommand(ctx,"AUTH %s %s",
-			con->id->username, con->id->password);
-	} else if (con->id->password) {
-		rpl = redisCommand(ctx,"AUTH %s",con->id->password);
-	} else {
-		rpl = NULL;
-	}
-	if (rpl != NULL) {
-		if (rpl->type == REDIS_REPLY_ERROR) {
-			LM_ERR("failed to auth to redis - %.*s\n",
-				rpl?(unsigned)rpl->len:7,rpl?rpl->str:"FAILURE");
-			if (rpl!=NULL)
-				freeReplyObject(rpl);
-			goto error;
-		}
-		LM_DBG("AUTH [password] -  %.*s\n",(unsigned)rpl->len,rpl->str);
-		freeReplyObject(rpl);
-	}
-
 	rpl = redisCommand(ctx, "JSON.DEBUG help");
-	if (rpl == NULL || rpl->type == REDIS_REPLY_ERROR) {
+	if (!rpl) {
+		LM_ERR("failed Redis JSON capability query on %s:%d\n",
+			con->host, con->port);
+		goto error;
+	} else if (rpl->type == REDIS_REPLY_ERROR) {
 		LM_INFO("no JSON support detected on Redis server %s:%d\n",
 		        con->host, con->port);
 	} else {
@@ -514,6 +979,128 @@ error:
 	return -1;
 }
 
+static int redis_known_url_option(const char *key, size_t key_len)
+{
+#define REDIS_OPT_MATCH(_name) \
+	(key_len == sizeof(_name) - 1 && !memcmp(key, _name, sizeof(_name) - 1))
+	return REDIS_OPT_MATCH("tls_domain") || REDIS_OPT_MATCH("socket") ||
+		REDIS_OPT_MATCH("sentinel_group") ||
+		REDIS_OPT_MATCH("sentinel_master") ||
+		REDIS_OPT_MATCH("sentinel_service") ||
+		REDIS_OPT_MATCH("sentinel_username") ||
+		REDIS_OPT_MATCH("sentinel_password") ||
+		REDIS_OPT_MATCH("sentinel_tls_domain");
+#undef REDIS_OPT_MATCH
+}
+
+/* Return 1 when found, 0 when absent and -1 for malformed/duplicate options. */
+static int redis_get_url_option(const char *options, const char *name, str *value)
+{
+	const char *p, *end, *equal;
+	size_t name_len;
+	int found = 0;
+
+	value->s = NULL;
+	value->len = 0;
+	if (!options || !options[0])
+		return 0;
+
+	name_len = strlen(name);
+	for (p = options; *p; p = *end ? end + 1 : end) {
+		end = strchr(p, '&');
+		if (!end)
+			end = p + strlen(p);
+		if (end == p)
+			continue;
+		equal = memchr(p, '=', end - p);
+		if (!equal) {
+			LM_ERR("invalid Redis URL option '%.*s'\n", (int)(end - p), p);
+			return -1;
+		}
+		if ((size_t)(equal - p) == name_len && !memcmp(p, name, name_len)) {
+			if (found) {
+				LM_ERR("duplicate Redis URL option '%s'\n", name);
+				return -1;
+			}
+			value->s = (char *)equal + 1;
+			value->len = end - equal - 1;
+			found = 1;
+		}
+		if (!*end)
+			break;
+	}
+	return found;
+}
+
+static int redis_validate_url_options(const char *options)
+{
+	const char *p, *end, *equal;
+
+	if (!options || !options[0])
+		return 0;
+	for (p = options; *p; p = *end ? end + 1 : end) {
+		end = strchr(p, '&');
+		if (!end)
+			end = p + strlen(p);
+		if (end == p)
+			continue;
+		equal = memchr(p, '=', end - p);
+		if (!equal || equal == p ||
+				!redis_known_url_option(p, equal ? (size_t)(equal - p) : 0)) {
+			LM_ERR("unknown or malformed Redis URL option '%.*s'\n",
+				(int)(end - p), p);
+			return -1;
+		}
+		if (!*end)
+			break;
+	}
+	return 0;
+}
+
+static int redis_dup_url_option(const char *options, const char *name, char **out)
+{
+	str value, copy;
+	int rc;
+
+	*out = NULL;
+	rc = redis_get_url_option(options, name, &value);
+	if (rc <= 0)
+		return rc;
+	if (!value.len) {
+		LM_ERR("empty Redis URL option '%s'\n", name);
+		return -1;
+	}
+	if (pkg_nt_str_dup(&copy, &value) < 0) {
+		LM_ERR("no more pkg memory for Redis URL option '%s'\n", name);
+		return -1;
+	}
+	*out = copy.s;
+	return 1;
+}
+
+static void redis_free_connection_data(redis_con *con)
+{
+	if (!con)
+		return;
+	destroy_cluster_nodes(con);
+	redis_free_sentinel_nodes(con);
+	if (con->host)
+		pkg_free(con->host);
+	if (con->unix_socket_path)
+		pkg_free(con->unix_socket_path);
+	if (con->tls_domain)
+		pkg_free(con->tls_domain);
+	if (con->sentinel_group)
+		pkg_free(con->sentinel_group);
+	if (con->sentinel_username)
+		pkg_free(con->sentinel_username);
+	if (con->sentinel_password)
+		pkg_free(con->sentinel_password);
+	if (con->sentinel_tls_domain)
+		pkg_free(con->sentinel_tls_domain);
+	pkg_free(con);
+}
+
 /* free a circular list of Redis connections */
 void redis_free_conns(redis_con *con)
 {
@@ -522,102 +1109,213 @@ void redis_free_conns(redis_con *con)
 	while (con && (con != head || !aux)) {
 		aux = con;
 		con = con->next_con;
-		pkg_free(aux->host);
-		if (aux->unix_socket_path)
-			pkg_free(aux->unix_socket_path);
-		pkg_free(aux);
+		redis_free_connection_data(aux);
 	}
 }
 
-/* parse a string of: "host[:port]" */
+static int redis_load_url_options(redis_con *con)
+{
+	char *group_alias = NULL, *service_alias = NULL;
+
+	if (redis_validate_url_options(con->id->extra_options) < 0)
+		return -1;
+	if (redis_dup_url_option(con->id->extra_options, "socket",
+			&con->unix_socket_path) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "tls_domain",
+			&con->tls_domain) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_group",
+			&con->sentinel_group) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_master",
+			&group_alias) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_service",
+			&service_alias) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_username",
+			&con->sentinel_username) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_password",
+			&con->sentinel_password) < 0 ||
+		redis_dup_url_option(con->id->extra_options, "sentinel_tls_domain",
+			&con->sentinel_tls_domain) < 0)
+		goto error;
+
+	if (group_alias) {
+		if (con->sentinel_group && strcmp(con->sentinel_group, group_alias)) {
+			LM_ERR("conflicting Redis Sentinel master names in URL\n");
+			goto error;
+		}
+		if (!con->sentinel_group) {
+			con->sentinel_group = group_alias;
+			group_alias = NULL;
+		}
+	}
+	if (service_alias) {
+		if (con->sentinel_group && strcmp(con->sentinel_group, service_alias)) {
+			LM_ERR("conflicting Redis Sentinel master names in URL\n");
+			goto error;
+		}
+		if (!con->sentinel_group) {
+			con->sentinel_group = service_alias;
+			service_alias = NULL;
+		}
+	}
+
+	if (!con->sentinel_group && (con->sentinel_username ||
+			con->sentinel_password || con->sentinel_tls_domain)) {
+		LM_ERR("Sentinel credentials/TLS require 'sentinel_group'\n");
+		goto error;
+	}
+	if (con->sentinel_username && !con->sentinel_password) {
+		LM_ERR("'sentinel_username' requires 'sentinel_password'\n");
+		goto error;
+	}
+
+	if (group_alias)
+		pkg_free(group_alias);
+	if (service_alias)
+		pkg_free(service_alias);
+	return 0;
+
+error:
+	if (group_alias)
+		pkg_free(group_alias);
+	if (service_alias)
+		pkg_free(service_alias);
+	return -1;
+}
+
+static redis_con *redis_alloc_connection(struct cachedb_id *id)
+{
+	redis_con *con;
+
+	con = pkg_malloc(sizeof(*con));
+	if (!con) {
+		LM_ERR("no more pkg memory for Redis connection\n");
+		return NULL;
+	}
+	memset(con, 0, sizeof(*con));
+	con->id = id;
+	con->ref = 1;
+	if (redis_load_url_options(con) < 0) {
+		redis_free_connection_data(con);
+		return NULL;
+	}
+	return con;
+}
+
+static int redis_get_hostport_default(const str *hostport, char **host,
+	unsigned short *port, unsigned short default_port)
+{
+	const char *begin, *end, *host_begin, *host_end, *port_begin = NULL;
+	const char *first_colon, *last_colon, *closing;
+	str input, output;
+	unsigned int parsed_port;
+
+	if (!hostport || !hostport->s || hostport->len <= 0)
+		return -1;
+	begin = hostport->s;
+	end = hostport->s + hostport->len;
+	while (begin < end && (*begin == ' ' || *begin == '\t'))
+		begin++;
+	while (end > begin && (end[-1] == ' ' || end[-1] == '\t'))
+		end--;
+	if (begin == end)
+		return -1;
+
+	host_begin = begin;
+	host_end = end;
+	if (*begin == '[') {
+		closing = memchr(begin + 1, ']', end - begin - 1);
+		if (!closing || closing == begin + 1)
+			goto invalid;
+		host_begin = begin + 1;
+		host_end = closing;
+		if (closing + 1 < end) {
+			if (closing[1] != ':')
+				goto invalid;
+			port_begin = closing + 2;
+		} else if (closing + 1 != end) {
+			goto invalid;
+		}
+	} else {
+		first_colon = memchr(begin, ':', end - begin);
+		last_colon = first_colon ?
+			q_memrchr((char *)begin, ':', end - begin) : NULL;
+		if (first_colon && first_colon == last_colon) {
+			host_end = first_colon;
+			port_begin = first_colon + 1;
+		}
+	}
+
+	if (host_begin == host_end)
+		goto invalid;
+	input.s = (char *)host_begin;
+	input.len = host_end - host_begin;
+	if (pkg_nt_str_dup(&output, &input) < 0) {
+		LM_ERR("no more pkg memory for Redis host\n");
+		return -1;
+	}
+	*host = output.s;
+	*port = default_port;
+
+	if (port_begin) {
+		input.s = (char *)port_begin;
+		input.len = end - port_begin;
+		if (input.len <= 0 || str2int(&input, &parsed_port) != 0 ||
+				parsed_port == 0 || parsed_port > USHRT_MAX) {
+			pkg_free(*host);
+			*host = NULL;
+			goto invalid;
+		}
+		*port = (unsigned short)parsed_port;
+	}
+
+	LM_DBG("extracted Redis endpoint '%s:%hu'\n", *host, *port);
+	return 0;
+
+invalid:
+	LM_ERR("invalid Redis endpoint '%.*s'\n", hostport->len, hostport->s);
+	return -1;
+}
+
+/* parse a string of: "host[:port]" (including bracketed IPv6 hosts) */
 int redis_get_hostport(const str *hostport, char **host, unsigned short *port)
 {
-	str in, out;
-
-	char *p = q_memchr(hostport->s, ':', hostport->len);
-	unsigned int out_port;
-
-	if (!p) {
-		if (pkg_nt_str_dup(&out, hostport) != 0) {
-			LM_ERR("oom\n");
-			return -1;
-		}
-
-		*host = out.s;
-		*port = REDIS_DF_PORT;
-	} else {
-		in.s = hostport->s;
-		in.len = p - hostport->s;
-		if (pkg_nt_str_dup(&out, &in) != 0) {
-			LM_ERR("oom\n");
-			return -1;
-		}
-		*host = out.s;
-
-		in.s = p + 1;
-		in.len = hostport->s + hostport->len - (p + 1);
-		if (in.len <= 0) {
-			LM_ERR("bad/missing Redis port in URL\n");
-			pkg_free(*host);
-			return -1;
-		}
-
-		if (str2int(&in, &out_port) != 0) {
-			LM_ERR("failed to parse Redis port in URL\n");
-			pkg_free(*host);
-			return -1;
-		}
-
-		*port = out_port;
-	}
-
-	LM_DBG("extracted from '%.*s': '%s' and %d\n", hostport->len, hostport->s,
-	       *host, *port);
-
-	return 0;
+	return redis_get_hostport_default(hostport, host, port, REDIS_DF_PORT);
 }
 
-/* parse "socket=/path/to/redis.sock" from extra_options string.
- * Handles both standalone ("socket=/path") and combined with other
- * options separated by '&' ("socket=/path&tls_domain=dom").
- * Returns a pkg-allocated copy of the socket path, or NULL. */
-static char *redis_parse_unix_socket(const char *extra_options)
+static int redis_load_sentinel_hosts(redis_con *con)
 {
-	const char *p, *val, *end;
-	char *path;
-	int len;
+	csv_record *record, *it;
+	char *host;
+	unsigned short port;
 
-	if (!extra_options)
-		return NULL;
-
-	p = extra_options;
-	while (*p) {
-		if (strncmp(p, CACHEDB_UNIX_SOCKET_PARAM,
-				CACHEDB_UNIX_SOCKET_PARAM_LEN) == 0) {
-			val = p + CACHEDB_UNIX_SOCKET_PARAM_LEN;
-			end = strchr(val, '&');
-			len = end ? (end - val) : strlen(val);
-			if (len <= 0) {
-				LM_ERR("empty Unix socket path in URL\n");
-				return NULL;
-			}
-			path = pkg_malloc(len + 1);
-			if (!path) {
-				LM_ERR("no more pkg\n");
-				return NULL;
-			}
-			memcpy(path, val, len);
-			path[len] = '\0';
-			return path;
-		}
-		/* skip to next parameter */
-		p = strchr(p, '&');
-		if (!p)
-			break;
-		p++;
+	record = parse_csv_record(_str(con->id->host));
+	if (!record) {
+		LM_ERR("failed to parse Redis Sentinel list: '%s'\n", con->id->host);
+		return -1;
 	}
+	for (it = record; it; it = it->next) {
+		host = NULL;
+		if (redis_get_hostport_default(&it->s, &host, &port,
+				CACHEDB_REDIS_SENTINEL_DEFAULT_PORT) < 0)
+			goto error;
+		if (!(con->id->flags & CACHEDB_ID_MULTIPLE_HOSTS) && con->id->port)
+			port = con->id->port;
+		if (redis_add_sentinel_node(con, host, strlen(host), port) < 0) {
+			pkg_free(host);
+			host = NULL;
+			goto error;
+		}
+		pkg_free(host);
+	}
+	free_csv_record(record);
+	return con->sentinels ? 0 : -1;
 
-	return NULL;
+error:
+	if (host)
+		pkg_free(host);
+	free_csv_record(record);
+	redis_free_sentinel_nodes(con);
+	return -1;
 }
 
 redis_con* redis_new_connection(struct cachedb_id* id)
@@ -625,132 +1323,90 @@ redis_con* redis_new_connection(struct cachedb_id* id)
 	redis_con *con, *cons = NULL;
 	csv_record *r, *it;
 	unsigned int multi_hosts;
-	char *unix_sock = NULL;
+	str display_host, copy;
 
 	if (id == NULL) {
 		LM_ERR("null cachedb_id\n");
 		return NULL;
 	}
 
-	/* check for Unix socket option in URL */
-	if (id->extra_options)
-		unix_sock = redis_parse_unix_socket(id->extra_options);
+	con = redis_alloc_connection(id);
+	if (!con)
+		return NULL;
 
-	if (unix_sock) {
-		/* validate constraints */
-		if (id->flags & CACHEDB_ID_MULTIPLE_HOSTS) {
-			LM_ERR("Unix socket cannot be combined with multiple hosts "
-				"(failover not supported for Unix sockets)\n");
-			pkg_free(unix_sock);
-			return NULL;
+	if (con->unix_socket_path) {
+		if (con->sentinel_group || (id->flags & CACHEDB_ID_MULTIPLE_HOSTS) ||
+				(id->host && strchr(id->host, ','))) {
+			LM_ERR("Unix socket cannot be combined with Sentinel or multiple hosts\n");
+			goto out_single_err;
 		}
-
 		if (use_tls)
 			LM_WARN("TLS is not applicable to Unix socket connections, "
-				"ignoring use_tls for socket %s\n", unix_sock);
+				"ignoring use_tls for socket %s\n", con->unix_socket_path);
 
-		con = pkg_malloc(sizeof(redis_con));
-		if (con == NULL) {
+		display_host.s = id->host ? id->host : "localhost";
+		display_host.len = strlen(display_host.s);
+		if (pkg_nt_str_dup(&copy, &display_host) != 0) {
 			LM_ERR("no more pkg\n");
-			pkg_free(unix_sock);
-			return NULL;
+			goto out_single_err;
 		}
-		memset(con, 0, sizeof(redis_con));
-
-		con->id = id;
-		con->ref = 1;
-		con->unix_socket_path = unix_sock;
+		con->host = copy.s;
 		con->flags |= REDIS_UNIX_SOCKET;
-
-		/* set host from URL for display purposes */
-		{
-			str src, dst;
-			src.s = id->host ? id->host : "localhost";
-			src.len = strlen(src.s);
-			if (pkg_nt_str_dup(&dst, &src) != 0) {
-				LM_ERR("no more pkg\n");
-				pkg_free(unix_sock);
-				pkg_free(con);
-				return NULL;
-			}
-			con->host = dst.s;
-		}
-		con->port = 0;
-
-		if (lazy_connect) {
-			LM_DBG("lazy_connect enabled, deferring Redis connection "
-				"for Unix socket %s\n", unix_sock);
-		} else if (redis_connect(con) < 0) {
-			LM_ERR("failed to connect to Redis via Unix socket %s\n",
-				unix_sock);
-			if (shutdown_on_error) {
-				pkg_free(con->host);
-				pkg_free(con->unix_socket_path);
-				pkg_free(con);
-				return NULL;
-			}
-		}
-
-		/* single-element circular list */
 		con->next_con = con;
 		con->current = con;
+		if (!lazy_connect && redis_connect(con) < 0) {
+			LM_ERR("failed to connect to Redis via Unix socket %s\n",
+				con->unix_socket_path);
+			if (shutdown_on_error)
+				goto out_single_err;
+		}
 		return con;
 	}
 
-	if (id->flags & CACHEDB_ID_MULTIPLE_HOSTS)
-		multi_hosts = REDIS_MULTIPLE_HOSTS;
-	else
-		multi_hosts = 0;
+	if (con->sentinel_group) {
+		con->flags |= REDIS_SENTINEL_INSTANCE;
+		if (redis_load_sentinel_hosts(con) < 0)
+			goto out_single_err;
+		con->next_con = con;
+		con->current = con;
+		if (!lazy_connect && redis_connect(con) < 0) {
+			LM_ERR("failed to discover Redis master through Sentinel\n");
+			if (shutdown_on_error)
+				goto out_single_err;
+		}
+		return con;
+	}
+
+	multi_hosts = (id->flags & CACHEDB_ID_MULTIPLE_HOSTS) ?
+		REDIS_MULTIPLE_HOSTS : 0;
 
 	r = parse_csv_record(_str(id->host));
 	if (!r) {
 		LM_ERR("failed to parse Redis host list: '%s'\n", id->host);
-		return NULL;
+		goto out_single_err;
 	}
 
 	for (it = r; it; it = it->next) {
 		LM_DBG("parsed Redis host: '%.*s'\n", it->s.len, it->s.s);
 
-		con = pkg_malloc(sizeof(redis_con));
-		if (con == NULL) {
-			LM_ERR("no more pkg\n");
-			goto out_err;
-		}
-
-		memset(con,0,sizeof(redis_con));
-
-		{
-			unsigned short _, *port;
-
-			/* if the DSN has a custom port, inherit it now & bypass parser */
-			if (!(id->flags & CACHEDB_ID_MULTIPLE_HOSTS) && id->port) {
-				con->port = id->port;
-				port = &_;
-			} else {
-				port = &con->port;
-			}
-
-			if (redis_get_hostport(&it->s, &con->host, port) != 0) {
-				LM_ERR("no more pkg\n");
-				pkg_free(con);
+		if (cons) {
+			con = redis_alloc_connection(id);
+			if (!con)
 				goto out_err;
-			}
-
-			LM_DBG("final hostport: %s:%u\n", con->host, con->port);
 		}
+		if (redis_get_hostport(&it->s, &con->host, &con->port) != 0)
+			goto out_err;
+		if (!(id->flags & CACHEDB_ID_MULTIPLE_HOSTS) && id->port)
+			con->port = id->port;
 
-		con->id = id;
-		con->ref = 1;
+		LM_DBG("final hostport: %s:%u\n", con->host, con->port);
 		con->flags |= multi_hosts; /* if the case */
 
 		/* if doing failover Redises, only connect the 1st one for now! */
 		if (!cons && !lazy_connect && redis_connect(con) < 0) {
 			LM_ERR("failed to connect to DB\n");
-			if (shutdown_on_error) {
-				pkg_free(con->host);
-				pkg_free(con);
+			if (shutdown_on_error)
 				goto out_err;
-			}
 		}
 
 		if (!cons && lazy_connect)
@@ -770,7 +1426,12 @@ redis_con* redis_new_connection(struct cachedb_id* id)
 
 out_err:
 	free_csv_record(r);
+	redis_free_connection_data(con);
 	redis_free_conns(cons);
+	return NULL;
+
+out_single_err:
+	redis_free_connection_data(con);
 	return NULL;
 }
 
@@ -781,22 +1442,8 @@ cachedb_con *redis_init(str *url)
 
 void redis_free_connection(cachedb_pool_con *cpc)
 {
-	redis_con *con = (redis_con *)cpc, *aux = NULL, *head = con;
-
 	LM_DBG("in redis_free_connection\n");
-
-	if (!con)
-		return;
-
-	while (con && (con != head || !aux)) {
-		aux = con;
-		con = con->next_con;
-		destroy_cluster_nodes(aux);
-		pkg_free(aux->host);
-		if (aux->unix_socket_path)
-			pkg_free(aux->unix_socket_path);
-		pkg_free(aux);
-	}
+	redis_free_conns((redis_con *)cpc);
 }
 
 void redis_destroy(cachedb_con *con) {
@@ -852,6 +1499,11 @@ static int _redis_run_command(cachedb_con *connection, redisReply **rpl, str *ke
 				last_err = -1;
 				goto try_next_con;
 			}
+			node = get_redis_connection(con, key);
+			if (!node || !node->context) {
+				last_err = -1;
+				goto try_next_con;
+			}
 		}
 
 		for (i = QUERY_ATTEMPTS; i; i--) {
@@ -867,15 +1519,43 @@ static int _redis_run_command(cachedb_con *connection, redisReply **rpl, str *ke
 				LM_INFO("Redis query failed: reply: NULL node->context->err: %d, node->context->errstr: %s\n", node->context->err, node->context->errstr);
 				node->errors++;
 				update_stat(redis_stat_queries_failed, 1);
-				if (node->context->err == REDIS_OK || redis_reconnect_node(con,node) < 0) {
+				if ((node->context->err == REDIS_OK &&
+						!(con->flags & REDIS_SENTINEL_INSTANCE)) ||
+						redis_reconnect_node(con,node) < 0) {
 					refresh_cluster_topology(con);
+					i = 0;
+					break;
+				}
+				node = get_redis_connection(con, key);
+				if (!node || !node->context) {
 					i = 0;
 					break;
 				}
 			} else if (reply->type == REDIS_REPLY_ERROR) {
 				LM_INFO("Redis query failed: %p %.*s (%s)\n",
 					reply,reply?(unsigned)reply->len:7,reply?reply->str:"FAILURE",
-					node->context->errstr);
+						node->context->errstr);
+
+				if ((con->flags & REDIS_SENTINEL_INSTANCE) &&
+						(match_prefix(reply->str, reply->len, "READONLY ",
+							sizeof("READONLY ") - 1) ||
+						 match_prefix(reply->str, reply->len, "MASTERDOWN ",
+							sizeof("MASTERDOWN ") - 1))) {
+					node->errors++;
+					update_stat(redis_stat_queries_failed, 1);
+					freeReplyObject(reply);
+					reply = NULL;
+					if (redis_reconnect_node(con, node) < 0) {
+						i = 0;
+						break;
+					}
+					node = get_redis_connection(con, key);
+					if (!node || !node->context) {
+						i = 0;
+						break;
+					}
+					continue;
+				}
 
 				if (match_prefix(reply->str, reply->len, MOVED_PREFIX, MOVED_PREFIX_LEN) ||
 						match_prefix(reply->str, reply->len, ASK_PREFIX, ASK_PREFIX_LEN)) {
@@ -970,8 +1650,14 @@ static int _redis_run_command(cachedb_con *connection, redisReply **rpl, str *ke
 				freeReplyObject(reply);
 				reply = NULL;
 
-				if (node->context->err == REDIS_OK || redis_reconnect_node(con,node) < 0) {
+				if (node->context->err == REDIS_OK ||
+						redis_reconnect_node(con,node) < 0) {
 					refresh_cluster_topology(con);
+					i = 0;
+					break;
+				}
+				node = get_redis_connection(con, key);
+				if (!node || !node->context) {
 					i = 0;
 					break;
 				}
@@ -981,7 +1667,8 @@ static int _redis_run_command(cachedb_con *connection, redisReply **rpl, str *ke
 		}
 
 		if (i==0) {
-			LM_ERR("giving up on query to %s:%d\n", con->host, con->port);
+			LM_ERR("giving up on query to %s:%d\n",
+				con->host ? con->host : con->sentinel_group, con->port);
 			last_err = -1;
 			goto try_next_con;
 		}

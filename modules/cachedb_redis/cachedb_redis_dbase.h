@@ -59,6 +59,12 @@ typedef struct cluster_nodes {
 	struct cluster_nodes *next;
 } cluster_node;
 
+typedef struct redis_sentinel_node {
+	char *host;
+	unsigned short port;
+	struct redis_sentinel_node *next;
+} redis_sentinel_node;
+
 /* Helper typedef to store the endpoint from a redisReply. */
 typedef struct {
 	const char *s;
@@ -76,9 +82,8 @@ typedef struct {
 } redis_moved;
 
 #define CACHEDB_REDIS_DEFAULT_TIMEOUT 5000
-
-#define CACHEDB_UNIX_SOCKET_PARAM "socket="
-#define CACHEDB_UNIX_SOCKET_PARAM_LEN (sizeof(CACHEDB_UNIX_SOCKET_PARAM)-1)
+#define CACHEDB_REDIS_SENTINEL_DEFAULT_TIMEOUT 500
+#define CACHEDB_REDIS_SENTINEL_DEFAULT_PORT 26379
 
 #define MAP_GET_SCAN_COUNT 1000
 
@@ -91,6 +96,7 @@ typedef struct {
 
 extern int redis_query_tout;
 extern int redis_connnection_tout;
+extern int redis_sentinel_tout;
 extern int shutdown_on_error;
 extern int lazy_connect;
 extern int use_tls;
@@ -122,6 +128,7 @@ enum redis_flag {
 
 	/* connection is via Unix domain socket (local IPC) */
 	REDIS_UNIX_SOCKET      = 1 << 5,
+	REDIS_SENTINEL_INSTANCE = 1 << 6,
 };
 
 enum cluster_cmd {
@@ -140,8 +147,8 @@ typedef struct _redis_con {
 	/* the .id may contain multi-hosts, so the host/port are extracted here */
 	char *host;
 	unsigned short port;
-	/*  Unix socket path (NULL = use TCP) */
 	char *unix_socket_path;
+	char *tls_domain;
 
 	enum redis_flag flags;
 	cluster_node *nodes; /* one or more Redis nodes */
@@ -155,6 +162,14 @@ typedef struct _redis_con {
 	struct _redis_con *next_con;
 	/* only populated for 1st item in the list: the "last-known-to-work" con */
 	struct _redis_con *current;
+
+	/* Sentinel mode configuration and per-process discovery state. */
+	char *sentinel_group;
+	char *sentinel_username;
+	char *sentinel_password;
+	char *sentinel_tls_domain;
+	redis_sentinel_node *sentinels;
+	redis_sentinel_node *preferred_sentinel;
 } redis_con;
 
 redisContext *redis_get_ctx_unix(const char *socket_path);
@@ -162,6 +177,9 @@ int redis_connect_node(redis_con *con, cluster_node *node);
 int redis_reconnect_node(redis_con *con, cluster_node *node);
 
 cachedb_con* redis_init(str *url);
+redis_con* redis_new_connection(struct cachedb_id *id);
+void redis_free_conns(redis_con *con);
+int redis_get_hostport(const str *hostport, char **host, unsigned short *port);
 void redis_destroy(cachedb_con *con);
 int redis_get(cachedb_con *con,str *attr,str *val);
 int redis_set(cachedb_con *con,str *attr,str *val,int expires);
