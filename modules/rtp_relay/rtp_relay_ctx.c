@@ -759,6 +759,10 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		rtp_sess_set_late(sess);
 		return;
 	}
+	/* SDP in a request other than the ACK starts a new negotiation, even
+	 * after a late one */
+	if (p->req->REQ_METHOD != METHOD_ACK)
+		rtp_sess_reset_late(sess);
 	info.branch = sess->index;
 
 	LM_RTP_DBG("sess=%p late=%d ongoing=%d index=%d\n",
