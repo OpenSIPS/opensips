@@ -378,7 +378,8 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 {
 	/* this callback is run in the context of a request - all we have is the
 	 * body that may be present in the reply - and we are only interested
-	 * in replies that contain a body
+	 * in replies that contain a body, or in 2xx replies to INVITE without
+	 * one, that complete a negotiation answered in a provisional reply
 	 */
 	int ltype, ret;
 	struct sip_msg *msg;
@@ -386,15 +387,19 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 	struct rtp_relay_ctx *ctx;
 	struct rtp_relay_sess *sess;
 	struct rtp_relay_session info;
-	struct lump_rpl *rpl_lump;
+	struct lump_rpl *rpl_lump = NULL;
 	str new_body;
 	str *body = ps->extra1;
-	if (!body || !body->len)
-		return;
 	msg = ps->req;
-	rpl_lump = get_lump_rpl(msg, LUMP_RPL_BODY);
-	if (!rpl_lump)
-		return;
+	if (!body || !body->len) {
+		if (ps->code < 200 || ps->code >= 300 ||
+				msg->REQ_METHOD != METHOD_INVITE)
+			return;
+	} else {
+		rpl_lump = get_lump_rpl(msg, LUMP_RPL_BODY);
+		if (!rpl_lump)
+			return;
+	}
 	ctx = (*ps->param);
 	if (!rtp_relay_ctx_b2b(ctx))
 		return;
@@ -420,6 +425,14 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 		ltype = RTP_RELAY_CALLER;
 	} else {
 		LM_DBG("leg not part of the session\n");
+		goto release;
+	}
+	if (!body || !body->len) {
+		/* the offer was answered in a provisional reply, so the 2xx
+		 * without SDP establishes the session */
+		if (!rtp_sess_success(sess) && rtp_sess_pending(sess) &&
+				!rtp_sess_ongoing(sess) && !rtp_sess_late(sess))
+			rtp_relay_sess_b2b_success(ctx, sess);
 		goto release;
 	}
 	memset(&info, 0, sizeof info);
