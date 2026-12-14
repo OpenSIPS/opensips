@@ -36,6 +36,13 @@ typedef int   (*b2bl_ctx_get_int_f)(str *key, int pos);
 typedef str  *(*b2bl_ctx_get_str_f)(str *key, int pos);
 typedef void *(*b2bl_ctx_get_ptr_f)(str *key, int pos);
 
+/* builds the pointer of a tuple out of the context value it was saved in */
+typedef void *(*b2bl_ctx_load_ptr_f)(str *key, str *val);
+/* context values are persisted and replicated along with the tuple */
+typedef int   (*b2bl_ctx_put_val_f)(str *key, str *name, str *val);
+typedef void *(*b2bl_ctx_get_ptr_load_f)(str *key, int pos, str *name,
+		b2bl_ctx_load_ptr_f load);
+
 int b2bl_ctx_register_int(context_destroy_f f);
 int b2bl_ctx_register_str(context_destroy_f f);
 int b2bl_ctx_register_ptr(context_destroy_f);
@@ -47,5 +54,9 @@ void b2bl_ctx_put_ptr(str *key, int pos, void *data);
 int   b2bl_ctx_get_int(str *key, int pos);
 str  *b2bl_ctx_get_str(str *key, int pos);
 void *b2bl_ctx_get_ptr(str *key, int pos);
+
+int   b2bl_ctx_put_val(str *key, str *name, str *val);
+void *b2bl_ctx_get_ptr_load(str *key, int pos, str *name,
+		b2bl_ctx_load_ptr_f load);
 
 #endif /* __B2BL_CTX_H */

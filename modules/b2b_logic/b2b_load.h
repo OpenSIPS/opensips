@@ -157,6 +157,9 @@ typedef struct b2bl_api
 	b2bl_ctx_get_int_f ctx_get_int;
 	b2bl_ctx_get_str_f ctx_get_str;
 	b2bl_ctx_get_ptr_f ctx_get_ptr;
+
+	b2bl_ctx_put_val_f ctx_put_val;
+	b2bl_ctx_get_ptr_load_f ctx_get_ptr_load;
 }b2bl_api_t;
 
 str* b2bl_api_init(struct sip_msg* msg, str *scen_name,

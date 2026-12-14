@@ -2417,6 +2417,9 @@ int b2b_logic_bind(b2bl_api_t* api)
 	api->ctx_get_str = b2bl_ctx_get_str;
 	api->ctx_get_ptr = b2bl_ctx_get_ptr;
 
+	api->ctx_put_val = b2bl_ctx_put_val;
+	api->ctx_get_ptr_load = b2bl_ctx_get_ptr_load;
+
 	return 0;
 }
 
