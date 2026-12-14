@@ -647,7 +647,7 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 	struct rtp_relay_b2b_reply *param;
 	str dummy_from_tag = str_init("from_tag");
 	str dummy_to_tag = str_init("to_tag");
-	str *body;
+	str *body, callid;
 
 	if (!ctx)
 		return;
@@ -724,8 +724,14 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 
 	/* force the to&from tags */
 	if (!ctx->from_tag.len) {
-		/* to-tag is always the B2B key */
-		rtp_relay_fill_dlg(ctx, rtp_relay_b2b.get_key(), 0, 0, NULL, &dummy_from_tag, &dummy_to_tag);
+		/* the call-id is the one of the first request the B2B sends in this
+		 * call: it is generated for the call, while the B2B key is reused by
+		 * later calls and by other instances sharing the same RTP relay */
+		if (get_callid(p->req, &callid) < 0 || !callid.len) {
+			LM_ERR("could not get the callid of the request\n");
+			return;
+		}
+		rtp_relay_fill_dlg(ctx, &callid, 0, 0, NULL, &dummy_from_tag, &dummy_to_tag);
 	}
 
 	/* register our own callback to be able to answer the session */
