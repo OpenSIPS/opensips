@@ -2516,6 +2516,7 @@ int redis_map_set(cachedb_con *con, const str *key, const str *subkey,
 	char *int_buf = NULL;
 	int len;
 	int rc;
+	int i;
 	redisReply *reply;
 
 	if (!con || !key) {
@@ -2576,12 +2577,16 @@ int redis_map_set(cachedb_con *con, const str *key, const str *subkey,
 			return -1;
 		}
 
-		argv[argc] = valbuf.s+offset;
 		argvlen[argc] = len+1;
 		argc++;
 
 		offset += len+1;
 	}
+
+	/* the values follow each other in valbuf, which may have moved each
+	 * time it grew: only now can they be pointed at */
+	for (i = 3, offset = 0; i < argc; offset += argvlen[i], i += 2)
+		argv[i] = valbuf.s + offset;
 
 	rc = redis_run_command_argv(con, &reply, (str *)key,
 		argc, argv, argvlen);
