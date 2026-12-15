@@ -2786,7 +2786,7 @@ static void gen_fromtag(str* callid, str* fromtag, str* uri, struct sip_msg* msg
 		}
 	}
 	MD5StringArray(from_tag_uac->s, src, i);
-	LM_DBG("Gen from_tag= %s\n", fromtag_buf);
+	LM_DBG("Gen from_tag= %.*s\n", from_tag_uac->len, from_tag_uac->s);
 }
 
 
