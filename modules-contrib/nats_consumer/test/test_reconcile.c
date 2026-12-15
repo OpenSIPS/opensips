@@ -102,6 +102,9 @@ static void backoff(void)
 		"reconcile: the first retry is 1 s away");
 	calls = nf.n_pull_subscribe + nf.n_add_consumer;
 
+	/* the retry time set above is 1 s away and a slow run gets past it,
+	 * so the gate is tested with one that cannot be reached */
+	h->ensure_next_retry_at = time(NULL) + 3600;
 	reconcile_subs_cb(h, NULL);
 	ok(h->ensure_failures == 1 &&
 		nf.n_pull_subscribe + nf.n_add_consumer == calls,
@@ -121,12 +124,13 @@ static void backoff(void)
 		"reconcile: a retired handle is left alone");
 	__atomic_store_n(&h->retire, 0, __ATOMIC_SEQ_CST);
 
+	before = time(NULL);
 	for (i = 0; i < 5; i++) {
 		h->ensure_next_retry_at = 1;
 		reconcile_subs_cb(h, NULL);
 	}
 	ok(h->ensure_failures == 7 &&
-		h->ensure_next_retry_at >= time(NULL) + CAP_S - 1,
+		h->ensure_next_retry_at >= before + CAP_S,
 		"reconcile: the seventh failure waits the 60 s cap");
 	ok(strstr(nc_ut_log(), "backoff now capped") != NULL,
 		"reconcile: reaching the cap is logged");
