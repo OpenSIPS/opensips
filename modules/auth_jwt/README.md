@@ -251,6 +251,7 @@ modparam("auth_jwt", "load_credentials", "$avp(extra_jwt_info)=my_extra_column")
 
 
 The function will read the first param ( jwt_token ), extract the tag claim and then try to authenticate it against the DB secrets for the respective profile tag. In case of success, it populates the out_decoded_token pvar with the decoded JWT ( in plaintext format header_json.payload_json ) and the out_sip_username with the SIP username corresponding to that JWT profile.
+The algorithm the JWT was signed with must suit the DB secret: a PEM secret ( ie. a public key ) only validates asymmetric algorithms ( RS\*, PS\*, ES\* ), while any other secret only validates HMAC algorithms ( HS\* ). Empty secrets are ignored.
 
 
 Negative codes may be interpreted as follows:
@@ -291,6 +292,7 @@ if (!jwt_db_authorize("$avp(my_jwt_token)", $avp(decoded_token), $avp(sip_userna
 
 
 The function will read the first param ( jwt_token ), decode it and then try to validate it against the provided key. If the JWT decoding is succesful, the out_decoded_token pvar will be populated.
+The algorithm the JWT was signed with must suit the provided key: a PEM key ( ie. a public key, as returned by extract_pub_key_from_cert ) only validates asymmetric algorithms ( RS\*, PS\*, ES\* ), while any other key is considered a shared secret and only validates HMAC algorithms ( HS\* ). JWTs using the *none* algorithm are never accepted.
 Return codes are :
 
 
