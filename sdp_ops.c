@@ -22,6 +22,7 @@
 #include "sdp_ops.h"
 #include "ut.h"
 #include "parser/sdp/sdp.h"
+#include "parser/sdp/sdp_helpr_funcs.h"
 
 enum sdp_pv_name {
 	SDP_PV_NAME_P1_NAME,
@@ -95,22 +96,14 @@ static inline char *IDX_STR(struct sdp_pv_idx *idx)
 
 static inline int sdp_detect_line_sep(str *sdp, char *sep, int *sep_len)
 {
-	char *p, *lim = sdp->s + sdp->len;
+	str line;
 
-	/* detect separator using first line
-	 *   (avoid checking last line -- some UAs omit the LF) */
-	for (p = sdp->s; p < lim && *p != '\n' && *p != '\r'; p++) {};
-	if (p == lim)
+	/* Keep the first line's separator for edits and insertions. */
+	*sep_len = sdp_read_line(sdp->s, sdp->s + sdp->len, &line);
+	if (!*sep_len)
 		return 0;
 
-	sep[0] = *p;
-	if (*p == '\r' && (p+1)<lim && *(p+1) == '\n') {
-		sep[1] = '\n';
-		*sep_len = 2;
-	} else {
-		*sep_len = 1;
-	}
-
+	memcpy(sep, line.s + line.len, *sep_len);
 	return 1;
 }
 
@@ -394,54 +387,41 @@ int pv_parse_sdp_line_index(pv_spec_p sp, const str *in)
 
 int sdp_ops_parse_lines(struct sdp_body_part_ops *ops, str *body)
 {
-	char *p, *lim = body->s + body->len, _sep[2], sep, *start;
-	int sep_len = 1, i = 0;
+	char *p = body->s, *lim = p + body->len;
+	struct sdp_ops_line *line;
+	int sep_len, i = 0;
 
-	if (!sdp_detect_line_sep(body, _sep, &sep_len)) {
+	if (!sdp_detect_line_sep(body, ops->sep, &ops->sep_len)) {
 		LM_ERR("failed to detect SDP separator, first 50B: '%.*s'\n",
 		        body->len >= 50 ? 50:body->len, body->s);
 		return -1;
 	}
 
-	sep = _sep[0];
-	start = body->s;
-	for (p = start; p < lim; p++) {
-		if (*p != sep || (sep_len == 2 && p < (lim-1) && *(p+1) != '\n'))
-			continue;
-
+	while (p < lim) {
 		if (i >= SDP_MAX_LINES) {
 			LM_ERR("SDP body exceeds maximum line count (%d)\n",
 					SDP_MAX_LINES);
 			return -1;
 		}
 
-		/* lines are stored *without* the ending separator */
-		ops->lines[i].line.s = start;
-		ops->lines[i].line.len = p - start;
-		ops->lines[i++].newbuf = 0;
+		line = &ops->lines[i++];
+		sep_len = sdp_read_line(p, lim, &line->line);
+		p += line->line.len;
+		line->newbuf = 0;
 
-		start = p + sep_len;
-	}
-
-	/* edge-case: the very last SDP line does not include a separator... */
-	if (start < lim) {
-		if (i >= SDP_MAX_LINES) {
-			LM_ERR("SDP body exceeds maximum line count (%d)\n",
-					SDP_MAX_LINES);
-			return -1;
+		if (!sep_len) {
+			ops->flags |= SDP_OPS_FL_NO_LLF;
+			line->have_gap = 1;
+			break;
 		}
 
-		ops->lines[i].line.s = start;
-		ops->lines[i].line.len = p - start;
-		ops->lines[i++].newbuf = 0;
-		ops->flags |= SDP_OPS_FL_NO_LLF;
+		/* A rebuild can bulk-copy only lines with the output separator. */
+		line->have_gap = sep_len != ops->sep_len || *p != ops->sep[0];
+		p += sep_len;
 	}
 
 	LM_DBG("parsed %d SDP lines in total\n", i);
 	ops->lines_sz = i;
-
-	memcpy(ops->sep, _sep, sep_len);
-	ops->sep_len = sep_len;
 
 	return 0;
 }
