@@ -29,8 +29,8 @@ int auth_db_init(const str* db_url);
 void auth_db_close();
 
 int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token, pv_spec_t*
-		decoded_jwt, pv_spec_t* auth_user);
+		decoded_jwt, pv_spec_t* auth_user, str *alg);
 int jwt_script_authorize(struct sip_msg* _msg, str* jwt_token, str* key,
-		pv_spec_t* decoded_jwt);
+		pv_spec_t* decoded_jwt, str *alg);
 
 #endif /* JWTAUTHORIZE_H */

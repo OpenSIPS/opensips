@@ -112,12 +112,14 @@ static const cmd_export_t cmds[] = {
 	{"jwt_db_authorize", (cmd_function)jwt_db_authorize, {
 		{CMD_PARAM_STR, 0, 0},
 		{CMD_PARAM_VAR, fixup_check_outvar, 0},
-		{CMD_PARAM_VAR, fixup_check_outvar, 0}, {0,0,0}},
+		{CMD_PARAM_VAR, fixup_check_outvar, 0},
+		{CMD_PARAM_STR|CMD_PARAM_OPT, 0, 0}, {0,0,0}},
 		REQUEST_ROUTE},
 	{"jwt_script_authorize", (cmd_function)jwt_script_authorize, {
 		{CMD_PARAM_STR, 0, 0},
 		{CMD_PARAM_STR, 0, 0},
-		{CMD_PARAM_VAR, fixup_check_outvar, 0}, {0,0,0}},
+		{CMD_PARAM_VAR, fixup_check_outvar, 0},
+		{CMD_PARAM_STR|CMD_PARAM_OPT, 0, 0}, {0,0,0}},
 		REQUEST_ROUTE},
 	{"extract_pub_key_from_cert", (cmd_function)extract_pub_key_from_cert, {
 		{CMD_PARAM_STR, 0, 0},
