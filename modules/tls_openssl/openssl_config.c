@@ -120,12 +120,83 @@ int verify_callback(int pre_verify_ok, X509_STORE_CTX *ctx) {
 	return pre_verify_ok;
 }
 
-/* This callback is called during Client Hello processing in order to
- * inspect if a servername extension is present. If the client
- * indicated which hostname is attempting to connect to, we should present
- * the appropriate certificate for that domain.
- */
-int ssl_servername_cb(SSL *ssl, int *ad, void *arg)
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+static int sid_index = -1;
+
+static void free_domain_sid(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
+		int idx, long argl, void *argp)
+{
+	OPENSSL_free(ptr);
+}
+
+/* Give each loaded server context its own resumption scope, including
+ * when a domain is reloaded under the same name with a new policy. */
+static int init_domain_sid(SSL_CTX *ctx)
+{
+	unsigned char *sid;
+
+	sid = OPENSSL_malloc(SSL_MAX_SID_CTX_LENGTH);
+	if (!sid || RAND_bytes(sid, SSL_MAX_SID_CTX_LENGTH) != 1 ||
+			!SSL_CTX_set_session_id_context(ctx, sid, SSL_MAX_SID_CTX_LENGTH) ||
+			!SSL_CTX_set_ex_data(ctx, sid_index, sid)) {
+		OPENSSL_free(sid);
+		return -1;
+	}
+	return 0;
+}
+
+static int ssl_client_hello_cb(SSL *ssl, int *ad, void *arg)
+{
+	struct tls_domain *dom = SSL_get_ex_data(ssl, SSL_EX_DOM_IDX);
+	struct tcp_connection *c = SSL_get_ex_data(ssl, SSL_EX_CONN_IDX);
+	char name[TLSEXT_MAXLEN_host_name + 1], *srvname = NULL;
+	const unsigned char *ext, *sid;
+	size_t len;
+	int rc;
+
+	*ad = SSL_AD_INTERNAL_ERROR;
+	if (!dom || !c)
+		return SSL_CLIENT_HELLO_ERROR;
+
+	/* OpenSSL has not parsed SNI yet. Accept one host_name entry. */
+	if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &ext, &len)) {
+		if (len < 6 || len - 5 > TLSEXT_MAXLEN_host_name ||
+				((ext[0] << 8) | ext[1]) != (int)len - 2 ||
+				ext[2] != TLSEXT_NAMETYPE_host_name ||
+				((ext[3] << 8) | ext[4]) != (int)len - 5 ||
+				memchr(ext + 5, 0, len - 5)) {
+			*ad = SSL_AD_DECODE_ERROR;
+			return SSL_CLIENT_HELLO_ERROR;
+		}
+		memcpy(name, ext + 5, len - 5);
+		name[len - 5] = 0;
+		srvname = name;
+	}
+
+	/* Use the connection's current domain even on a second ClientHello. */
+	rc = mod_sni_cb(dom, c, ssl, srvname);
+	if (rc != 0) {
+		if (rc == -2)
+			*ad = SSL_AD_UNRECOGNIZED_NAME;
+		return SSL_CLIENT_HELLO_ERROR;
+	}
+
+	/* SSL_new copied the listener's session context. Set the selected
+	 * domain's context on this connection before ticket processing. */
+	sid = SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), sid_index);
+	if (!sid || !SSL_set_session_id_context(ssl, sid, SSL_MAX_SID_CTX_LENGTH))
+		return SSL_CLIENT_HELLO_ERROR;
+	return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+static int ssl_servername_cb(SSL *ssl, int *ad, void *arg)
+{
+	/* Acknowledge SNI without selecting or releasing the domain again. */
+	return SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name) ?
+		SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_NOACK;
+}
+#else
+static int ssl_servername_cb(SSL *ssl, int *ad, void *arg)
 {
 	char *srvname;
 	struct tcp_connection *c;
@@ -162,9 +233,17 @@ int ssl_servername_cb(SSL *ssl, int *ad, void *arg)
 		return SSL_TLSEXT_ERR_NOACK;
 	}
 }
+#endif
 
 int openssl_reg_sni_cb(tls_sni_cb_f cb)
 {
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+	/* Reserve the same index before workers initialize or reload domains. */
+	if (sid_index < 0)
+		sid_index = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, free_domain_sid);
+	if (sid_index < 0)
+		return -1;
+#endif
 	mod_sni_cb = cb;
 	return 0;
 }
@@ -173,7 +252,8 @@ int openssl_switch_ssl_ctx(struct tls_domain *dom, void *ssl_ctx)
 {
 	int verify_mode = 0;
 
-	SSL_set_SSL_CTX((SSL *)ssl_ctx, (SSL_CTX *)dom->ctx);
+	if (!SSL_set_SSL_CTX((SSL *)ssl_ctx, (SSL_CTX *)dom->ctx))
+		return -1;
 
 	if (!SSL_set_ex_data((SSL *)ssl_ctx, SSL_EX_DOM_IDX, dom)) {
 		LM_ERR("Failed to store tls_domain pointer in SSL struct\n");
@@ -575,7 +655,7 @@ int openssl_init_tls_dom(struct tls_domain *d, int init_flags)
 
 	/* Set a bunch of options:
 	 *     do not accept SSLv2 / SSLv3
-	 *     no session resumption
+	 *     no session resumption on renegotiation
 	 *     choose cipher according to server's preference's*/
 
 	SSL_CTX_set_options(ctx,
@@ -587,15 +667,25 @@ int openssl_init_tls_dom(struct tls_domain *d, int init_flags)
 	SSL_CTX_set_verify(ctx, verify_mode, verify_callback);
 	SSL_CTX_set_verify_depth(ctx, VERIFY_DEPTH_S);
 
-	//SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER );
-	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF );
-	SSL_CTX_set_session_id_context(ctx, (unsigned char*)OS_SSL_SESS_ID,
-			OS_SSL_SESS_ID_LEN );
-
-	/* install callback for SNI */
-	if (mod_sni_cb && d->flags & DOM_FLAG_SRV) {
-		SSL_CTX_set_tlsext_servername_callback(ctx, ssl_servername_cb);
+	SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+	if (mod_sni_cb && (d->flags & DOM_FLAG_SRV)) {
+#ifdef SSL_CLIENT_HELLO_SUCCESS
+		if (init_domain_sid(ctx) < 0) {
+			LM_ERR("cannot initialize TLS domain session context\n");
+			return -1;
+		}
+		SSL_CTX_set_client_hello_cb(ctx, ssl_client_hello_cb, NULL);
+#else
+		if (!SSL_CTX_set_session_id_context(ctx, (unsigned char *)OS_SSL_SESS_ID,
+				OS_SSL_SESS_ID_LEN))
+			return -1;
 		SSL_CTX_set_tlsext_servername_arg(ctx, d);
+#endif
+		if (!SSL_CTX_set_tlsext_servername_callback(ctx, ssl_servername_cb))
+			return -1;
+	} else if (!SSL_CTX_set_session_id_context(ctx, (unsigned char *)OS_SSL_SESS_ID,
+			OS_SSL_SESS_ID_LEN)) {
+		return -1;
 	}
 
 	/*

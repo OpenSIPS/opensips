@@ -1129,11 +1129,12 @@ int tls_sni_cb(struct tls_domain *dom, struct tcp_connection *c,
 			rc = wolfssl_api.switch_ssl_ctx(new_dom, ssl_ctx);
 		} else {
 			LM_CRIT("No TLS library module loaded\n");
-			tls_release_domain(dom);
+			tls_release_domain(new_dom);
 			return -1;
 		}
 		if (rc < 0) {
-			tls_release_domain(dom);
+			/* The connection still owns its original domain. */
+			tls_release_domain(new_dom);
 			return -1;
 		}
 
@@ -1523,7 +1524,10 @@ static int load_tls_library(void)
 			return -1;
 		}
 
-		openssl_api.reg_tls_sni_cb(tls_sni_cb);
+		if (openssl_api.reg_tls_sni_cb(tls_sni_cb) < 0) {
+			LM_ERR("failed to register OpenSSL SNI callback\n");
+			return -1;
+		}
 	} else if (tls_library == TLS_LIB_WOLFSSL) {
 		if (load_tls_wolfssl_api(&wolfssl_api)) {
 			LM_DBG("Failed to load wolfSSL API\n");
