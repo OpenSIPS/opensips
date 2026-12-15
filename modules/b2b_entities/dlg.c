@@ -3483,6 +3483,11 @@ static int b2b_send_req(b2b_dlg_t* dlg, enum b2b_entity_type etype,
 	return result;
 }
 
+/* the reply b2b_handle_orphan_reply() last sent an ACK for in this process:
+ * while the INVITE transaction still exists, tm passes the same reply to
+ * b2b_tm_cback(), which must not send a second ACK */
+static unsigned int b2b_orphan_acked_id;
+
 /* Replies to INVITEs sent by a client entity reach b2b_entities through the
  * tm transaction of the INVITE. A node that took over from the one that sent
  * it has none. This is called from the onreply route for such a reply.
@@ -3559,11 +3564,13 @@ int b2b_handle_orphan_reply(struct sip_msg *msg)
 		if (dlg->state == B2B_ESTABLISHED && dlg->legs && pto &&
 			str_match(&dlg->legs->tag, &pto->tag_value) &&
 			str2int(&get_cseq(msg)->number, &cseq_no) == 0 &&
-			cseq_no == dlg->last_invite_cseq &&
-			b2b_send_req(dlg, B2B_CLIENT, dlg->legs, &ack,
+			cseq_no == dlg->last_invite_cseq) {
+			b2b_orphan_acked_id = msg->id;
+			if (b2b_send_req(dlg, B2B_CLIENT, dlg->legs, &ack,
 				dlg->ack_sdp.s ? &sdp_ct : NULL,
 				dlg->ack_sdp.s ? &dlg->ack_sdp : NULL, hash_index) < 0)
-			LM_ERR("Failed to send the ACK of a retransmitted 2xx\n");
+				LM_ERR("Failed to send the ACK of a retransmitted 2xx\n");
+		}
 		B2BE_LOCK_RELEASE(client_htable, hash_index);
 		return 1;
 	}
@@ -3936,9 +3943,11 @@ void b2b_tm_cback(struct cell *t, b2b_table htable, struct tmcb_params *ps)
 			LM_DBG("I don't care anymore about this transaction for dlg [%p]"
 				" last_method=%d method_id=%d t=[%p] dlg->uac_tran=[%p]\n",
 					dlg, dlg->last_method, method_id, t, dlg->uac_tran);
-			/* if confirmed - send ACK */
+			/* if confirmed - send ACK, unless b2b_handle_orphan_reply()
+			 * just did for this reply */
 			if(statuscode>=200 && statuscode<300 &&
-			(dlg->state==B2B_ESTABLISHED || dlg->state==B2B_TERMINATED))
+			(dlg->state==B2B_ESTABLISHED || dlg->state==B2B_TERMINATED) &&
+			!(msg != FAKED_REPLY && msg->id == b2b_orphan_acked_id))
 			{
 				leg = b2b_new_leg(msg, &to_tag, PKG_MEM_TYPE);
 				if(leg == NULL)

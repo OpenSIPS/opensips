@@ -538,9 +538,9 @@ INVITE now reach the new node, which has no transaction to match them.
 
 It returns *1* when it handled the reply (the script should then *drop*
 it) and *-1* when the reply is not one for b2b_entities, in which case
-nothing was done. It is safe to call for every reply: a reply that
-matches a transaction on this node is left alone, and without
-*cluster_id* the function always returns *-1*.
+nothing was done. It is safe to call for every reply: a reply to an
+INVITE that still waits for its answer in a transaction on this node is
+left alone, and without *cluster_id* the function always returns *-1*.
 
 
 - If the call leg was copied to this node from the failed node, and the
@@ -551,8 +551,10 @@ error reply is acknowledged with an ACK first. This also holds after
 this node cancelled the leg, for as long as the leg is held: the 487 is
 acknowledged, and a 200 OK that crossed the CANCEL is acknowledged and
 followed by a BYE.
-- The ACK of a 200 OK that was handled this way is sent again when the
-far end repeats the 200 OK because it did not get it.
+- When the far end repeats the 200 OK of an answered call because it did
+not get the ACK, the ACK is sent again (once). This holds for every
+answered call, also one this node answered itself, and also when the
+transaction of the INVITE is gone.
 - If this node cancelled the INVITE and the leg is already gone, the
 final error reply to that INVITE (usually 487 Request Terminated) is
 acknowledged, provided its Call-ID and From tag match the INVITE.
