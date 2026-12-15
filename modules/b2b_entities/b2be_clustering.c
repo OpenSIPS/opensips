@@ -567,10 +567,14 @@ int receive_entity_create(bin_packet_t *packet, b2b_dlg_t *dlg, int type,
 		dlg = &tmp_dlg;
 		type = rcv_type;
 	} else {
-		if (type == B2B_SERVER)
+		if (type == B2B_SERVER) {
+			/* the key is set as the tag when the entity is inserted */
 			b2be_key = dlg->tag[1];
-		else
+			dlg->tag[1].s = NULL;
+			dlg->tag[1].len = 0;
+		} else {
 			b2be_key = dlg->callid;
+		}
 	}
 
 	dlg->id = local_index;
@@ -771,10 +775,14 @@ int receive_entity_update(bin_packet_t *packet)
 		LM_DBG("Entity [%.*s] not found\n", b2be_key.len, b2be_key.s);
 		B2BE_LOCK_RELEASE(htable, hash_index);
 
-		if (packet->type == REPL_ENTITY_UPDATE)
+		if (packet->type == REPL_ENTITY_UPDATE) {
+			/* receive_entity_create() takes the key of a server entity
+			 * from here */
+			if (type == B2B_SERVER)
+				tmp_dlg.tag[1] = b2be_key;
 			return receive_entity_create(packet, &tmp_dlg, type, htable,
 				hash_index, local_index);
-		else
+		} else
 			return 0;
 	}
 
