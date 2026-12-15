@@ -1980,7 +1980,7 @@ static inline void apply_msg_changes(struct sip_msg *msg,
 		/* copy whatever is left in the original buffer (up to the body) */
 		size = msg->body->body.s ?
 			((msg->body->body.s - msg->buf) - *orig_offs)  /* msg had body */
-			: (msg->len - *orig_offs);                     /* no body at all */
+			: (max_offset - *orig_offs);                   /* no body at all */
 		memcpy(new_buf+*new_offs, msg->buf+*orig_offs, size );
 		*new_offs += size;
 		*orig_offs += size;
@@ -2358,10 +2358,9 @@ char * build_req_buf_from_sip_req( struct sip_msg* msg,
 	}
 
 build_msg:
-	/* adjust len to the useful part of the message */
-	if (get_received_body(msg, &body) == 0 && body.s &&
-			(body.len || have_sdp_ops(msg)))
-		len -= (msg->buf + msg->len - body.s - body.len);
+	/* Honor the received body boundary even for Content-Length: 0. */
+	if (get_received_body(msg, &body) == 0 && body.s)
+		len = body.s - msg->buf + body.len;
 
 	/* compute new msg len and fix overlapping zones*/
 	new_len=len+body_delta+lumps_len(msg, msg->add_rm, send_sock,-1);
@@ -2465,10 +2464,9 @@ char * build_res_buf_from_sip_res( struct sip_msg* msg,
 		}
 	}
 
-	/* adjust len to the useful part of the message */
-	if (get_received_body(msg, &body) == 0 && body.s &&
-			(body.len || have_sdp_ops(msg)))
-		len -= (msg->buf + msg->len - body.s - body.len);
+	/* Honor the received body boundary even for Content-Length: 0. */
+	if (get_received_body(msg, &body) == 0 && body.s)
+		len = body.s - msg->buf + body.len;
 	new_len=len+body_delta+lumps_len(msg, msg->add_rm, sock, -1);
 
 	LM_DBG(" old size: %d, new size: %d\n", len, new_len);
