@@ -1818,6 +1818,8 @@ run_cb:
 		if (ua_entity_delete(etype, &b2b_key, b2be_db_mode == WRITE_BACK, 1) < 0)
 			LM_ERR("Failed to delete UA session\n");
 	}
+	/* the lock is already released on this path */
+	goto end;
 
 done:
 	lock_release(&table[hash_index].lock);
