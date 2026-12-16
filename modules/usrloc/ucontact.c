@@ -349,6 +349,14 @@ int mem_update_ucontact(ucontact_t* _c, ucontact_info_t* _ci)
 		}
 	}
 
+	if (_ci->instance.s && _ci->instance.len) {
+		update_str( &_c->instance, &_ci->instance, 0);
+	} else {
+		if (_c->instance.s) shm_free(_c->instance.s);
+		_c->instance.s = NULL;
+		_c->instance.len = 0;
+	}
+
 	_c->reg_id = _ci->reg_id;
 
 	if (compute_next_hop(_c) != 0)
@@ -717,8 +725,8 @@ int db_update_ucontact(ucontact_t* _c)
 	static db_ps_t my_ps = NULL;
 	db_key_t keys1[1];
 	db_val_t vals1[1];
-	db_key_t keys2[17];
-	db_val_t vals2[17];
+	db_key_t keys2[18];
+	db_val_t vals2[18];
 
 	if (_c->flags & FL_MEM) {
 		return 0;
@@ -832,13 +840,21 @@ int db_update_ucontact(ucontact_t* _c)
 	vals2[16].nul = 0;
 	vals2[16].val.str_val = _c->callid;
 
+	keys2[17] = &sip_instance_col;
+	vals2[17].type = DB_STR;
+	if (_c->instance.s == 0) {
+		vals2[17].nul = 1;
+	} else {
+		vals2[17].val.str_val = _c->instance;
+	}
+
 	if (ul_dbf.use_table(ul_dbh, _c->domain) < 0) {
 		LM_ERR("sql use_table failed\n");
 		goto out_err;
 	}
 
 	CON_SET_CURR_PS(ul_dbh, &my_ps);
-	if (ul_dbf.update(ul_dbh, keys1, 0, vals1, keys2, vals2, 1, 17)<0) {
+	if (ul_dbf.update(ul_dbh, keys1, 0, vals1, keys2, vals2, 1, 18)<0) {
 		LM_ERR("updating database failed\n");
 		goto out_err;
 	}
