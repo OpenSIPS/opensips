@@ -224,7 +224,7 @@ cdb_ctdict2info(const cdb_dict_t *ct_fields, str *contact)
 			ci.q = pair->val.val.i32;
 			break;
 		case 'r':
-			if (pair->key.name.s[1] == 'e' && pair->key.name.s[2] == 'g') {
+			if (str_match(&pair->key.name, const_str("reg_id"))) {
 				ci.reg_id = (unsigned int)pair->val.val.i32;
 			} else {
 				received = pair->val.val.st;
