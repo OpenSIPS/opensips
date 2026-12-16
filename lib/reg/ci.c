@@ -29,9 +29,6 @@
 #include "common.h"
 
 
-/*! \brief
- * Fills the common part (for all contacts) of the info structure
- */
 /* the RFC 5626 reg-id of a Contact; 0 if absent, invalid, or the Contact
  * has no +sip.instance (reg-id is meaningless without it) */
 unsigned int reg_get_reg_id(contact_t *c)
@@ -50,6 +47,9 @@ unsigned int reg_get_reg_id(contact_t *c)
 	return 0;
 }
 
+/*! \brief
+ * Fills the common part (for all contacts) of the info structure
+ */
 ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
              unsigned int _f, unsigned int _nat_flag, unsigned int _reg_flags,
 			 str *ownership_tag, struct ct_match *cmatch)

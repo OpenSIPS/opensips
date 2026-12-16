@@ -1037,7 +1037,7 @@ next_contact:;
  * insert.
  */
 static inline struct ucontact* contact_instance_match(ucontact_t *contacts,
-                                       str *instance, unsigned int reg_id)
+						str *instance, unsigned int reg_id)
 {
 	get_act_time();
 
