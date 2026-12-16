@@ -834,7 +834,7 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	} else {
 		rc = get_ucontact(record, &contact_str, &callid, ci.cseq + 1, &cmatch,
 			&contact);
-		if (rc == 0 && cmatch.instance.len)
+		if (rc == 0 && ct_match_use_instance(&cmatch))
 			ci.c = &contact_str; /* matched by instance: take the new URI */
 		if (rc == 1) {
 			LM_INFO("contact '%.*s' not found, inserting new (ci: '%.*s')\n",

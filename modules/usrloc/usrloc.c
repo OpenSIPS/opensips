@@ -69,6 +69,7 @@ int bind_usrloc(usrloc_api_t* api)
 
 	/* contact manipulation */
 	api->get_ucontact                = get_ucontact;
+	api->ct_match_use_instance       = ct_match_use_instance;
 	api->get_ucontact_from_id        = get_ucontact_from_id;
 	api->insert_ucontact             = insert_ucontact;
 	api->update_ucontact             = update_ucontact;

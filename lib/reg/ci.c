@@ -143,8 +143,10 @@ ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
 		 * force an URI update (the URI may change across reconnects of
 		 * the same instance) */
 		if (cmatch && (cmatch->mode == CT_MATCH_PARAMS ||
-		        (cmatch->instance.len && cmatch->instance.s)))
+		        ul.ct_match_use_instance(cmatch)))
 			ci.c = &_c->uri;
+		else
+			ci.c = NULL;
 
 		/* Calculate q value of the contact */
 		if (calc_contact_q(_c->q, &ci.q) < 0) {

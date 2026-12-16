@@ -1232,7 +1232,7 @@ struct ucontact_info *mid_reg_pack_ci(struct sip_msg *req, struct sip_msg *rpl,
 	 * an URI update (the URI may change across reconnects of the same
 	 * instance) */
 	if (mri->cmatch.mode == CT_MATCH_PARAMS ||
-	        (mri->cmatch.instance.len && mri->cmatch.instance.s))
+	        ul.ct_match_use_instance(&mri->cmatch))
 		ci.c = &ctmap->req_ct_uri;
 
 	/* Get callid of the message */
