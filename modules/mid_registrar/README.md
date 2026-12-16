@@ -255,6 +255,8 @@ Once such a registration is completed, subsequent registrations to the same
 Address-of-record  will be continuously absorbed by the mid-registrar until,
 eventually, the lifetime of the remote registration will have decreased enough
 that a refresh (i.e. simply forwarding the next REGISTER request) is mandatory.
+A REGISTER is also forwarded whenever one of its contacts would otherwise
+remain bound past the expiration of the remote registration.
 
 
 A common occurrence is for some SIP User Agents to lose their network connection
