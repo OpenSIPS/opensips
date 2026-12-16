@@ -1112,16 +1112,18 @@ int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
 		}
 	}
 
+	ptr = _r->contacts;
+uri_match:
 	switch (match.mode) {
 	case CT_MATCH_CONTACT_ONLY:
-		ptr = contact_match(_r->contacts, _c);
+		ptr = contact_match(ptr, _c);
 		break;
 	case CT_MATCH_CONTACT_CALLID:
-		ptr = contact_callid_match(_r->contacts, _c, _callid);
+		ptr = contact_callid_match(ptr, _c, _callid);
 		no_callid = 1;
 		break;
 	case CT_MATCH_PARAMS:
-		ptr = contact_params_match(_r->contacts, _c, match.match_params);
+		ptr = contact_params_match(ptr, _c, match.match_params);
 		break;
 	default:
 		LM_CRIT("unknown contact matching mode %d\n", match.mode);
@@ -1130,9 +1132,11 @@ int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
 
 	/* reached when the +sip.instance match above found nothing: a stored
 	 * contact that has a +sip.instance is the same registration only by
-	 * instance and reg-id, never by its URI alone */
-	if (use_instance && ptr && ptr->instance.len)
-		ptr = NULL;
+	 * instance and reg-id, never by its URI alone -> look further */
+	if (use_instance && ptr && ptr->instance.len) {
+		ptr = ptr->next;
+		goto uri_match;
+	}
 
 matched:
 	if (ptr) {
