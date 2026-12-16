@@ -41,6 +41,7 @@ void cn_ut_kv_put_fastfail_leak(void);
 void cn_ut_kv_ttl_legacy_bucket(void);
 void cn_ut_kv_ttl_zero_guard(void);
 void cn_ut_kvget_copy_pattern(void);
+void cn_ut_kv_get_async(void);
 void cn_ut_kvobs_filter(void);
 void cn_ut_last_mod_int64(void);
 void cn_ut_map_compose(void);

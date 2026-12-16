@@ -59,6 +59,7 @@
 #include "../nats/nats_rl.h"   /* rate-limited outage WARN */
 #include "cachedb_nats_expiry.h"
 #include "../nats/nats_str.h"
+#include "../nats/nats_validate.h"
 #include "../nats/nats_err.h"   /* NATS_ERR_TEXT */
 #include "../../mi/mi.h"
 #include "../../mi/item.h"
@@ -276,6 +277,92 @@ int w_nats_kv_history(struct sip_msg *msg, str *key, pv_spec_t *result_var)
 /*          Script functions: nats_kv_get / put / update / delete     */
 /* ================================================================== */
 
+/*
+ * kv_get_result() — hand a read value (and its revision) to the script.
+ *
+ * The value is copied into worker-local memory first: the caller may free
+ * its buffer (a kvEntry, a reply) right after, and the copy keeps us
+ * robust if a future module-defined pvar setter forgets to copy.
+ *
+ * Returns 1, or -1 if a pvar could not be set.
+ */
+static int kv_get_result(struct sip_msg *msg, const char *key_buf,
+		pv_spec_t *value_var, pv_spec_t *rev_var,
+		const char *entry_val, int entry_len, uint64_t rev)
+{
+	pv_value_t val;
+	char *value_copy = pkg_malloc(entry_len + 1);
+
+	if (!value_copy) {
+		LM_ERR("no more pkg memory for kv value (%d bytes)\n",
+			entry_len);
+		return -1;
+	}
+	memcpy(value_copy, entry_val, entry_len);
+	value_copy[entry_len] = '\0';
+
+	/* set value pvar */
+	memset(&val, 0, sizeof(val));
+	val.flags = PV_VAL_STR;
+	val.rs.s = value_copy;
+	val.rs.len = entry_len;
+	if (pv_set_value(msg, value_var, 0, &val) < 0) {
+		char _rk[NATS_REDACT_KEY_BUF];
+		nats_redact_key(key_buf, _rk, sizeof(_rk));
+		LM_ERR("failed to set value pvar — script would read a "
+			"stale value as key '%s'\n", _rk);
+		pkg_free(value_copy);
+		return -1;
+	}
+
+	/* set revision pvar (optional)
+	 *
+	 * Set both PV_VAL_STR and PV_VAL_INT so the rev can drive a
+	 * subsequent nats_kv_update() — that wrapper takes
+	 * CMD_PARAM_INT, and core's get_cmd_fixups() rejects script
+	 * vars that lack PV_VAL_INT with "Variable in param [N] is not
+	 * an integer" (mod_fix.c:366-370).  Without the int flag CAS
+	 * is unusable from script.
+	 *
+	 * Truncation: NATS revisions are uint64; OpenSIPS script ints
+	 * are 32-bit.  In practice INT_MAX revisions per key is many
+	 * decades of updates; we warn if we ever cross it. */
+	if (rev_var) {
+		char rev_buf[24];
+		int rev_buf_len = snprintf(rev_buf, sizeof(rev_buf), "%llu",
+			(unsigned long long)rev);
+		if (rev > (uint64_t)INT_MAX) {
+			LM_WARN("KV revision %llu for '%s' exceeds INT_MAX; "
+				"script var will receive a truncated int — CAS using "
+				"this var will fail\n",
+				(unsigned long long)rev, key_buf);
+		}
+		memset(&val, 0, sizeof(val));
+		/* PV_TYPE_INT tells pv_set_scriptvar to store the var as int
+		 * (avp_val.n); without it the setter falls back to str storage
+		 * and the next read will not restore PV_VAL_INT, so CAS via
+		 * nats_kv_update($var(rev)) is rejected at fixup time with
+		 * "Variable in param [N] is not an integer". */
+		val.flags = PV_VAL_STR | PV_VAL_INT | PV_TYPE_INT;
+		val.rs.s = rev_buf;
+		val.rs.len = rev_buf_len;
+		val.ri = (int)rev;
+		if (pv_set_value(msg, rev_var, 0, &val) < 0) {
+			LM_ERR("failed to set revision pvar — a CAS "
+				"update from this rev would be stale\n");
+			pkg_free(value_copy);
+			return -1;
+		}
+	}
+
+	LM_DBG("nats_kv_get '%s' = '%.*s' (rev=%llu)\n",
+		key_buf, entry_len, value_copy,
+		(unsigned long long)rev);
+
+	pkg_free(value_copy);
+	return 1;
+}
+
 /**
  * Get a KV entry's value and optionally its revision number.
  *
@@ -296,7 +383,7 @@ int w_nats_kv_get(struct sip_msg *msg, str *bucket, str *key,
 	natsStatus s;
 	char bucket_buf[NATS_NATIVE_KEY_BUF];
 	char key_buf[NATS_NATIVE_KEY_BUF];
-	pv_value_t val;
+	int rc;
 
 	if (!bucket || !key || !value_var) {
 		LM_ERR("null parameter\n");
@@ -339,88 +426,146 @@ int w_nats_kv_get(struct sip_msg *msg, str *bucket, str *key,
 		return -1;
 	}
 
-	/* Copy the value out of the kvEntry into worker-local memory before
-	 * destroying the entry — defensive copy-before-destroy pattern.
-	 * Every current OpenSIPS pvar setter copies PV_VAL_STR data, so the
-	 * existing inline use was safe today, but the explicit copy keeps
-	 * us robust if any future module-defined pvar setter forgets to. */
-	{
-		const char *entry_val = nats_dl.kvEntry_ValueString(entry);
-		int entry_len = nats_dl.kvEntry_ValueLen(entry);
-		uint64_t rev = nats_dl.kvEntry_Revision(entry);
-		char *value_copy = pkg_malloc(entry_len + 1);
-		if (!value_copy) {
-			LM_ERR("no more pkg memory for kv value (%d bytes)\n",
-				entry_len);
-			nats_dl.kvEntry_Destroy(entry);
-			return -1;
-		}
-		memcpy(value_copy, entry_val, entry_len);
-		value_copy[entry_len] = '\0';
-		nats_dl.kvEntry_Destroy(entry);
-		entry = NULL;
+	rc = kv_get_result(msg, key_buf, value_var, rev_var,
+		nats_dl.kvEntry_ValueString(entry), nats_dl.kvEntry_ValueLen(entry),
+		nats_dl.kvEntry_Revision(entry));
+	nats_dl.kvEntry_Destroy(entry);
+	return rc;
+}
 
-		/* set value pvar */
-		memset(&val, 0, sizeof(val));
-		val.flags = PV_VAL_STR;
-		val.rs.s = value_copy;
-		val.rs.len = entry_len;
-		if (pv_set_value(msg, value_var, 0, &val) < 0) {
-			char _rk[NATS_REDACT_KEY_BUF];
-			nats_redact_key(key_buf, _rk, sizeof(_rk));
-			LM_ERR("failed to set value pvar — script would read a "
-				"stale value as key '%s'\n", _rk);
-			pkg_free(value_copy);
-			return -1;
-		}
+nats_consumer_api_t cdbn_nc;
+int cdbn_nc_bound;
 
-		/* set revision pvar (optional)
-		 *
-		 * Set both PV_VAL_STR and PV_VAL_INT so the rev can drive a
-		 * subsequent nats_kv_update() — that wrapper takes
-		 * CMD_PARAM_INT, and core's get_cmd_fixups() rejects script
-		 * vars that lack PV_VAL_INT with "Variable in param [N] is not
-		 * an integer" (mod_fix.c:366-370).  Without the int flag CAS
-		 * is unusable from script.
-		 *
-		 * Truncation: NATS revisions are uint64; OpenSIPS script ints
-		 * are 32-bit.  In practice INT_MAX revisions per key is many
-		 * decades of updates; we warn if we ever cross it. */
-		if (rev_var) {
-			char rev_buf[24];
-			int rev_buf_len = snprintf(rev_buf, sizeof(rev_buf), "%llu",
-				(unsigned long long)rev);
-			if (rev > (uint64_t)INT_MAX) {
-				LM_WARN("KV revision %llu for '%s' exceeds INT_MAX; "
-					"script var will receive a truncated int — CAS using "
-					"this var will fail\n",
-					(unsigned long long)rev, key_buf);
-			}
-			memset(&val, 0, sizeof(val));
-			/* PV_TYPE_INT tells pv_set_scriptvar to store the var as int
-			 * (avp_val.n); without it the setter falls back to str storage
-			 * and the next read will not restore PV_VAL_INT, so CAS via
-			 * nats_kv_update($var(rev)) is rejected at fixup time with
-			 * "Variable in param [N] is not an integer". */
-			val.flags = PV_VAL_STR | PV_VAL_INT | PV_TYPE_INT;
-			val.rs.s = rev_buf;
-			val.rs.len = rev_buf_len;
-			val.ri = (int)rev;
-			if (pv_set_value(msg, rev_var, 0, &val) < 0) {
-				LM_ERR("failed to set revision pvar — a CAS "
-					"update from this rev would be stale\n");
-				pkg_free(value_copy);
-				return -1;
-			}
-		}
+/* the async read in flight: nats_consumer's resume, and the script vars */
+struct kv_get_async {
+	void *resume_f;
+	void *resume_param;
+	pv_spec_t *value_var, *rev_var;
+};
 
-		LM_DBG("nats_kv_get '%s' = '%.*s' (rev=%llu)\n",
-			key_buf, entry_len, value_copy,
-			(unsigned long long)rev);
+/* the reply to a direct get, as the blocking nats_kv_get() returns it */
+static int kv_get_async_reply(struct sip_msg *msg, struct kv_get_async *w)
+{
+	static const str status = str_init("Status"),
+		op = str_init("KV-Operation"), marker = str_init("Nats-Marker-Reason"),
+		seq = str_init("Nats-Sequence");
+	uint64_t rev = 0;
+	str v, data;
+	int i;
 
-		pkg_free(value_copy);
+	if (cdbn_nc.reply_hdr(&status, &v)) {
+		if (v.len == 3 && !memcmp(v.s, "404", 3))
+			return -2;
+		LM_ERR("async nats_kv_get: direct get answered status %.*s\n",
+			v.len, v.s);
+		return -1;
 	}
-	return 1;
+	/* a delete, a purge or a server marker (expiry), as nats.c reads them */
+	if ((cdbn_nc.reply_hdr(&op, &v) && ((v.len == 3 && !memcmp(v.s, "DEL", 3)) ||
+			(v.len == 5 && !memcmp(v.s, "PURGE", 5)))) ||
+			cdbn_nc.reply_hdr(&marker, &v))
+		return -2;
+	if (cdbn_nc.reply_data(&data) < 0)
+		return -1;
+	if (cdbn_nc.reply_hdr(&seq, &v))
+		for (i = 0; i < v.len && v.s[i] >= '0' && v.s[i] <= '9'; i++)
+			rev = rev * 10 + (v.s[i] - '0');
+	return kv_get_result(msg, "(async)", w->value_var, w->rev_var,
+		data.s, data.len, rev);
+}
+
+static int resume_kv_get_async(int fd, struct sip_msg *msg, void *param)
+{
+	struct kv_get_async *w = param;
+	int rc;
+
+	rc = ((int (*)(int, struct sip_msg *, void *))w->resume_f)(fd, msg,
+		w->resume_param);
+	if (async_status != ASYNC_DONE && async_status != ASYNC_DONE_CLOSE_FD &&
+			async_status != ASYNC_DONE_NO_IO)
+		return rc;    /* no reply yet: nats_consumer resumes again */
+	/* any failure of the request (timeout, broker lost: -2) is an error,
+	 * never "not found" */
+	rc = rc == 1 ? kv_get_async_reply(msg, w) : -1;
+	pkg_free(w);
+	return rc;
+}
+
+/**
+ * w_nats_kv_get_async() — async(nats_kv_get(bucket, key, $value, [$rev])).
+ *
+ * A JetStream direct get of the key's last message, sent with
+ * nats_consumer's asynchronous nats_request(): the worker returns to the
+ * reactor until the reply, and the resume route sees the return codes of
+ * the blocking nats_kv_get().  The key goes in the request body
+ * ({"last_by_subj":"$KV.<bucket>.<key>"}), so the subject stays short
+ * whatever the key's length.
+ */
+int w_nats_kv_get_async(struct sip_msg *msg, async_ctx *ctx, str *bucket,
+                        str *key, pv_spec_t *value_var, pv_spec_t *rev_var)
+{
+	char bucket_buf[NATS_NATIVE_KEY_BUF], key_buf[NATS_NATIVE_KEY_BUF];
+	char subj[NATS_NATIVE_KEY_BUF + 32], body[3 * NATS_NATIVE_KEY_BUF];
+	struct kv_get_async *w;
+	const char *b;
+	str subject, payload;
+	int n, i, rc, tmo;
+
+	async_status = ASYNC_NO_IO;
+	if (!ctx || !bucket || !key || !value_var) {
+		LM_ERR("null parameter\n");
+		return -1;
+	}
+	if (!cdbn_nc_bound) {
+		LM_ERR("async nats_kv_get() needs the nats_consumer module\n");
+		return -1;
+	}
+	if (validate_kv_key(key) < 0 ||
+			nats_str_to_buf(key, key_buf, sizeof(key_buf)) < 0 ||
+			nats_str_to_buf(bucket, bucket_buf, sizeof(bucket_buf)) < 0)
+		return -1;
+	b = bucket_buf[0] ? bucket_buf : kv_bucket;
+	if (nats_validate(b, strlen(b), NATS_VALIDATE_STREAM_NAME) < 0) {
+		LM_ERR("invalid KV bucket '%s'\n", b);
+		return -1;
+	}
+
+	subject.s = subj;
+	subject.len = snprintf(subj, sizeof(subj), "$JS.API.DIRECT.GET.KV_%s", b);
+	n = snprintf(body, sizeof(body), "{\"last_by_subj\":\"$KV.%s.", b);
+	for (i = 0; key_buf[i] && n < (int)sizeof(body) - 4; i++) {
+		if (key_buf[i] == '\\')     /* the only key character JSON escapes */
+			body[n++] = '\\';
+		body[n++] = key_buf[i];
+	}
+	if (key_buf[i] || n > (int)sizeof(body) - 4)
+		return -1;   /* cannot happen: a 511-byte key fits escaped */
+	n += snprintf(body + n, sizeof(body) - n, "\"}");
+	payload.s = body;
+	payload.len = n;
+
+	w = pkg_malloc(sizeof *w);
+	if (!w) {
+		LM_ERR("no more pkg memory\n");
+		return -1;
+	}
+	w->value_var = value_var;
+	w->rev_var = rev_var;
+
+	/* <= 0 lifts the cap of the blocking reads: the library default */
+	tmo = nats_pool_kv_op_timeout_ms > 0 ? nats_pool_kv_op_timeout_ms : 5000;
+	rc = cdbn_nc.request_async(msg, ctx, &subject, &payload, &tmo);
+	if (async_status >= 0 && ctx->resume_f) {
+		/* waiting for the reply: our resume runs nats_consumer's first */
+		w->resume_f = ctx->resume_f;
+		w->resume_param = ctx->resume_param;
+		ctx->resume_f = (void *)resume_kv_get_async;
+		ctx->resume_f_name = "resume_kv_get_async";
+		ctx->resume_param = w;
+		return rc;
+	}
+	pkg_free(w);
+	return rc < 0 ? -1 : rc;   /* refused at once: broker down, no slot */
 }
 
 /**

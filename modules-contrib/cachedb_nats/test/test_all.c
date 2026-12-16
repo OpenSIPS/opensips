@@ -41,6 +41,7 @@ void cn_ut_all(void)
 	cn_ut_kv_ttl_legacy_bucket();
 	cn_ut_kv_ttl_zero_guard();
 	cn_ut_kvget_copy_pattern();
+	cn_ut_kv_get_async();
 	cn_ut_kvobs_filter();
 	cn_ut_last_mod_int64();
 	cn_ut_map_compose();

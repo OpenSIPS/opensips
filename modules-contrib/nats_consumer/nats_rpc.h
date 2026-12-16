@@ -259,6 +259,11 @@ int w_nats_request (struct sip_msg *msg, str *subject, str *payload,
 int w_nats_request_async(struct sip_msg *msg, async_ctx *ctx,
                          str *subject, str *payload, int *timeout_ms);
 
+/* The current reply's payload (0, or -1 with none) and a header of it
+ * by name (1 found, 0 not), as $nats_data / $nats_hdr() read them. */
+int nats_rpc_cur_data(str *data);
+int nats_rpc_cur_hdr(const str *name, str *value);
+
 /**
  * Clear the staged-header table and free the backing buffers.
  * Invoked internally by the publish paths; exposed so that a future
