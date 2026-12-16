@@ -1128,8 +1128,10 @@ int get_ucontact(urecord_t* _r, str* _c, str* _callid, int _cseq,
 		return -1;
 	}
 
-	/* the same URI with another reg-id is another flow, not this contact */
-	if (use_instance && ptr && ptr->reg_id != match.reg_id)
+	/* reached when the +sip.instance match above found nothing: a stored
+	 * contact that has a +sip.instance is the same registration only by
+	 * instance and reg-id, never by its URI alone */
+	if (use_instance && ptr && ptr->instance.len)
 		ptr = NULL;
 
 matched:

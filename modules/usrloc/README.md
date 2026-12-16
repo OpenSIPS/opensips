@@ -906,8 +906,9 @@ expired contact of the same AoR having the same *+sip.instance* and the
 same *reg-id* (a missing *reg-id* only matches a missing one). The stored
 contact is updated, including its Contact URI, instead of adding a new one.
 If no such contact is found, the [matching_mode](#matching_mode-integer)
-algorithm is used as before. Contacts without *+sip.instance* are not
-affected.
+algorithm is used as before, but it never picks a stored contact that has a
+*+sip.instance* (that one matches only by its *+sip.instance* and
+*reg-id*). Contacts without *+sip.instance* are not affected.
 
 
 The parameter applies only when the save function does not enforce its own
