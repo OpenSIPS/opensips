@@ -382,6 +382,97 @@ and starts at the new bucket's end.  With the index loaded, the watcher
 also rebuilds it after a reconnect.
 
 
+### Blocking and async reads
+
+
+Every CacheDB call and every *nats_kv_\** function waits for the
+broker's answer: the process that runs it does nothing else for one
+round trip (two for a usrloc update).  A SIP worker therefore serves at
+most about *1 / round trip* requests per second, and all the workers
+together about *workers / round trip*.  Above that, requests queue in
+the socket and the kernel drops them once its buffer is full.  For
+example, with 4 UDP workers and a 22 ms round trip to the broker, a
+script that reads one key per request serves about 180 requests per
+second; offered 800 per second, it dropped about 970 of 3 200 requests
+and answered 560 more only after 5 seconds.
+
+
+To read a key without blocking the worker, call *nats_kv_get()* inside
+*async()*: the worker serves other requests until the broker answers,
+and the resume route gets the value and the return code.  The read is
+a JetStream direct get sent by the asynchronous request machinery of
+[nats_consumer](../nats_consumer/README.md), which must be loaded.  In
+the example above, the same reads served 800 requests per second
+without a loss, 99% of them within 23 ms.
+
+
+```opensips title="Asynchronous KV read"
+loadmodule "nats_consumer.so"
+modparam("nats_consumer", "nats_url", "nats://127.0.0.1:4222")
+
+route {
+    route(kv_read);
+}
+
+route[kv_read] {
+    async(nats_kv_get("", $hdr(X-Key), $var(val)), kv_got);
+}
+
+route[kv_got] {
+    $var(rc) = $retcode;    # the next test would overwrite $retcode
+    if ($var(rc) == -2) {
+        t_reply(404, "Not Found");          # no such key, or deleted
+        exit;
+    }
+    if ($var(rc) != 1) {
+        t_reply(500, "KV Read Failed");    # timeout, broker down, ...
+        exit;
+    }
+    xlog("value: $var(val)\n");
+    t_reply(200, "OK");
+}
+```
+
+
+A request can also wait until a key is created, without holding a
+worker: with [kv_watch](#kv_watch-string) covering the key, the
+*E_NATS_KV_CHANGE* event announces it, and the asynchronous
+*wait_for_event()* of *event_routing* resumes the request when it
+does.  Wait in short slices and read the key again after each one, so
+a key created between the read and the start of the wait is not missed.
+The filter is a shell pattern: a `\` in a key must be doubled.
+
+
+```opensips title="Wait until a key is created"
+loadmodule "event_routing.so"
+modparam("cachedb_nats", "kv_watch", ">")
+
+route[kv_got] {
+    # ... as above, but on -2 (no such key):
+    $avp(filter) = "key=" + $hdr(X-Key);
+    async(wait_for_event("E_NATS_KV_CHANGE", $avp(filter), 1), kv_event);
+}
+
+route[kv_event] {
+    if ($retcode > 0 && $avp(operation) == "put") {
+        xlog("created: $avp(value)\n");
+        t_reply(200, "OK");
+        exit;
+    }
+    # one second without the key: read it again, then wait again
+    # (count the slices to give up at some point)
+    route(kv_read);
+}
+```
+
+
+A script that keeps the blocking functions can raise its capacity only
+with more workers (*udp_workers*, *tcp_workers*) or a broker closer to
+OpenSIPS.  [kv_op_timeout_ms](#kv_op_timeout_ms-integer) bounds how
+long a worker waits for a broker that does not answer; it does not help
+when every answer is merely slow.
+
+
 ### Cluster Configuration
 
 
@@ -844,7 +935,8 @@ key, so separate trust domains need separate buckets (and NATS
 accounts).
 - **Latency:** each REGISTER makes two synchronous round trips to the
 broker; one bucket shared across data centres is recommended only
-below about 50 ms round-trip time.
+below about 50 ms round-trip time.  The script functions block their
+worker too (see [Blocking and async reads](#blocking-and-async-reads)).
 
 
 ### Dependencies
@@ -1950,7 +2042,17 @@ Return values:
 - **-2** - key not found.
 
 
-This function can be used from any route.
+This function can be used from any route.  It blocks the worker for a
+round trip to the broker.
+
+
+Called inside *async()*, it does not: the read is sent by
+[nats_consumer](../nats_consumer/README.md), which must be loaded, and
+the resume route gets the same return values (see
+[Blocking and async reads](#blocking-and-async-reads)).  The
+asynchronous read does not create a missing bucket: it fails with
+**-1**.  It waits at most [kv_op_timeout_ms](#kv_op_timeout_ms-integer)
+(5 seconds, the library default, when that is 0 or less).
 
 
 ```opensips title="nats_kv_get usage"

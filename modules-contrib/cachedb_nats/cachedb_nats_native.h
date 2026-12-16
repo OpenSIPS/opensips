@@ -73,6 +73,23 @@ int w_nats_kv_get(struct sip_msg *msg, str *bucket, str *key,
                   pv_spec_t *value_var, pv_spec_t *rev_var);
 
 /*
+ * Script function: async(nats_kv_get(bucket, key, $value, [$revision]))
+ *
+ * The same read without blocking the worker: a JetStream direct get
+ * sent with nats_consumer's asynchronous nats_request() (bound in
+ * mod_init through cdbn_nc; without nats_consumer it fails with -1).
+ *
+ * @return (in the resume route) 1 success, -1 error, -2 not found.
+ */
+int w_nats_kv_get_async(struct sip_msg *msg, async_ctx *ctx, str *bucket,
+                        str *key, pv_spec_t *value_var, pv_spec_t *rev_var);
+
+/* nats_consumer's request API, bound in mod_init when it is loaded */
+#include "../nats_consumer/nats_consumer_api.h"
+extern nats_consumer_api_t cdbn_nc;
+extern int cdbn_nc_bound;
+
+/*
  * Script function: nats_kv_put(bucket, key, value)
  *
  * Unconditional write (overwrites regardless of current revision).
