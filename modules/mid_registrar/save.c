@@ -2028,6 +2028,7 @@ static int prepare_forward(struct sip_msg *msg, udomain_t *d,
 		goto oom;
 
 	mri->cmatch.mode = sctx->cmatch.mode;
+	mri->cmatch.instance_mode = sctx->cmatch.instance_mode;
 	if (sctx->cmatch.match_params) {
 		mri->cmatch.match_params = dup_shm_str_list(sctx->cmatch.match_params);
 		if (!mri->cmatch.match_params)
