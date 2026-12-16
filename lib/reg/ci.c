@@ -188,6 +188,8 @@ ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
 
 		if (_c->instance)
 			ci.instance = _c->instance->body;
+		else
+			ci.instance = STR_NULL;
 		ci.reg_id = reg_get_reg_id(_c);
 
 		/* get received */
