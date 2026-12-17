@@ -81,13 +81,16 @@ DBSCHEMA_MODULES := berkeley mysql postgres sqlite
 # Contrib modules without external dependencies are discovered automatically
 # and shipped in opensips-modules-contrib. Modules listed here are excluded
 # from that package and installed as opensips-module-contrib-<name>.
-STANDALONE_CONTRIB_MODULES := http_health
+STANDALONE_CONTRIB_MODULES := http_health db_redis
 
 # The NATS modules (modules-contrib/nats and the four modules built on it)
 # need a libnats 3.14 or later at build time, newer than the libnats-dev of
 # most distributions: they are built only with the "nats" build profile
 # (DEB_BUILD_PROFILES=nats), and are never part of opensips-modules-contrib.
 NATS_CONTRIB_MODULES := nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
+
+# Schemas of contrib DB backends, shipped as opensips-dbschema-<backend>.
+DBSCHEMA_CONTRIB_MODULES := redis
 
 
 MAJOR_RELEASE=$(shell lsb_release -rs | cut -d "." -f 1)
@@ -328,6 +331,15 @@ override_dh_auto_install:
 	    schema_pkg=opensips-dbschema-$$schema;\
 	    CC="$(CC)" CFLAGS="$(CFLAGS)" $(VARS) FASTER=$(FASTER) $(MAKE) $(NJOBS) install-modules-dbschema \
 	        modules="modules/$$mod" basedir=$(CURDIR)/debian/$$schema_pkg \
+	        prefix=$(BIN_PREFIX) cfg_prefix=$(CURDIR)/debian/$$schema_pkg/$(INSTALL_PREFIX) \
+	        cfg_target=$(INSTALL_PREFIX)/etc/opensips/ doc_dir=share/doc/$$schema_pkg;\
+	done
+
+	set -e;\
+	for schema in $(DBSCHEMA_CONTRIB_MODULES); do\
+	    schema_pkg=opensips-dbschema-$$schema;\
+	    CC="$(CC)" CFLAGS="$(CFLAGS)" $(VARS) FASTER=$(FASTER) $(MAKE) $(NJOBS) install-modules-dbschema \
+	        modules="modules-contrib/db_$$schema" basedir=$(CURDIR)/debian/$$schema_pkg \
 	        prefix=$(BIN_PREFIX) cfg_prefix=$(CURDIR)/debian/$$schema_pkg/$(INSTALL_PREFIX) \
 	        cfg_target=$(INSTALL_PREFIX)/etc/opensips/ doc_dir=share/doc/$$schema_pkg;\
 	done

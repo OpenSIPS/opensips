@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:load_balancer __idxok "dst_uri"
+HSET schema:load_balancer __format 2 __cols "id group_id dst_uri resources probe_mode attrs description" __pk id id int,auto,unsigned group_id int,unsigned dst_uri string resources string probe_mode int,unsigned attrs string,null description string,null __default:group_id "0" __default:probe_mode "0" __index "dst_uri"
+HSET version:load_balancer table_name load_balancer table_version 3

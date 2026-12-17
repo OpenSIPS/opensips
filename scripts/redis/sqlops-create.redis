@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:usr_preferences __idxok "uuid username value"
+HSET schema:usr_preferences __format 2 __cols "id uuid username domain attribute type value last_modified" __pk id id int,auto,unsigned uuid string username string domain string attribute string type int value string last_modified datetime __default:uuid "" __default:username "0" __default:domain "" __default:attribute "" __default:type "0" __default:value "" __default:last_modified "1900-01-01 00:00:01" __index "uuid username value"
+HSET version:usr_preferences table_name usr_preferences table_version 3
