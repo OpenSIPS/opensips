@@ -29,6 +29,24 @@
 #include "common.h"
 
 
+/* the RFC 5626 reg-id of a Contact; 0 if absent, invalid, or the Contact
+ * has no +sip.instance (reg-id is meaningless without it) */
+unsigned int reg_get_reg_id(contact_t *c)
+{
+	static const str regid = str_init("reg-id");
+	param_t *p;
+	unsigned int id;
+
+	if (!c->instance)
+		return 0;
+
+	for (p = c->params; p; p = p->next)
+		if (str_strcasecmp(&p->name, &regid) == 0)
+			return str2int(&p->body, &id) == 0 ? id : 0;
+
+	return 0;
+}
+
 /*! \brief
  * Fills the common part (for all contacts) of the info structure
  */
@@ -121,9 +139,14 @@ ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
 	}
 
 	if (_c) {
-		/* if doing param-based Contact matching, force an URI update */
-		if (cmatch && cmatch->mode == CT_MATCH_PARAMS)
+		/* if doing param-based or +sip.instance-based Contact matching,
+		 * force an URI update (the URI may change across reconnects of
+		 * the same instance) */
+		if (cmatch && (cmatch->mode == CT_MATCH_PARAMS ||
+		        ul.ct_match_use_instance(cmatch)))
 			ci.c = &_c->uri;
+		else
+			ci.c = NULL;
 
 		/* Calculate q value of the contact */
 		if (calc_contact_q(_c->q, &ci.q) < 0) {
@@ -165,6 +188,9 @@ ucontact_info_t *pack_ci(struct sip_msg* _m, contact_t* _c, unsigned int _e,
 
 		if (_c->instance)
 			ci.instance = _c->instance->body;
+		else
+			ci.instance = STR_NULL;
+		ci.reg_id = reg_get_reg_id(_c);
 
 		/* get received */
 		if (ci.received.len==0) {

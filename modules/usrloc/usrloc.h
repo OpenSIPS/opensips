@@ -204,6 +204,15 @@ typedef struct usrloc_api {
 	                     const struct ct_match *match, ucontact_t **c);
 
 	/**
+	 * Whether @match uses the RFC 5626 +sip.instance / reg-id matching
+	 * (the per-call ON/OFF, else the "sip_instance_matching" modparam
+	 * unless a matching mode is enforced).
+	 *
+	 * Return: 1 (true), 0 (false)
+	 */
+	int (*ct_match_use_instance) (const struct ct_match *match);
+
+	/**
 	 * Fetch a ucontact from an usrloc domain using a contact ID.
 	 *   NOTE: on success, the urecord *lock will be grabbed*!
 	 *         Remember to @release_urecord, followed by @unlock_udomain!
