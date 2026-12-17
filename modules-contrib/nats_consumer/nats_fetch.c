@@ -510,7 +510,7 @@ int w_nats_fetch_async(struct sip_msg *msg, async_ctx *ctx,
 	/* The lookup_ref reference is handed to the resume param (p->h_ref)
 	 * and released by resume_nats_fetch -- do not dec here. */
 
-	ctx->resume_f     = resume_nats_fetch;
+	ASYNC_SET_RESUME_F(ctx, resume_nats_fetch);
 	ctx->resume_param = p;
 
 	/* Reactor monitors our worker-private timerfd; resume_f polls the
@@ -982,7 +982,7 @@ int w_nats_fetch_batch_async(struct sip_msg *msg, async_ctx *ctx,
 	/* The lookup_ref reference is handed to the resume param (p->h_ref)
 	 * and released by resume_nats_fetch_batch -- do not dec here. */
 
-	ctx->resume_f     = resume_nats_fetch_batch;
+	ASYNC_SET_RESUME_F(ctx, resume_nats_fetch_batch);
 	ctx->resume_param = p;
 
 	/* Reactor monitors our worker-private timerfd; resume_f polls the
