@@ -759,13 +759,13 @@ int th_store_fetch(struct sip_msg *msg, const str *wire, const str *pw)
 	int rc;
 
 	if (!th_key_of_request(msg, wire, pw)) {
-		LM_WARN("key <%.*s> does not belong to the dialog of the "
+		LMR_WARN("key <%.*s> does not belong to the dialog of the "
 			"request\n", wire->len, wire->s);
 		return -1;
 	}
 
 	if (!th_store_conn()) {
-		LM_ERR("not connected to th_state_url\n");
+		LMR_ERR("not connected to th_state_url\n");
 		return -1;
 	}
 
@@ -774,7 +774,7 @@ int th_store_fetch(struct sip_msg *msg, const str *wire, const str *pw)
 
 	/* a miss is an expired (or never stored) state, not a backend failure */
 	if (rc == -2 || (rc >= 0 && !val.len)) {
-		LM_WARN("no topology hiding state under <%.*s>, it may have "
+		LMR_WARN("no topology hiding state under <%.*s>, it may have "
 			"expired\n", full->len, full->s);
 		if (val.s)
 			pkg_free(val.s);
@@ -782,7 +782,7 @@ int th_store_fetch(struct sip_msg *msg, const str *wire, const str *pw)
 	}
 
 	if (rc < 0) {
-		LM_ERR("failed to fetch the topology hiding state under <%.*s>\n",
+		LMR_ERR("failed to fetch the topology hiding state under <%.*s>\n",
 			full->len, full->s);
 		return -1;
 	}
@@ -831,7 +831,7 @@ static void th_store_drop_subscriber(struct sip_msg *msg, const str *pw)
 	th_make_key(pw, &msg->callid->body, &get_from(msg)->tag_value, key);
 	full = th_full_key(key);
 	if (th_cdbf.remove(th_cdbc, full) < 0)
-		LM_WARN("failed to drop <%.*s>, leaving it to expire\n",
+		LMR_WARN("failed to drop <%.*s>, leaving it to expire\n",
 			full->len, full->s);
 }
 
@@ -886,7 +886,7 @@ void th_store_answered(struct sip_msg *rpl, const str *pw)
 	}
 
 	if (th_cdbf.set(th_cdbc, full, &val, ttl) < 0)
-		LM_WARN("failed to set the lifetime of <%.*s> to %d s\n",
+		LMR_WARN("failed to set the lifetime of <%.*s> to %d s\n",
 			full->len, full->s, ttl);
 	pkg_free(val.s);
 }
