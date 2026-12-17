@@ -78,8 +78,7 @@ static int jwt_alg_matches_key(jwt_t *jwt, const char *key, int key_len)
 		case JWT_ALG_ES256:
 		case JWT_ALG_ES384:
 		case JWT_ALG_ES512:
-#ifndef HAVE_OPENSSL
-		/* jwt.h only declares these if HAVE_OPENSSL is not defined */
+#ifdef HAVE_JWT_ALG_PS256
 		case JWT_ALG_PS256:
 		case JWT_ALG_PS384:
 		case JWT_ALG_PS512:
