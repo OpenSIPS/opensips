@@ -148,7 +148,7 @@ static int dlg_repl_id_collision(struct dlg_cell *dlg, str *callid,
 	if (!ftag)
 		ftag = &no_tag;
 	did = dlg_get_did(dlg);
-	LM_ERR("dialog id collision on %.*s: ignoring replicated %s for "
+	LMR_ERR("dialog id collision on %.*s: ignoring replicated %s for "
 		"callid |%.*s| ftag |%.*s|, the id is held here by "
 		"callid |%.*s| ftag |%.*s|\n", did ? did->len : 0, did ? did->s : "",
 		what, callid->len, callid->s, ftag->len, ftag->s,
