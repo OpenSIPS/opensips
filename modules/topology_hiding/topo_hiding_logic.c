@@ -75,11 +75,6 @@ int topology_hiding(struct sip_msg *req,int extra_flags, struct th_params *param
 	/* one way hiding will fail topology hiding match when going out the untrusted side */
 	is_sequential = get_to(req)->tag_value.len > 0;
 
-	/* only a dialog-less OPTIONS can go without state: the flag must not
-	 * reach the dialog flags, nor any encoded param */
-	if (req->first_line.u.request.method_value != METHOD_OPTIONS)
-		extra_flags &= ~TOPOH_OPTIONS_NO_STATE;
-
 	t = tm_api.t_gett();
 	if (t == T_UNDEFINED)
 		t=NULL;
@@ -108,8 +103,9 @@ int topology_hiding(struct sip_msg *req,int extra_flags, struct th_params *param
 				return -1;
 			}
 
+			/* a dialog keeps its own state: the flag is for dialog-less hiding */
 			return topo_hiding_with_dlg(req, t, dlg,
-				extra_flags & ~TOPOH_OPTIONS_NO_STATE, params);
+				extra_flags & ~TOPOH_NO_STATE, params);
 		} else {
 			return topo_hiding_no_dlg(req, t, extra_flags, params);
 		}

@@ -132,7 +132,8 @@ struct dlg_leg {
 #define TOPOH_DID_IN_USER (1 << 4)
 #define TOPOH_KEEP_ADV_A  (1 << 5)
 #define TOPOH_KEEP_ADV_B  (1 << 6)
-#define TOPOH_OPTIONS_NO_STATE (1 << 7)
+/* (1 << 7) is used by topology_hiding for its dialog-less Contacts */
+#define TOPOH_NO_STATE    (1 << 8)
 
 struct dlg_cell
 {

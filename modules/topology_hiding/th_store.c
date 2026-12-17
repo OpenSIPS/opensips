@@ -248,13 +248,6 @@ static str *th_full_key(const char *key)
 	return &full;
 }
 
-/* nothing is ever routed to the Contact of an OPTIONS or its reply */
-int th_store_no_state(struct sip_msg *msg, unsigned int flags)
-{
-	return (flags & TOPOH_OPTIONS_NO_STATE) &&
-		th_msg_method(msg) == METHOD_OPTIONS;
-}
-
 int th_store_is_key(const str *val)
 {
 	int i;

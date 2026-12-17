@@ -376,9 +376,9 @@ int w_topology_hiding(struct sip_msg *req, str *flags_s, struct th_params *param
 					flags |= TOPOH_KEEP_ADV_B;
 					LM_DBG("Will store advertised contact for calllee\n");
 					break;
-				case 'O':
-					flags |= TOPOH_OPTIONS_NO_STATE;
-					LM_DBG("Will carry no state for an OPTIONS\n");
+				case 'N':
+					flags |= TOPOH_NO_STATE;
+					LM_DBG("Will carry no topo hiding state\n");
 					break;
 				default:
 					LM_DBG("unknown topology_hiding flag : [%c] . Skipping\n",*p);

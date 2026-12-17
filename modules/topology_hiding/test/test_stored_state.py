@@ -569,12 +569,12 @@ def scen_rejected():
         ntf.sock.close()
 
 
-def scen_options():
-    print('== OPTIONS with and without the O flag')
+def scen_no_state():
+    print('== requests with and without the N flag')
     bare = 'sip:127.0.0.1:%d' % BASE
-    for enc, opt in (('S', None), ('S', 'O'), ('C', 'O')):
+    for enc, opt in (('S', None), ('S', 'N'), ('C', 'N')):
         rcli('FLUSHALL')
-        tag = '%s%s' % (enc, '' if opt is None else ',O')
+        tag = '%s%s' % (enc, '' if opt is None else ',N')
         px = Proxy('opt_%s_%s' % (enc, opt),
                    th_params(enc, REDIS_URL if enc == 'S' else None),
                    thflags=opt or '')
@@ -600,15 +600,16 @@ def scen_options():
                       rpl.contact_uri() == bare and not th_keys(),
                       '%s %s %s' % (req.contact_uri(), rpl.contact_uri(),
                                     th_keys()))
-            if opt is not None and enc == 'S':
+            if opt is not None:
                 d = Dialog(sub, 'sip:%s@127.0.0.1:%d' % (ntf.name, ntf.port))
                 req, rpl = transact(d, ntf, 'MESSAGE',
                                     peer_tag=uuid.uuid4().hex[:10])
-                check('[%s] a MESSAGE through the same call is still stored'
+                check('[%s] a MESSAGE and its reply carry no state either'
                       % tag, req is not None and rpl is not None and
-                      KEY_RE.match(req.thinfo() or '') and
-                      KEY_RE.match(rpl.thinfo() or ''),
-                      '%s %s' % (req and req.thinfo(), rpl and rpl.thinfo()))
+                      req.contact_uri() == bare and
+                      rpl.contact_uri() == bare and not th_keys(),
+                      '%s %s %s' % (req and req.contact_uri(),
+                                    rpl and rpl.contact_uri(), th_keys()))
             check('[%s] proxy logged no ERROR' % tag, not px.lines('ERROR:'),
                   px.lines('ERROR:')[:3])
         finally:
@@ -1148,7 +1149,7 @@ SCENARIOS = {
     'subscribe': lambda: scen_subscribe('S'),
     'invite': lambda: scen_invite('S'),
     'rejected': scen_rejected,
-    'options': scen_options,
+    'no_state': scen_no_state,
     'mongodb': scen_mongodb,
     'switch': scen_switch,
     'miss': scen_miss,
