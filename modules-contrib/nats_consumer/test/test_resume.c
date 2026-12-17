@@ -217,6 +217,7 @@ static int is_timerfd(int fd)
 static void async_fetch(void)
 {
 	str id = str_init("ut_bind");
+	str batch_opts = str_init("count=2;expires_ms=1");
 	nats_handle_t *h = nats_registry_lookup(&id);
 	int (*resume_f)(int, struct sip_msg *, void *);
 	nats_ring_msg_t m;
@@ -236,6 +237,11 @@ static void async_fetch(void)
 	tfd = async_status;
 	ok(rc == 1 && tfd >= 0 && is_timerfd(tfd) && ctx.resume_f != NULL,
 		"resume: an async fetch hands the reactor a timer fd of its own");
+	/* tm's t_resume_async() copies the name into its profiling label
+	 * on every resume: a NULL name crashes the worker */
+	ok(ctx.resume_f_name != NULL
+		&& strcmp(ctx.resume_f_name, "resume_nats_fetch") == 0,
+		"resume: an async fetch names its resume function");
 	pfd.fd = tfd;
 	pfd.events = POLLIN;
 	ok(tfd >= 0 && poll(&pfd, 1, 500) == 1,
@@ -263,6 +269,20 @@ static void async_fetch(void)
 		"resume: with nothing by the deadline it ends with -1");
 	if (tfd >= 0)
 		close(tfd);
+	memset(&ctx, 0, sizeof ctx);
+	rc = w_nats_fetch_batch_async(NULL, &ctx, &id, &batch_opts);
+	tfd = async_status;
+	ok(tfd >= 0 && ctx.resume_f != NULL && ctx.resume_f_name != NULL
+		&& strcmp(ctx.resume_f_name, "resume_nats_fetch_batch") == 0,
+		"resume: an async batch fetch names its resume function");
+	usleep(20 * 1000);
+	resume_f = ctx.resume_f;
+	rc = resume_f ? resume_f(tfd, NULL, ctx.resume_param) : -100;
+	ok(async_status == ASYNC_DONE_CLOSE_FD,
+		"resume: and ends by its deadline");
+	if (tfd >= 0)
+		close(tfd);
+
 	ok(nats_handle_pending_get(h) == pending,
 		"resume: and the handle's reference is given back each time");
 	nc_ut_end();
