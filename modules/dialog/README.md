@@ -1121,6 +1121,11 @@ default, takes the node id in the *dialog_replication_cluster* if that
 is set, else 0. OpenSIPS refuses to start with any other value.
 
 
+An instance other than 0 is also printed in the dialog id string, as its
+first part (see *$DLG_did*). With the default this is the case for every
+node that replicates dialogs, with no change in its configuration.
+
+
 IMPORTANT: when upgrading a node with a *clusterer* node id above 127
 from a version without this parameter, set it explicitly: the default
 would be the node id, and OpenSIPS refuses to start with it.
@@ -3159,7 +3164,13 @@ Returns the id of the dialog corresponding to
 the processed sequential request. The output format is a string
 identical to the one returned by the dialog:list MI function. This PV will be
 available only for sequential requests, after doing loose_route().
-The id is up to 17 characters long and includes the *instance_id*.
+The id is *index.id*, with the instance in front of it,
+*instance.index.id*, if the dialog was created by an instance other than
+0 (see *instance_id*). Each part is a hex number with its least
+significant digit first: the dialog with index 0x60f and id 0x4bddbc83
+is *f06.38cbddb4* if created by instance 0, *1.f06.38cbddb4* by instance
+1 and *01.f06.38cbddb4* by instance 16. The id is up to 18 characters
+long; it is best used as it is, without splitting it.
 
 
 NULL will be returned if there is no dialog for the request.
@@ -3324,7 +3335,7 @@ This event is raised when the dialog state is changed.
 Parameters:
 
 
-- *id* - the hex representation of the dialog id.
+- *id* - the dialog id string, as in *$DLG_did*.
 - *db_id* - the integer representation of the dialog id,
 as it is stored in the database *dlg_id* field.
 - *callid* - the callid.

@@ -1188,7 +1188,7 @@ static int api_match_dialog(struct sip_msg *msg, int _seq_match_mode)
 				break;
 			}
 		if (match_param==NULL) {
-			/* looking for ".did.hash.label" in the USERNAME */
+			/* looking for ".did.<dialog id>" in the USERNAME */
 			s = r_uri->user;
 			while( (p=q_memchr(s.s,DLG_SEPARATOR,s.len))!=NULL ) {
 				if ( s.s+s.len-p-1 > rr_param.len+2 ) {

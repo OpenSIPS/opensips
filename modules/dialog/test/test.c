@@ -446,12 +446,20 @@ static int did_round_trip(unsigned int idx, unsigned int inst,
 		dlg_h_idx(h_entry) == idx && dlg_h_inst(h_entry) == inst;
 }
 
-static int did_parses(char *s, int len)
+/* a did written here, not by the module; returns its length */
+static int did_by_hand(char *b, unsigned int inst, unsigned int idx,
+		unsigned int h_id)
 {
-	unsigned int h_entry, h_id;
-	str did = {s, len};
+	unsigned int part[3] = {inst, idx, h_id};
+	int i, n = 0;
 
-	return parse_dlg_did(&did, &h_entry, &h_id) == 0;
+	for (i = inst ? 0 : 1; i < 3; i++) {
+		do
+			b[n++] = "0123456789abcdef"[part[i] & 0xf];
+		while (part[i] >>= 4);
+		b[n++] = DLG_SEPARATOR;
+	}
+	return n - 1;
 }
 
 static int db_id_round_trip(unsigned int idx, unsigned int inst,
@@ -475,7 +483,8 @@ static void test_dlg_instance_id(void)
 	struct dlg_cell dlg = {0};
 	unsigned int h_entry, h_id, i;
 	int did_ok = 1, db_ok = 1;
-	str *did;
+	char room[DLG_DID_SIZE] = "x";
+	str *did, buf = {room, 0};
 
 	dlg.h_entry = dlg_h_entry(top, DLG_INSTANCE_MAX);
 	dlg.h_id = 0xFFFFFFFF;
@@ -522,35 +531,104 @@ static void test_dlg_instance_id(void)
 	dlg.h_entry = dlg_h_entry(top, DLG_INSTANCE_MAX);
 	dlg.h_id = 0xFFFFFFFF;
 	did = dlg_get_did(&dlg);
-	ok(did && did->len == 17 &&
-		memcmp(did->s, "fffffff7.ffffffff", 17) == 0,
-		"dialog did of the top instance, index and id is 17 characters");
+	ok(did && did->len == 18 && DLG_DID_SIZE == 18 &&
+		memcmp(did->s, "f7.ffffff.ffffffff", 18) == 0,
+		"dialog did of the top instance, index and id is 18 characters");
+	ok(dlg_get_did_buf(&dlg, &buf) < 0 && room[0] == 'x',
+		"dialog did is not printed with no room");
+	buf.len = DLG_DID_SIZE - 1;
+	ok(dlg_get_did_buf(&dlg, &buf) < 0 && room[0] == 'x',
+		"dialog did is not printed with less room than DLG_DID_SIZE");
+	buf.len = DLG_DID_SIZE;
+	ok(dlg_get_did_buf(&dlg, &buf) == 0 && buf.len == 18 &&
+		memcmp(room, "f7.ffffff.ffffffff", 18) == 0,
+		"dialog did is printed with room for DLG_DID_SIZE");
+	dlg.h_entry = dlg_h_entry(0x2a, 1);
+	dlg.h_id = 0x1f3;
+	did = dlg_get_did(&dlg);
+	ok(did && did->len == 8 && memcmp(did->s, "1.a2.3f1", 8) == 0,
+		"dialog did of instance 1 starts with the instance");
+	dlg.h_entry = dlg_h_entry(0x2a, 16);
+	did = dlg_get_did(&dlg);
+	ok(did && did->len == 9 && memcmp(did->s, "01.a2.3f1", 9) == 0,
+		"dialog did of instance 16 has the instance in reverse hex");
 
 	dlg_parse_db_id(-1LL, h_entry, h_id);
 	ok(dlg_h_inst(h_entry) > DLG_INSTANCE_MAX && h_id == 0xFFFFFFFF,
 		"a negative dialog DB id splits to an instance above the maximum");
 }
 
+#define DID(_s) _s, sizeof(_s) - 1
+
 static void test_dlg_did_parse(void)
 {
-	unsigned int h_entry = 0, h_id = 0;
-	str did = str_init("12345678.9abcdef0");
+	static const struct {
+		char *s;
+		int len;
+		int valid;
+		unsigned int h_entry, h_id;
+		char *what;
+	} t[] = {
+		{DID("a2.3f1"), 1, 0x2a, 0x1f3, "two parts"},
+		{DID("0.0"), 1, 0, 0, "two parts of one digit"},
+		{DID("ffffff.ffffffff"), 1, 0xffffff, 0xffffffff,
+			"the top index and id in two parts"},
+		{DID("12345600.9abcdef0"), 1, 0x654321, 0x0fedcba9,
+			"8 hex digits in each of two parts"},
+		{DID("1.a2.3f1"), 1, dlg_h_entry(0x2a, 1), 0x1f3, "three parts"},
+		{DID("f7.a2.3f1"), 1, dlg_h_entry(0x2a, 127), 0x1f3,
+			"the top instance"},
+		{DID("f7.ffffff.ffffffff"), 1, 0x7fffffff, 0xffffffff,
+			"the top instance, index and id"},
+		{DID("0.a2.3f1"), 1, 0x2a, 0x1f3, "instance 0 as a part"},
+		{"1.a2.3f1ff", 8, 1, dlg_h_entry(0x2a, 1), 0x1f3,
+			"three parts that end at the length"},
 
-	ok(parse_dlg_did(&did, &h_entry, &h_id) == 0 &&
-		h_entry == 0x87654321 && h_id == 0x0fedcba9,
-		"parsed a did with 8 hex digits in each part");
-	ok(did_parses("0.0", 3) && did_parses("a2.3f1", 6),
-		"parsed short dids");
-	ok(!did_parses("", 0) && !did_parses(".", 1) && !did_parses("12.", 3) &&
-		!did_parses(".34", 3),
-		"rejected a did with an empty part");
-	ok(!did_parses("1234", 4) && !did_parses("12.34", 2),
-		"rejected a did with no separator inside its length");
-	ok(!did_parses("123456789.1", 11) && !did_parses("1.123456789", 11) &&
-		!did_parses("21000030ff.1", 12),
-		"rejected a did with more than 8 hex digits in a part");
-	ok(!did_parses("1g.1", 4) && !did_parses("1.-1", 4),
-		"rejected a did with a non hex digit");
+		{DID(""), 0, 0, 0, "empty"},
+		{DID("1234"), 0, 0, 0, "one part"},
+		{"12.34", 2, 0, 0, 0, "one part inside the length"},
+		{DID("."), 0, 0, 0, "two empty parts"},
+		{DID(".34"), 0, 0, 0, "an empty first part of two"},
+		{DID("12."), 0, 0, 0, "an empty second part of two"},
+		{DID("000000001.1"), 0, 0, 0, "9 digits in the first part of two"},
+		{DID("1.000000001"), 0, 0, 0, "9 digits in the second part of two"},
+		{DID("1g.1"), 0, 0, 0, "a non hex digit in the first part of two"},
+		{DID("1.-1"), 0, 0, 0, "a non hex digit in the second part of two"},
+		{DID("0000001.1"), 0, 0, 0, "an index of 2^24 in two parts"},
+		{DID("a2000050.3f1"), 0, 0, 0, "an instance inside the index"},
+		{DID("08.1.1"), 0, 0, 0, "instance 128"},
+		{DID("ff.1.1"), 0, 0, 0, "instance 255"},
+		{DID("001.1.1"), 0, 0, 0, "instance 256"},
+		{DID("1.0000001.1"), 0, 0, 0, "an index of 2^24 in three parts"},
+		{DID("1.2.3.4"), 0, 0, 0, "four parts"},
+		{DID("1.2.3."), 0, 0, 0, "an empty fourth part"},
+		{DID(".."), 0, 0, 0, "three empty parts"},
+		{DID(".2.3"), 0, 0, 0, "an empty first part of three"},
+		{DID("1..3"), 0, 0, 0, "an empty second part of three"},
+		{DID("1.2."), 0, 0, 0, "an empty third part of three"},
+		{DID("000000001.2.3"), 0, 0, 0, "9 digits in the first part of three"},
+		{DID("1.000000001.3"), 0, 0, 0, "9 digits in the second part of three"},
+		{DID("1.2.000000001"), 0, 0, 0, "9 digits in the third part of three"},
+		{DID("g.2.3"), 0, 0, 0, "a non hex digit in the first part of three"},
+		{DID("1.g.3"), 0, 0, 0, "a non hex digit in the second part of three"},
+		{DID("1.2.g"), 0, 0, 0, "a non hex digit in the third part of three"},
+	};
+	unsigned int h_entry, h_id, i;
+	str did;
+	int rc;
+
+	for (i = 0; i < sizeof t / sizeof t[0]; i++) {
+		did.s = t[i].s;
+		did.len = t[i].len;
+		h_entry = h_id = 0xdead;
+		rc = parse_dlg_did(&did, &h_entry, &h_id);
+		if (t[i].valid)
+			ok(rc == 0 && h_entry == t[i].h_entry && h_id == t[i].h_id,
+				"parsed a did: %s", t[i].what);
+		else
+			ok(rc < 0 && h_entry == 0xdead && h_id == 0xdead,
+				"rejected a did, nothing written: %s", t[i].what);
+	}
 }
 
 static void test_dlg_follow_id(void)
@@ -593,8 +671,8 @@ static void test_dlg_instance_lookup(void)
 	unsigned int third = (dlg_instance_id + 2) & DLG_INSTANCE_MAX;
 	unsigned int idx, h_id;
 	struct dlg_cell *a, *b, *r;
-	char buf[DLG_DID_SIZE];
-	str did, *d;
+	char buf[DLG_DID_SIZE + 1];
+	str did = {buf, 0}, *d;
 
 	a = build_new_dlg(&ci, &uri, &uri, &tag);
 	b = build_new_dlg(&ci, &uri, &uri, &tag);
@@ -624,17 +702,18 @@ static void test_dlg_instance_lookup(void)
 	if (r)
 		unref_dlg(r, 1);
 
+	did.len = did_by_hand(buf, other, idx, h_id);
 	d = dlg_get_did(b);
-	did.s = buf;
-	did.len = d ? d->len : 0;
-	memcpy(buf, d ? d->s : "", did.len);
+	ok(d && d->len == did.len && memcmp(d->s, buf, did.len) == 0,
+		"the did of the other instance is as written by hand");
 	r = get_dlg_by_did(&did, 0);
 	ok(r == b, "lookup by did finds the dialog of the other instance");
 	if (r)
 		unref_dlg(r, 1);
+	did.len = did_by_hand(buf, dlg_instance_id, idx, h_id);
 	d = dlg_get_did(a);
-	did.len = d ? d->len : 0;
-	memcpy(buf, d ? d->s : "", did.len);
+	ok(d && d->len == did.len && memcmp(d->s, buf, did.len) == 0,
+		"the did of the own instance is as written by hand");
 	r = get_dlg_by_did(&did, 0);
 	ok(r == a, "lookup by did finds the dialog of the own instance");
 	if (r)

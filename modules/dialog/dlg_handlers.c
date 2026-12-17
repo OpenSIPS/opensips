@@ -231,22 +231,24 @@ void destroy_dlg_handlers(void)
 	shutdown_done = 1;
 }
 
-static int dlg_get_did_buf(struct dlg_cell *dlg, str *buf)
+/* writes the did at buf->s and sets buf->len: needs DLG_DID_SIZE of room */
+int dlg_get_did_buf(struct dlg_cell *dlg, str *buf)
 {
-	char *p;
+	unsigned int inst = dlg_h_inst(dlg->h_entry);
+	char *p = buf->s;
+	int len = DLG_DID_SIZE;
 
-	p = buf->s;
-	if (int2reverse_hex(&p, &buf->len, dlg->h_entry) == -1)
+	if (buf->len < len)
 		return -1;
 
-	if (!buf->len)
-		return -1;
-
+	/* instance 0 is not printed */
+	if (inst) {
+		int2reverse_hex(&p, &len, inst);
+		*(p++) = DLG_SEPARATOR;
+	}
+	int2reverse_hex(&p, &len, dlg_h_idx(dlg->h_entry));
 	*(p++) = DLG_SEPARATOR;
-	buf->len--;
-
-	if (int2reverse_hex(&p, &buf->len, dlg->h_id) == -1)
-		return -1;
+	int2reverse_hex(&p, &len, dlg->h_id);
 	buf->len = p - buf->s;
 	return 0;
 }

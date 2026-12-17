@@ -122,7 +122,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 	str contact;
 	struct th_ct_params* el;
 	param_t *it;
-	str *rr_param;
+	str *rr_param, *did;
 	struct lump* lump;
 	str *ct;
 
@@ -244,6 +244,11 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 	}
 
 	rr_param = dlg_api.get_rr_param();
+	did = dlg_api.get_dlg_did(dlg);
+	if (did==NULL) {
+		LM_ERR("failed to get the dialog id\n");
+		goto error;
+	}
 
 	p = prefix;
 	memcpy( p, "<sip:", 5);
@@ -262,20 +267,13 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 		p+=rr_param->len;
 		/* add '.' */
 		*(p++) = DLG_SEPARATOR;
-		/* add hash entry as hexa */
 		n = (prefix_len-1)/*len without @*/ - (p-prefix);
-		if (int2reverse_hex( &p, &n, dlg->h_entry)==-1) {
-			LM_ERR("int2reverse_hex on entry failed with buf size %d\n",n);
+		if (did->len>n) {
+			LM_ERR("no room for the dialog id, buf size %d\n",n);
 			goto error;
 		}
-		/* add '.' */
-		*(p++) = DLG_SEPARATOR;
-		/* add hash entry as hexa */
-		n = (prefix_len-1)/*len without @*/ - (p-prefix);
-		if (int2reverse_hex( &p, &n, dlg->h_id)==-1) {
-			LM_ERR("int2reverse_hex on id failed with buf size %d\n",n);
-			goto error;
-		}
+		memcpy(p,did->s,did->len);
+		p+=did->len;
 	}
 	if (p!=prefix+5)
 		*(p++) = '@';
@@ -291,14 +289,12 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 		*p++ = '=';
 
 		n = RR_DLG_PARAM_SIZE - (p-p_init);
-		if (int2reverse_hex( &p, &n, dlg->h_entry)==-1)
+		if (did->len>n) {
+			LM_ERR("no room for the dialog id, buf size %d\n",n);
 			goto error;
-
-		*(p++) = DLG_SEPARATOR;
-
-		n = RR_DLG_PARAM_SIZE - (p-p_init);
-		if (int2reverse_hex( &p, &n, dlg->h_id)==-1)
-			goto error;
+		}
+		memcpy(p,did->s,did->len);
+		p+=did->len;
 	}
 
 	if (th_param_list) {
