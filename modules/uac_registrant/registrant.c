@@ -1350,7 +1350,7 @@ static mi_response_t *mi_reg_reload(const mi_params_t *params,
 			reg_htable[i].s_list = NULL;
 		}
 		reg_htable[i].s_list = slinkedl_init(&reg_alloc, &reg_free);
-		if (reg_htable[i].p_list == NULL) {
+		if (reg_htable[i].s_list == NULL) {
 			LM_ERR("oom while allocating list\n");
 			err = 1;
 		}
