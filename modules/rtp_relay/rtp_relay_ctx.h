@@ -119,6 +119,7 @@ struct rtp_relay_ctx {
 	int last_branch;
 	unsigned dlg_id, dlg_entry;
 	str dlg_callid, from_tag, to_tag;
+	str b2b_key;
 	str flags, delete;
 	str node;
 	gen_lock_t lock;

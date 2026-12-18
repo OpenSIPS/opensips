@@ -137,3 +137,45 @@ void *b2bl_ctx_get_ptr(str *key, int pos)
 	b2bl_ctx_release_tuple(tuple);
 	return ret;
 }
+
+int b2bl_ctx_put_val(str *key, str *name, str *val)
+{
+	int ret;
+	b2bl_tuple_t *tuple = b2bl_ctx_get_tuple(key);
+
+	if (!tuple) {
+		LM_ERR("Failed to store value in b2b logic context\n");
+		return -1;
+	}
+
+	ret = store_ctx_value(&tuple->vals, name, val);
+	b2bl_ctx_release_tuple(tuple);
+	return ret;
+}
+
+/* returns the pointer stored at @pos; if there is none (the tuple was
+ * restored or received through replication), it is built by @load out of
+ * the context value @name, if any, and stored */
+void *b2bl_ctx_get_ptr_load(str *key, int pos, str *name,
+		b2bl_ctx_load_ptr_f load)
+{
+	void *ret;
+	str val = {NULL, 0};
+	b2bl_tuple_t *tuple = b2bl_ctx_get_tuple(key);
+
+	if (!tuple) {
+		LM_ERR("Failed to retrieve data from b2b logic context\n");
+		return NULL;
+	}
+
+	ret = context_get_ptr(CONTEXT_B2B_LOGIC, context_of(tuple), pos);
+	if (!ret && fetch_ctx_value(tuple->vals, name, &val) == 0) {
+		ret = load(tuple->key, &val);
+		if (ret)
+			context_put_ptr(CONTEXT_B2B_LOGIC, context_of(tuple), pos, ret);
+	}
+	if (val.s)
+		pkg_free(val.s);
+	b2bl_ctx_release_tuple(tuple);
+	return ret;
+}
