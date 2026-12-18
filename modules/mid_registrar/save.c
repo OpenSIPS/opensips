@@ -2384,6 +2384,17 @@ static int calc_max_ct_diff(urecord_t *urec)
 }
 
 
+/*
+ * An absorbed contact must not stay bound longer than the AoR registration
+ * on the main registrar, otherwise calls stop reaching it once the latter
+ * expires.
+ */
+static inline int ct_outlives_aor_reg(int e, unsigned int last_reg_ts,
+                                      int e_out)
+{
+	return (long long)get_act_time() + e > (long long)last_reg_ts + e_out;
+}
+
 /**
  * In MID_REG_THROTTLE_AOR mode, when a REGISTER comes in:
  * -----------
@@ -2398,9 +2409,12 @@ static int calc_max_ct_diff(urecord_t *urec)
  *     if not registered:
  *       register
  *
+ *     if it would outlive the AoR registration on the main registrar:
+ *       must_fwd = true
+ *
  *     max_diff = max_diff or (e_out - e_in)
  *
- *   if aor_time_since_last_register_out >= max_diff:
+ *   if must_fwd or aor_time_since_last_register_out >= max_diff:
  *     forward whole REGISTER!
  * -----------
  *
@@ -2413,7 +2427,7 @@ static int process_contacts_by_aor(struct sip_msg *req, urecord_t *urec,
 	ucontact_info_t *ci;
 	ucontact_t *c;
 	contact_t *ct;
-	int e_out, vct = 0, deregisters_only = 1;
+	int e_out, vct = 0, deregisters_only = 1, must_fwd = 0;
 	unsigned int last_reg_ts;
 	int_str_t *value;
 
@@ -2489,6 +2503,8 @@ static int process_contacts_by_aor(struct sip_msg *req, urecord_t *urec,
 			}
 
 			deregisters_only = 0;
+			if (ct_outlives_aor_reg(e, last_reg_ts, e_out))
+				must_fwd = 1;
 
 			LM_DBG("found >> [ %lld, %lld ], e=%d, e_out=%d\n",
 			       (long long)c->expires_in, (long long)c->expires_out, e, e_out);
@@ -2535,6 +2551,8 @@ static int process_contacts_by_aor(struct sip_msg *req, urecord_t *urec,
 				continue;
 
 			deregisters_only = 0;
+			if (ct_outlives_aor_reg(e, last_reg_ts, e_out))
+				must_fwd = 1;
 
 			if (_sctx->max_contacts && vct >= _sctx->max_contacts) {
 				if (!(_sctx->flags & REG_SAVE_FORCE_REG_FLAG)) {
@@ -2579,6 +2597,12 @@ static int process_contacts_by_aor(struct sip_msg *req, urecord_t *urec,
 	}
 
 	if (!deregisters_only) {
+		if (must_fwd) {
+			LM_DBG("a contact would outlive the AoR registration "
+			       "(lrts=%u, e_out=%d), forwarding\n", last_reg_ts, e_out);
+			return 1;
+		}
+
 		max_diff = calc_max_ct_diff(urec);
 
 		LM_DBG("max diff: %d, absorb until=%d, current time=%lld\n",
