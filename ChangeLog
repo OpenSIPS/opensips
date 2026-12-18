@@ -1,3 +1,2339 @@
+=========================== Release 3.6.11 ==============================
+
+2026-12-17  thangmx-namitech  <178878552+thangmx-namitech@users.noreply.github.com>
+        * [771620112f] :
+
+        dialog: copy the remote target of locally built requests
+
+        Take a pkg copy of the contact under the dialog lock in build_dlg_t()
+        and build_dialog_info(). This keeps the target valid if a concurrent
+        target refresh replaces and frees the shared contact.
+
+        Release the copy in free_tm_dlg() and free the temporary dialog on
+        the send_leg_bye() and send_leg_msg() error paths.
+
+        The PRACK builder from the original change is absent on 3.6.
+
+        (cherry picked from commit 030b9bada93478dfcd174fd0e4a578e4eeced616)
+
+
+2026-12-17  Sahana Bogar  <sahana@digiscrypt.com>
+        * [35da4f3b98] :
+
+        rtpengine: bound the bencode string length to the remaining input
+
+        (cherry picked from commit b576defd09d8b3df495c82711cd9218d2465338f)
+
+
+2026-12-17  Norm Brandinger  <n.brandinger@gmail.com>
+        * [9bc254ae4c] :
+
+        b2b_logic: do not read uninitialized memory in $b2b_logic.entity
+
+        pv_get_entity() falls back to a stack-allocated dummy entity and dummy
+        dialog info when the entity is not known yet: a request built in
+        local_route while the tuple is in local_ctx_tuple and no entity of the
+        tuple matches. That is the first INVITE of every b2b_init_request() and
+        the INVITE that b2b_logic:bridge sends for a new entity (both from
+        client_new()). Only key and dlginfo->callid of the dummy were filled in
+        (callid left empty on the entity-key path); scenario_id,
+        dlginfo->fromtag and dlginfo->totag kept whatever the stack held.
+        Reading $b2b_logic.entity(id) there copied the garbage str into the
+        result, and the script engine dereferenced it: the SIP worker
+        segfaulted on some runs.
+
+        Zero both dummy structures with memset at the start of the function
+        (brace initializers are rejected by gcc's -Wmissing-field-initializers,
+        part of the CI flags), so the tags and callid read as empty strings, and
+        return NULL for the id of the dummy entity, which does not exist yet and
+        has no scenario id.
+
+        (cherry picked from commit ff2af36bf678dd430111b29af7a7c9be4db0bc3e)
+
+
+2026-12-17  Razvan Crainea  <razvan@opensips.org>
+        * [95dd49b229] :
+
+        auth_jwt: fix PS* althorightms for older versions
+
+        (cherry picked from commit 691f5c98606d0fae5855b4a4df39306b5a4fafb9)
+
+
+2026-12-16  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [6ce75fb058] :
+
+        Merge pull request #4589 from Sahana2524/msrp-ua-status-hdr-len
+
+        msrp_ua: reject a REPORT whose Status header is too short
+
+        (cherry picked from commit 9020262363be8022c80699e6ed4172d8b8b958c6)
+
+
+2026-12-16  Yury Kirsanov  <yury@kfi.net.au>
+        * [17173b2298] :
+
+        topology_hiding: keep both Contact usernames apart in the dialog copy
+
+        th_params_dup() pointed the callee username at the start of the
+        block, over the caller one, so the caller's bytes were overwritten
+        by the callee's. topo_dlg_onroute() reads the caller username from
+        that copy, so in-dialog requests towards the callee carried the
+        callee username, cut to the caller's length: with
+        topology_hiding("U", "/alice/bobbylonger") a re-INVITE went out
+        with Contact sip:bobby@...
+
+        Lay the two out one after the other, and skip the copy of a username
+        that is not set.
+
+        (cherry picked from commit a51b38ec256023e19fb29fc6d6ad9251aba13b78)
+
+
+2026-12-16  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [6920fd4b5f] :
+
+        topology_hiding: honor explicit Contact usernames with dialog support
+
+        topo_dlg_replace_contact() selects the explicit username for each leg, but the Contact writer checked U again and omitted the selected username when U was absent.
+
+        Write the username whenever selection produced one. The selection step already checks U before falling back to the original Contact username.
+
+        (cherry picked from commit 83dcc934e6b221b0b208d0b5a728f9a368966d51)
+        (cherry picked from commit 2fbd6e463cd2d7b06882af9bb5a95887bbb7b369)
+
+
+2026-12-16  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [b759db7a8e] :
+
+        topology_hiding: honor per-leg Contact usernames without a dialog
+
+        Use the callee-facing username on the initial request and keep the
+        caller-facing username in shared memory for the reply callback. The
+        4.0 code previously swapped the legs and skipped the configured reply
+        username when U was set. Keep U as the fallback on a leg without an
+        explicit username.
+
+        The 4.0 encoder already stores the complete original Contact URI and
+        uses it as the remote target on sequential requests. This preserves the
+        original username even when the advertised Contact carries an alias.
+
+        (cherry picked from commit dca2d08fa9764b0c9d67a6c8c2d265481c9fa26a)
+        (cherry picked from commit ba6aeaefa7b8976e34bc07300ad36bc1eef35a8a)
+
+
+2026-12-16  Yury Kirsanov  <yury@kfi.net.au>
+        * [6983461346] :
+
+        clusterer: answer a sync request for a capability with no event callback
+
+        A capability registered without an event callback (tm, ratelimit, pua,
+        dialog profiles) crashed the node that received a sync request for it,
+        which called the missing callback; the node that asked crashed the same
+        way when the empty sync ended.  The request is answered with an empty
+        sync, and neither side calls a callback that is not there.
+
+        (cherry picked from commit f80f09d6bb92bee38be4c1328a223a04b9d261c6)
+
+
+2026-12-16  Razvan Crainea  <razvan@opensips.org>
+        * [5444ada11e] :
+
+        ldap: pass decoded URL filters as literal search data
+
+        Use a constant format string for both synchronous and asynchronous
+        LDAP URL searches. Use the RFC 4516 default when the URL omits the
+        filter and preserve formatting for direct C API callers.
+
+        Thanks to Ben Racz (@beracz), fusiongate.com, for discovery, analysis,
+        reproduction across build configurations, coordinated disclosure
+        and the proposed fix incorporated in both search paths.
+
+        Fixes GHSA-qffv-xqh2-cgh9
+
+        (cherry picked from commit 3cf505e7bc681c5945b4bbead9140d117f5d70f8)
+
+
+2026-12-16  Razvan Crainea  <razvan@opensips.org>
+        * [22e58d89e3] :
+
+        core: honor zero Content-Length when forwarding SIP messages
+
+        Use the received body boundary for requests and replies even when
+        the body is empty. Keep the same limit when copying the headers
+        before adding a body to a previously empty message.
+
+        Thanks to Ben Racz (@beracz), fusiongate.com, for discovery, analysis,
+        reproduction with controls, coordinated disclosure and the boundary
+        correction incorporated here.
+
+        Fixes GHSA-8vmc-v6w2-rmmc
+
+        (cherry picked from commit cb2ccbeb12caa135762313b6dd3ba5cb9d9b3ec2)
+
+
+2026-12-16  Razvan Crainea  <razvan@opensips.org>
+        * [dbab47c66a] :
+
+        cpl_c: bound mail URL decoding to the encoding buffer
+
+        Check capacity before storing lengths and decoded bytes. Stop advancing the output pointer once the subject or body reaches its length limit.
+
+        Thanks to Nishad Shabbir (@Nishuuzz) for discovery, analysis, reproduction evidence, disclosure and the patch incorporated here.
+
+        Fixes GHSA-4fr9-hrf3-mh33
+
+        (cherry picked from commit 9181cbfd0fb59d4953afab6bb14c66daa27a32c3)
+
+
+2026-12-16  Vlad Paiu  <vladpaiu@opensips.org>
+        * [2b7ecb9880] :
+
+        auth_jwt: only accept JWT algorithms that suit the verification key
+
+        Check the algorithm the token was verified with against the kind of key
+        used: a PEM key only validates RS/PS/ES algorithms, any other key is a
+        shared secret and only validates HS algorithms; "none" is never accepted.
+        No script changes are needed, and no valid setup is affected, as libjwt
+        only loads asymmetric keys in PEM format.
+
+        Also skip empty (or NULL) DB secrets in jwt_db_authorize(), as libjwt
+        does not check signatures when given an empty key.
+
+        (cherry picked from commit 51aab86b2c5ca16270be0c66600334ff792c1265)
+
+
+2026-12-10  Th0masL  <25387544+Th0masL@users.noreply.github.com>
+        * [998a2f3755] :
+
+        tracer: use the outgoing connection for stateless request traces
+
+        (cherry picked from commit b737dbbf215f548bf62ba354ac1688a485f54ba5)
+
+
+2026-12-09  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [745d1a6f72] :
+
+        Merge pull request #4557 from Sahana2524/msrp-path-space-bound
+
+        bound inter-URL space skip to the path in parse_msrp_path
+
+        (cherry picked from commit f2d9da830cfe5e0a4ae089bd4b4c6aded73ae4f0)
+
+
+2026-12-09  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [b3d1180b5f] :
+
+        Merge pull request #4519 from gmaruzz/get_next_su_list_end
+
+        core: get_next_su() never steps past the end of the address list
+        (cherry picked from commit 07dfd479d60b6a1dafa6390473796c31d3430c01)
+
+
+2026-12-09  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [7a610b619b] :
+
+        [tm] log the transaction refcount before dropping the reference
+
+        Once the wait handler unlinks a transaction from the hash table, the
+        delete timer checks its refcount without taking the hash lock. Dropping
+        the last reference can therefore let the timer free the cell before
+        UNREF_UNSAFE() reads the count for its debug message.
+
+        Log the unsigned count while the reference is still held and label it
+        as the pre-decrement value. The decrement is now the macro's final
+        access to the cell.
+
+        (cherry picked from commit f3c37b993ec8e58d766175e3d435029f9c280b61)
+
+
+2026-12-09  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [210b359092] :
+
+        Merge PR #4533: hold local TM transactions during outgoing callbacks
+
+        (cherry picked from commit 35e73a702d0a2c5509731e3bd7a38493ebba113f)
+
+
+2026-12-09  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [3fa2d360f6] :
+
+        Merge pull request #4537 from patrickcmartins/call-center-timer-null-agent-3.6
+
+        call_center: check the online agents list under the lock in cc_timer_agents (3.6)
+
+2026-12-09  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [299a9c70a3] :
+
+        [emergency] bound PIDF extraction and advance past skipped parts
+
+        PR #4495 fixed the order of the presence tag searches. A received MIME part is a length-delimited slice of the SIP message, so strstr() could still find a tag in a later part and copy unrelated content into the PIDF document. An empty part can also have a NULL body pointer.
+
+        Use str_strstr() to locate the opening tag within the PIDF part, then search the remainder of that same part for the complete </presence> tag. Derive the copy length from the closing tag and append a NUL for the caller. Report a missing tag if the part is empty or incomplete.
+
+        Advance the body-part pointer in the for loop. Previously, skipping a newly added or deleted part with continue bypassed the advance and left the worker looping on the same part.
+
+        (cherry picked from commit bd28d920a1f27c5eae447f6f5824e14b7754ff63)
+
+
+2026-12-09  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [d22632a560] :
+
+        Merge pull request #4495 from Sahana2524/reversed-delimiter-length
+
+        identity, emergency: avoid a negative length from reversed delimiters
+
+        (cherry picked from commit a114ef2fd6bf610334df3f9e60eeaf6f2b5bd45a)
+
+
+2026-12-09  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [84ff31e30a] :
+
+        Merge pull request #4541 from ovidiusas/fix_crash_4_reply_without_mandatory_headers
+
+        core: fix crash while handling replies w/o CSeq and/or Call-ID headers
+        (cherry picked from commit 5eb106991bf29d8ed1a37a49614b9dbb9ae004ea)
+
+
+2026-12-08  Norm Brandinger  <n.brandinger@gmail.com>
+        * [efb09a176b] :
+
+        rtp_relay: list dialog or b2b_logic as one dependency in the README
+
+        The previous commit appended the alternative inside the dialog item, which still read as a hard dependency. State it as one item: either module keeps track of in-dialog requests, and the dialog-based features need the dialog module.
+
+        (cherry picked from commit ac2a4a60c017adfd023bffc419ae898a745ee268)
+
+
+2026-12-08  Norm Brandinger  <n.brandinger@gmail.com>
+        * [2b200758c7] :
+
+        rtp_relay: do not delete a missing session when a B2B context ends
+
+        A failed re-INVITE of a B2B tuple, such as the one that
+        b2b_logic:bridge sends to the caller when the caller answers 488 or
+        does not answer (408), is reported to
+        rtp_relay_b2b_tm_reply() -> handle_rtp_relay_ctx_leg_reply(). The
+        session of that re-INVITE is the context's established one (the bridge
+        reuses it for the new leg), so the negative reply deletes the media
+        session and rtp_relay_ctx_free_sess() frees it, which sets
+        ctx->established to NULL. The context keeps its ESTABLISHED state
+        flag, since that one tracks the membership in the list of contexts.
+
+        When the tuple ends (the caller's BYE through b2bl_delete(), or the
+        b2bl_clean() timer), rtp_relay_b2b_end() sees the flag and calls
+        rtp_relay_delete_ctx() with the NULL established session, which
+        dereferences sess->relay and crashes the process.
+
+        The media was already deleted with the failed session, so skip the
+        delete when there is no established session; the context is still
+        removed from the list and released.
+
+        (cherry picked from commit 7d0e5e45f4822b8b2e0ef4aab3698565771a9c09)
+
+
+2026-12-08  Sahana Bogar  <sahana@digiscrypt.com>
+        * [5ea908e433] :
+
+        core: bound date2unix and eval copies to the transformation buffer
+
+        tr_eval_string() copies the pseudo-variable value into one of the fixed
+        TR_BUFFER_SIZE (64 KB) chaining buffers and stores a NUL at [len].
+        TR_S_DATE2UNIX and TR_S_EVAL do that without checking the length first,
+        so a longer value runs past the static __tr_buffers array. The same
+        function guards that buffer with fifteen other TR_BUFFER_SIZE length
+        checks.
+
+        One SIP message cannot carry a value that long, since BUF_SIZE and
+        TCP_BUF_SIZE are both 65535, but a pseudo-variable filled from outside
+        the message can: a rest_get() reply body (max_transfer_size defaults to
+        10 MB), a cache_fetch() value, or a DB text column. {s.eval} arrives at
+        the copy with the full length because pv_printf_s() hands back the input
+        str untouched when the format holds no PV reference, so pv_print_buf_size
+        never caps it.
+
+        Check the length at both sites the way the rest of the switch does and
+        fail the transformation instead. The core suite gains test/test_trans.c,
+        which drives both subtypes with a value past the buffer.
+
+        (cherry picked from commit 152ee982abe9f6bbcb1eaaea4c42352c175c3541)
+
+
+2026-12-08  Th0masL  <25387544+Th0masL@users.noreply.github.com>
+        * [a790de12ea] :
+
+        tls_wolfssl: use a client method for client-only domains
+
+        (cherry picked from commit f61fc81861af85668dc403dee696bed8fc900619)
+
+
+2026-12-08  Th0masL  <25387544+Th0masL@users.noreply.github.com>
+        * [7e1b644cde] :
+
+        rtpengine: initialize poll events after reconnecting a node
+
+        (cherry picked from commit c1a07feddb64f75cf7430254a2f6a6e7d2b278b6)
+
+
+2026-12-08  Yury Kirsanov  <yury@kfi.net.au>
+        * [ff43724628] :
+
+        topology_hiding: show each side its own username in in-dialog requests
+
+        topo_dlg_onroute() read the saved usernames as a single str, so every
+        in-dialog request used the caller username, the one meant for the
+        caller, whatever its direction. A caller re-INVITE showed the callee
+        the caller username, while the initial INVITE had shown it the callee
+        one.
+
+        Pick the username by direction, the way dlg_th_onreply() does for
+        replies: the caller username upstream, the callee one downstream.
+
+        (cherry picked from commit 9c7b67947d3968c94502299bb18678a8028a5a07)
+
+
+2026-12-08  renny678  <131391490+renny678@users.noreply.github.com>
+        * [b9e28c24e2] :
+
+        topology_hiding: only mask the Call-ID of the dialog's own messages
+
+        topo_callid_post_raw() masks the Call-ID of every initial request sent
+        while a dialog with Call-ID hiding ("C") is in the processing context,
+        whatever the request belongs to. A request generated by another module
+        while such a dialog is processed gets the masked version of its own
+        Call-ID - e.g. the INVITE that siprec sends to the SRS from the reply
+        processing of the call. Its retransmissions (sent by the timer) and the
+        ACK/BYE sent later from other contexts keep the real Call-ID, so the
+        SRS cannot match them to the session.
+
+        Only mask the messages whose Call-ID is the one of the dialog.
+
+        Fixes #4508
+
+        (cherry picked from commit 5ff87962bbe0e2bad4326d34340505f9f39bc85d)
+
+
+2026-12-08  renny678  <131391490+renny678@users.noreply.github.com>
+        * [f68a76a9a7] :
+
+        siprec: release the body of the re-INVITE and of the reply sent to SRS
+
+        src_update_recording() builds a new multipart body (SDP + metadata) for
+        the re-INVITE sent to the SRS when the call is re-negotiated, or when
+        the recording is paused/resumed, but never releases it after sending
+        the request; srs_send_invite() does release it. Each re-INVITE of the
+        call leaks one 2560 bytes block (allocated in srs_build_body()), in the
+        private memory of the process that relays the 200 OK of the re-INVITE.
+
+        Same for srec_b2b_req(): when the SRS sends a re-INVITE/UPDATE with SDP,
+        the new SDP of the media copy built by srec_get_body() is never released
+        after the reply is sent.
+
+        The B2B layer copies the body when it builds the request/reply, so
+        release both after sending them.
+
+        Fixes #4503
+
+        (cherry picked from commit c13b30f9f8a0c30bdef8b2b5198ed5f5926f1ae0)
+
+
+2026-12-08  renny678  <131391490+renny678@users.noreply.github.com>
+        * [f8ec5e5930] :
+
+        rtp_relay: do not parse the From of a request cloned in shm
+
+        When OpenSIPS ends a dialog itself (MI dlg_end_dlg, or the automatic
+        termination of a dialog created with the "E" flag after a CANCEL/200 OK
+        race), it sends the BYEs and, on the 200 OK of a BYE, the dialog module
+        runs the DLGCB_TERMINATED callbacks from the TMCB_LOCAL_COMPLETED
+        callback of the local transaction, with the request tm cloned in shared
+        memory (tm keeps it when the script has a local_route, or when
+        TMCB_LOCAL_REQUEST_OUT callbacks are registered).
+
+        rtp_relay_dlg_end() -> rtp_relay_indlg_get_type() then calls
+        parse_from_header() on it: the parsed From (allocated by
+        parse_from_header() and parse_to_param()) lands in the private memory
+        of the process handling the 200 OK, hooked into the shm clone, and it
+        is never released - about 960 bytes leaked for each call ended by
+        OpenSIPS.
+
+        Do as tracer does: if the request is a shm clone and its From is not
+        parsed yet, parse the From body in a temporary structure on the stack
+        and release its parameters once the tag is fetched.
+
+        Fixes #4502
+
+        (cherry picked from commit 4713373d9eab52b0b8eb308e09c48771013bc454)
+
+
+2026-12-08  Vlad Paiu  <vladpaiu@opensips.org>
+        * [0dbddc8aed] :
+
+        dialog: release locks on all error paths
+
+        - dlg_get_json_out(): release vals_lock when the 32 KB JSON buffer is
+          exhausted (get_dialogs_by_profile/by_val left a reader behind, causing
+          the dlg-dbupdate timer to block holding the hash bucket lock)
+        - check_dlg_value(): release vals_lock on integer/boolean match
+        - MI dialog printer: release vals_lock on int/bool value add failures
+        - mi_match_print_dlg(): release the bucket lock if result alloc fails
+        - dlg_onreq_out(): do not release a bucket lock that was never taken
+
+
+2026-12-07  renny678  <131391490+renny678@users.noreply.github.com>
+        * [afd1c5ca36] :
+
+        siprec: do not end recordings while shutting down
+
+        When OpenSIPS stops with calls still ringing and a recording already
+        started, tm_shutdown() frees the leftover transactions; the dialog turns
+        them into DLGCB_FAILED and siprec tried to end the recording by sending a
+        BYE (t_uac()) and deleting the media copy. The timer lists are already
+        unlinked at that point, so the new transaction corrupted shared memory
+        and the attendant crashed.
+
+        Check the core status in srec_stop_recording() and do no signalling once
+        OpenSIPS is terminating.
+
+        Fixes #4382
+
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit 5a18e08d6541a4d197a0db41ead50aad29ee1418)
+
+
+2026-12-07  Ovidiu Sas  <osas@voipembedded.com>
+        * [2e12b579f4] :
+
+        compression: use deflateBound() to estimate the size of the dest buffer
+
+        (cherry picked from commit 3cf0e521c6cfc55839634eb15498611afc26eea0)
+
+
+2026-12-07  Denys Ivonenko  <denys.i@didww.com>
+        * [282f01612c] :
+
+        proto_smpp: document the hex format of UTF-16 bodies [skip ci]
+
+        (cherry picked from commit 1e1c622631b9e2f61304093c8e0aa9f8446dca4d)
+
+
+2026-12-07  Denys Ivonenko  <denys.i@didww.com>
+        * [ff26359a4a] :
+
+        proto_smpp: document the connect timeout to the SMSc [skip ci]
+
+        The connection to the SMSc is a blocking connect limited by
+        tcp_connect_timeout, 100 ms by default, so an SMSc farther away than
+        that is never bound. Name the parameter in "SMSC binding", with an
+        example.
+
+        (cherry picked from commit b7a8dbd7cbe0a354ffe126376084ecea3d7f26c5)
+
+
+2026-12-07  Denys Ivonenko  <denys.i@didww.com>
+        * [cc1770f28a] :
+
+        proto_smpp: trim credentials to the length that is sent
+
+        The system_id, password and system_type limits include the terminating
+        NUL, so the bind carries at most MAX - 1 characters. The check used
+        "> MAX": a value of exactly MAX characters was cut with no log, and a
+        longer one was logged with the wrong length. Check ">= MAX", trim to
+        MAX - 1 and log it as a warning.
+
+        (cherry picked from commit 77c5128a6c115cb416ca0a348797418e296f8fc8)
+
+
+2026-12-07  Razvan Crainea  <razvan@opensips.org>
+        * [8912907a00] :
+
+        docs: clarify socket requirements for outgoing traffic
+
+        Thank you to denis-i-didwww for reporting this in #4481.
+
+        (cherry picked from commit ce7d7c7352c96774901a83f41a1c12d1f0cbc4ad)
+
+
+2026-12-07  Denys Ivonenko  <denys.i@didww.com>
+        * [e673950c1d] :
+
+        proto_smpp: document that an SMPP listener is mandatory [skip ci]
+
+        The binds to SMSCs are sent from an SMPP socket, so without one
+        OpenSIPS does not start, even when it only connects out. Document it in
+        the Overview with a socket example, as proto_msrp, proto_ws and
+        proto_bins do.
+
+        (cherry picked from commit 4a3f80681b815d2acba6131a5536c15a4222e2e8)
+
+
+2026-12-07  Denys Ivonenko  <denys.i@didww.com>
+        * [858ae5e03c] :
+
+        proto_smpp: name the outbound_uri modparam in the startup error
+
+        The check added in 990d18f797 reports the C variable, smpp_outbound_uri,
+        but the module exports the parameter as outbound_uri (e68273b207), and
+        setting the reported name fails with "parameter not found". Also state
+        in the README that the parameter is mandatory.
+
+        (cherry picked from commit 5f8677a928ea918af7c60f706152a2a256c2cf6f)
+
+
+2026-12-07  Sahana Bogar  <sahana@digiscrypt.com>
+        * [09dec73c0b] :
+
+        mediaproxy: count all separators when sizing the media description
+
+        (cherry picked from commit 3dc87a5172666ad1f9e33d41c7df3426da2bab54)
+
+
+2026-12-04  Patrick C. Martins  <c.martins13@outlook.com>
+        * [6638872388] :
+
+        call_center: check the online agents list under the lock in cc_timer_agents
+
+        The empty-list check ran before lock_get(). If the last online agent logged
+        out in between, the do/while loop dereferenced a NULL agent (SIGSEGV at
+        agent->state).
+
+        Fixes #4523
+
+        (cherry picked from commit b9432f9d98c680f17ed27bded0be2a0a69bee502)
+
+
+2026-12-03  sekhar.prabhala  <sekhar.prabhala@genesys.com>
+        * [b3ba235770] :
+
+        GCVCALLP-3491: proto_tls: allow writes to queue on connecting connections
+
+        When a TLS connection is in S_CONN_CONNECTING state (async TCP connect
+        still in progress), a simultaneous send should queue its chunk like
+        proto_tcp.c, proto_hep.c and proto_bins.c already do.
+
+        Without this, the second sender gets fd=-1 from tcp_conn_get() and
+        immediately fails with 477 instead of waiting for the connect to finish.
+
+        This is a minimal port of the upstream master behavior (which rewrote
+        the whole tls_write_on_socket path) to the 3.6 proto_tls.c structure.
+
+        (cherry picked from commit 99a957cba448f517a1e252d11f1a8a7b02eb9749)
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [c1980dfae6] :
+
+        GCVCALLP-3491: tls_openssl: release tls_global_lock before tracing handshake failures
+
+        openssl_tls_connect(), openssl_tls_accept() and
+        openssl_tls_async_connect() take tls_global_lock around
+        SSL_connect()/SSL_accept(). On success they release it before tracing,
+        but on a handshake failure (the default: branch, e.g. a TLS alert or a
+        peer that does not speak TLS) they kept it while calling trace_tls()
+        and tls_send_trace_data(), and released it only afterwards.
+
+        With a HEP over TLS trace destination (proto_tls trace_destination
+        pointing to a hep_id with transport=tls), sending the trace needs a TLS
+        connect or write towards the collector, which takes tls_global_lock
+        again in the same process: the process spins forever on its own lock,
+        and every other process doing TLS then blocks on it as well. trace_tls()
+        may also run the trace_filter_route script route with the lock held.
+
+        openssl_tls_async_connect() also released the lock for SSL_ERROR_SYSCALL
+        (e.g. the peer resets the connection during the handshake) and then fell
+        through into default:, which released it a second time, possibly while
+        another process was holding it.
+
+        Release the lock at the top of the default: branch, before logging and
+        tracing, in all three functions, and let SSL_ERROR_SYSCALL fall through
+        to it without a release of its own, as openssl_tls_connect() and
+        openssl_tls_accept() already did. Neither reading the OpenSSL error
+        queue nor trace_tls() needs the lock: the success paths already call
+        them after releasing it.
+
+        Only 3.6 is affected: 4.0 and master no longer have tls_global_lock.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [573c2a7715] :
+
+        GCVCALLP-3491: tm: stop branch timers on local 477 send failure
+
+        When an async TCP/TLS write fails after the request was queued,
+        tm_tcp_chunk_fail() injects a fake -E_SEND (477) reply on the branch,
+        but leaves the branch's final response timer running.
+
+        Stop the branch's timers before faking the 477, as reply_received()
+        does for a real final reply (the retransmission timer is reset too,
+        like there, although TCP/TLS branches do not arm it). Otherwise, if the
+        transaction stays alive after the 477 (DNS failover on the 477, serial
+        forking from failure_route, other parallel branches), the stale FR
+        timer later fires on the already-final branch: the resulting fake 408
+        is discarded by t_should_relay_response(), but it still runs a useless
+        timeout ("Cancel sent out, sending 408") and bumps the
+        timeout_finalresponse statistic.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit 556f45cc0bec14d245c955726a32f85c93467e6f)
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [97577edefe] :
+
+        GCVCALLP-3491: tcp: attach tm send failure callback only to SIP connections
+
+        tcp_register_fail_cb() stores the callback in a per-process global that
+        stays set for the whole SEND_BUFFER() call in t_forward_nonack(), and
+        tcp_async_add_chunk() copied it onto every async chunk queued in the
+        meantime, on any connection. Other stream writes can be queued from
+        inside that send: the HEP traces of the connection events, e.g.
+        tls_send_trace_data() called by openssl_tls_async_connect(), or the
+        connect traces of proto_tcp_send(). With a HEP over TCP/TLS trace
+        destination they may queue a chunk on the (still connecting) HEP
+        connection, and that chunk then carried the SIP branch's callback: a
+        failing trace collector connection made tm fake a 477 on the SIP
+        branch, although the branch's own connection was healthy (and, with
+        the DNS failover on local 477, send the request to the next
+        destination as well).
+
+        Only attach the registered callback to chunks queued on a connection of
+        a SIP protocol (is_sip_proto()). Chunks of other protocols queued
+        meanwhile (HEP, BIN, BINS) get no callback, as before the failure
+        reporting was added. The filter is by protocol, not by destination: a
+        chunk queued during the send on another SIP connection would still get
+        the callback, but nothing sends like that, apart from a script
+        trace_filter_route doing its own SIP send.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit fd66e5510f9540e938574fcb531c9ea8391c1683)
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [044741a7b6] :
+
+        GCVCALLP-3491: net_tcp: include tcp_common.h for tcp_async_fail_chunks()
+
+        Commit "tcp: report async write failures back to tm" calls
+        tcp_async_fail_chunks() from __tcpconn_rm() in net/net_tcp.c, but
+        net_tcp.c does not include tcp_common.h, where the function is declared.
+        The call is an implicit function declaration: a warning with GCC up to
+        13, a hard build error with GCC 14 and newer (Debian trixie, Fedora 40,
+        ...), where -Wimplicit-function-declaration is an error by default.
+
+        Include tcp_common.h, as net_tcp.c already does on 4.0 and master.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit 2ca1960ceddbd32310dcaad2fc52bfad54254c7a)
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [b7083b46d6] :
+
+        GCVCALLP-3491: tcp: report async write failures back to tm
+
+        When a request is queued as an async TCP/TLS chunk (e.g. while the
+        connection or TLS handshake is still pending) and the connection is later
+        torn down, tm never learned that the send failed and the branch waited
+        for the full fr_timer instead of failing over.
+
+        Let the sender attach a failure callback to the chunk being queued
+        (tcp_register_fail_cb()/tcp_clear_fail_cb()). When a connection with
+        pending chunks is removed, tcp_async_fail_chunks() dispatches each
+        chunk's callback via IPC. tm registers tm_tcp_chunk_fail() around
+        SEND_BUFFER() in t_forward_nonack(), encoding hash index, label and
+        branch in the token; the callback looks up the transaction and injects
+        a fake -E_SEND reply on the branch if it is still unanswered.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit a57a3b3997ab4ca7ea0d33a865902c429b32c299)
+
+
+2026-12-03  Bence Szigeti  <bence.szigeti@gohyda.com>
+        * [313e25fa7f] :
+
+        GCVCALLP-3491: tm: DNS failover on local 477 send failure
+
+        When an async TCP/TLS write fails after the request was queued (e.g.
+        the connect or TLS handshake to the chosen destination fails),
+        tm_tcp_chunk_fail() injects a fake -E_SEND (477) reply on the branch.
+        is_3263_failure() only considered a 408 without any received reply, or
+        a real 503, as an RFC 3263 failover condition, so the 477 went straight
+        to failure_route (or upstream) and the remaining DNS destinations
+        (SRV/A records) of the branch were never tried.
+
+        Treat 477 as a DNS failover condition when it is a locally generated
+        reply (FAKED_REPLY) and nothing was ever received on the branch - the
+        same conditions as for the 408 timeout: the destination is unreachable,
+        so trying the next resolved address is appropriate. A 477 actually
+        received from a downstream hop is not affected, and neither is a
+        synchronous send failure, which t_forward_nonack() already fails over
+        by itself.
+
+        Signed-off-by: Bence Szigeti <bence.szigeti@genesys.com>
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        (cherry picked from commit c6a3c4db9034607018cc2638c70f6e8cc4706605)
+
+
+2026-12-03  Nick Altmann  <nick@altmann.pro>
+        * [34c28b9394] :
+
+        core: preserve string values of numeric route arguments
+
+        Copy an argument string whenever PV_VAL_STR is set so that a route parameter does not borrow storage from the integer conversion buffer. Preserve the original integer, string and type flags.
+
+        (cherry picked from commit c6a12030bec14a6281e2974044a48e3be5d0ac83)
+
+
+2026-12-02  Steve Ayre  <steveayre@gmail.com>
+        * [c8ecd1277a] :
+
+        event_rabbitmq: amqps client certificates are optional
+
+        some amqps servers use password authentication and do not require client
+        certificates
+
+        not setting a client certificate resulted in a null value, which caused
+        an error preventing connecting to these servers
+
+
+2026-12-02  Steve Ayre  <steveayre@gmail.com>
+        * [4bf33ef143] :
+
+        support tls 1.3 in method/method_max; secure fallback if min method method is unknown
+
+        TLS 1.3 support added in librabbitmq 0.12
+
+
+2026-12-02  Steve Ayre  <steveayre@gmail.com>
+        * [48993a36d5] :
+
+        event_rabbitmq: add missing newlines to log messages
+
+
+2026-11-30  Yury Kirsanov  <yury@kfi.net.au>
+        * [f3c095e9cf] :
+
+        sdp_ops: reject a negative token prefix length
+
+        The prefix length is never negative, but it is a signed int and gcc 14
+        at -O2 -Werror stops on -Wstringop-overread at the strncasecmp() bound.
+        Refuse a negative length at the top of sdp_ops_find_token().
+
+        (cherry picked from commit 3da62ce7fcdfbd6acea8a321ea2fd57ba4d6ced1)
+
+
+2026-11-27  Liviu Chircu  <liviu@opensips.org>
+        * [6c9a32e07b] :
+
+        Merge pull request #4238 from Lt-Flash/feat/sdp-token-writes
+
+        Implement token-indexed SDP writes. Resolve the token scanner conflict
+        with the reviewed version that preserves master’s whitespace handling.
+        Reject negative token indices, remove padded lines when their only token
+        is deleted, and cover line, stream, and session writes in the SDP suite.
+
+        (cherry picked from commit 9c442ad1c7aa9dc6da66059fa7ab74554bfa77fc)
+
+
+2026-11-27  Liviu Chircu  <liviu@opensips.org>
+        * [94a20f5cc8] :
+
+        sdp_ops: preserve SDP ownership during media rewrites
+
+        Route RTPengine and RTP relay replacements through the active SDP state
+        and validate the replacement before taking ownership. Derive wire offsets
+        from the received body and restore SDP state after forwarding each branch.
+
+        Reject codec edits that require original body offsets once SDP edits are
+        active. Preserve trailing escaped selectors and cover them in the SDP
+        script tests.
+
+        Based in part on OpenSIPS/opensips#4237.
+
+        Co-authored-by: Yury Kirsanov <yury@kfi.net.au>
+        (cherry picked from commit f08d8d194de2110286197e1d74361c5042faadf6)
+
+
+2026-11-25  Liviu Chircu  <liviu@opensips.org>
+        * [fa809f871b] :
+
+        compression: Fix two compress/compact bugs
+
+        * compress: keep Content-Length in plain SIP headers when body
+          compression is off, even if the whitelist selects it. This preserves
+          SIP message framing over TCP.
+
+        * compact: require an exact case-insensitive name match when grouping
+          custom headers, so X-Hdr and X-Hdr-Foo stay separate.
+
+        (cherry picked from commit df26a452d26f06bf8afafba4ed4b2b307fbe3093)
+
+
+2026-11-25  Liviu Chircu  <liviu@opensips.org>
+        * [396ba8e891] :
+
+        process table: Fix 32-bit linker error with Clang
+
+        The apparent linker error was this:
+            pt_load.c:221: undefined reference to `__atomic_load_8'
+            clang: error: linker command failed with exit code 1 ...
+
+        So we just add -latomic and fix it?  Yes, but we can do better.  Turns
+        out that if we explicitly align the proc_load_info.last_time field to
+        64-bits, Clang can now generate optimized assembly (filldll, fistpll!!),
+        which doesn't even need the __atomic_load_8() function anymore, and no
+        linking against latomic!
+
+        Fixes #4490 #4491
+
+        (cherry picked from commit 3a1adab059cb4e4aa2bdbe547f6e22c7211f7344)
+
+
+2026-11-24  Razvan Crainea  <razvan@opensips.org>
+        * [803c61c00f] :
+
+        presence_xml: guard missing XML namespaces
+
+        Fixes GHSA-hj3x-pj4v-pjr6
+
+        Reported-by: @superbot-helper
+
+        Many thanks to Tony from EZO Labs Security for reporting, reproducing, and providing the tested fix.
+
+        (cherry picked from commit 9c4b7a4b5949ddbdf32878967ed2a9ba4df23c14)
+
+
+2026-11-24  Razvan Crainea  <razvan@opensips.org>
+        * [1188dbaf54] :
+
+        sipcapture: guard missing Via headers
+
+        Fixes GHSA-mf8f-65p3-j3wc
+
+        Reported-by: @superbot-helper
+
+        Many thanks to Tony from EZO Labs Security for reporting, reproducing, and providing the tested fix.
+
+        (cherry picked from commit b6dde97fb9ab656131b8b0192e12ce441dcc2bb2)
+
+
+2026-11-24  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [ddb1c2d848] :
+
+        Merge PR #4377: handle expected PUA refresh misses after usrloc sync
+
+        Document how the contact KV marker follows a skipped publish across callbacks and how PUBL_SILENT_ERR preserves the bodyless refresh fallback.
+
+        (cherry picked from commit c27999086a0629a71a797a87788abd742cf37083)
+
+
+2026-11-23  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [630343d466] :
+
+        [uuid] fix compiling UUIDv7 on Ubuntu 22.04
+
+        getentropy() is available since glibc 2.25. For lower versions, use UUID_TYPE_DCE_TIME_V7 in order to enable UUIDv7 support.
+
+        Closes #4454
+        Reported by @kertor
+
+        (cherry picked from commit 234d6e9d8054eff87e9953e3dd676b409c409831)
+
+
+2026-11-23  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [167dc8100a] :
+
+        [dialog] fix expiring records from the delay-delete list
+
+        `delete_delay` modparam may be null, but the delay-delete may be enabled per dialog via the `$DLG_del_delay` variable.
+
+        (cherry picked from commit 9c426c9063ec0d1b2a91641b9af93304f8a61f38)
+
+
+2026-11-23  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [4bfabd0f4c] :
+
+        [tm] fix MI t_uac_cancel
+
+        cancel only the branches which need to be cancelled or not cancelled so far.
+        See #4380
+        Credits go to @renny678
+
+
+2026-11-20  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [8851b926d4] :
+
+        pt_load: avoid counting the full ring at the load1m boundary
+
+        When the last update falls in the first slot of the one-minute window, count only the overlap. Walking the ring with equal indices could otherwise count 599 seconds of history.
+
+        (cherry picked from commit 4f416d0702c3a62ee5ddeef31d92f111e2eaf3ff)
+
+
+2026-11-20  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [03f69e4dec] :
+
+        Merge pull request #4468 from purecloudlabs/GCVCALLP-3562
+
+        pt_load: fix bogus load stats on concurrent update
+
+        (cherry picked from commit a2401c01240917fc3f692366b11840030a8ebff3)
+
+
+2026-11-20  Razvan Crainea  <razvan@opensips.org>
+        * [27cf27aa57] :
+
+        siprec: track explicitly stopped recordings
+
+        Prevent late SRS replies, failover, and call callbacks from reviving a
+        recording after it was stopped. Also make explicit restarts replace the
+        stopped B2B session.
+
+        Many thanks to @renny678 for reporting this on GitHub!
+
+        Close: #4381
+        (cherry picked from commit 70c608df5a31045a1deb5e1e7a32593ca5c7d6a2)
+
+
+2026-11-20  Razvan Crainea  <razvan@opensips.org>
+        * [89f2e9acc1] :
+
+        rtpengine: avoid leak by initializing buffer twice
+
+        Many thanks to @renny678 on GitHub for reporting it!
+
+        Close #4379
+
+        (cherry picked from commit 7804844687bb27b3e23aed695346c33cced4de11)
+
+
+2026-11-20  Razvan Crainea  <razvan@opensips.org>
+        * [3e5868fef3] :
+
+        siprec: handle BYE from SRS
+
+        Properly terminate the session when the SRS terminates the recording
+
+        Close #4345
+
+        (cherry picked from commit d9ef7ae37098d1cd6ae019454acff651a78d9fda)
+
+
+2026-11-20  Giovanni Maruzzelli  <gmaruzz@opentelecom.it>
+        * [d20a80776b] :
+
+        rtp_relay: lock the re-INVITE context, drop the __sync builtins
+
+        Add a lock to struct rtp_relay_tmp. It protects the reference count, the
+        released flag and the release of the context's fields: the reply callback
+        checks 'released' and runs the state machine under it, and
+        rtp_relay_release_tmp() marks the context released and frees its fields
+        under it, so a late or crossing reply can no longer race the release.
+        The lock is not held while a re-INVITE is sent.
+
+        The reference count is a plain int under the same lock, so the
+        __sync_add_and_fetch()/__sync_sub_and_fetch() builtins are gone.
+
+        (cherry picked from commit ac3c9e6477e6a53342d77fb7ed9d787545c2ce1f)
+
+
+2026-11-20  Giovanni Maruzzelli  <gmaruzz@opentelecom.it>
+        * [29866b0ad7] :
+
+        rtp_relay: reference-count the re-INVITE context
+
+        rtp_relay_reinvite() passes one struct rtp_relay_tmp to every in-flight
+        re-INVITE transaction, and rtp_relay_release_tmp() frees it as soon as the
+        first final reply is handled. The transaction callback keeps the raw
+        pointer until the transaction is freed, so a second reply (a crossing
+        re-INVITE from the other side, or a retransmitted 200) reaches
+        rtp_relay_reinvite_reply() with a freed tmp and dereferences tmp->dlg
+        (NULL), crashing in rtp_relay_reinvite_reply() <- dlg_indialog_reply() <-
+        run_any_trans_callbacks() <- local_reply().
+
+        Give the tmp a reference count: one for the owner and one per in-flight
+        re-INVITE, dropped by the transaction release callback, and ignore a reply
+        for a tmp that was already released.
+
+        (cherry picked from commit 2e249f2c139c5b064c8260314a142c84b3cfd5c9)
+
+
+2026-11-20  Yury Kirsanov  <yury@kfi.net.au>
+        * [7eccde424a] :
+
+        proto_ws: keep handshake keys per connection
+
+        The WebSocket handshake runs on the TCP IO threads, but the key a client
+        sends and the buffers the accept key is computed in were shared by the
+        whole process. Concurrent handshakes overwrote each other's data: a
+        client checked the server's answer against another connection's key
+        ("invalid answer key"), and a server could reply with the accept key
+        computed for another connection.
+
+        Keep the client key in the connection, and compute the accept key and
+        build the handshake request in per-call buffers.
+
+        (cherry picked from commit 7209e50f7576ff8793ce71382cd5e2626835b112)
+
+
+2026-11-20  Razvan Crainea  <razvan@opensips.org>
+        * [6c49f01633] :
+
+        proto_msrp: fix MSRP parser use-after-free in cleanup
+
+        Thanks to Tony U and EZO Labs Security for reporting the issue and providing the fix!
+
+        (cherry picked from commit 23814ef27fc5de78f7a60d94f371947dbd9f3609)
+
+
+2026-11-20  Yury Kirsanov  <yury@kfi.net.au>
+        * [54948d14fa] :
+
+        stir_shaken: fix the CA/CRL reload MI commands
+
+        stir_shaken:ca_reload and stir_shaken:crl_reload had four problems:
+
+        - each rebuilt the store with only half of its contents: a CRL reload
+          dropped the trusted CAs and the default paths, a CA reload dropped the
+          CRLs and the CRL check flags;
+        - the store being replaced was never freed;
+        - both refused a configuration that mod_init accepts, unless the file
+          and the directory parameter were both set;
+        - the store is a per-process static built before fork, so a reload ran
+          in the MI process only and never reached the processes that verify.
+
+        Build the store in one place, used at startup and on reload, and free the
+        one it replaces.  The contents of ca_list and crl_list are read once into
+        a snapshot in shared memory, and each process builds its own store from
+        it, so every process builds from the same ca_list/crl_list contents.  The
+        MI command loads and parses the new snapshot itself and returns the error
+        when that fails, naming what could not be loaded; otherwise it publishes
+        the snapshot under a new generation number.  Each process compares that
+        number with its own, with an atomic load and no lock, before checking a
+        certificate and rebuilds its store when it changed, so processes forked
+        later get the reloaded store too.  The snapshot is reference counted and
+        parsed outside any lock, so a large CA file never holds up certificate
+        checks in other processes.  A process that cannot rebuild keeps its
+        previous store, logs an error and retries about once a second.
+
+        Fixes #4272
+
+        (cherry picked from commit aa60783ceb05bd3f1258ffa2bbc9da516a699e60)
+
+
+2026-11-20  Razvan Crainea  <razvan@opensips.org>
+        * [e88b966e90] :
+
+        msrp_ua: reject REPORTs missing mandatory headers
+
+        Fixes GHSA-m8j4-3fvq-q85p
+
+        Reported-by: @superbot-helper
+
+        Many thanks to Tony from EZO Labs Security for reporting this!
+
+        (cherry picked from commit cbdc200b2520d14878e1732e0f126ec874bd4acb)
+
+
+2026-11-20  Dragos Oancea  <dragos.oancea.3.141592@gmail.com>
+        * [0971e21698] :
+
+        proto_ws: mask empty frames sent as a client
+
+        A WebSocket client must mask every frame, even one with no payload
+        (RFC 6455, section 5.1). A server must close the connection when it
+        gets an unmasked frame.
+
+        ws_send() sent empty frames without the mask bit and the mask key,
+        also when OpenSIPS is the client. So when a server sends an empty
+        PING, OpenSIPS answers with an unmasked PONG, and a strict server
+        (OpenSIPS itself, for example) closes the connection.
+
+        Now a client always adds the mask, also for empty frames. This also
+        fixes proto_wss, which uses the same code.
+
+        (cherry picked from commit 0e3d044aa0048c1b3a56d0ab0116bd54c7224d44)
+
+
+2026-11-20  Alejandro Pacheco  <alepacheco99@gmail.com>
+        * [eee882e41c] :
+
+        proto_ipsec: keep the IPSec context references balanced
+
+        A context is referenced by the user's list of SAs, by the temporary
+        list while the association is not confirmed, by the transaction and
+        message that carry it, and is freed when the last reference is dropped.
+        Several paths dropped a reference they did not own, so a context could
+        be freed while still linked or in use:
+
+        - ipsec_get_ctx_user() returned the context without a reference, but
+          ipsec_handle_register() dropped one when it rejected the message
+          (wrong Security-Verify, expired or uninitialized association), so
+          every rejected REGISTER on a protected port took one from the lists.
+          The success path took the reference it needed only after the user
+          lock was released.
+
+        - proto_ipsec_send() dropped a reference on the context taken from the
+          transaction, which it never referenced, once for every request or UDP
+          reply sent from a transaction carrying a context.
+
+        - ipsec_usrloc_update() and ipsec_usrloc_delete() dropped the user's
+          list reference but left the context in that list, so the next contact
+          using the same SA (one per public identity) dropped another one
+          (#3657).
+
+        - When a temporary association expired, the timer dropped both the
+          temporary list and the user's list references, but left the context
+          in the user's list, where lookups could still find it. It also did so
+          for a context confirmed meanwhile, which stays in the user's list and
+          must keep that reference.
+
+        Every lookup now hands a reference to the caller, taken under the user
+        lock: ipsec_get_ctx_user() and ipsec_get_ctx_user_port() (which
+        ipsec_get_ctx_ip_port() used to reference after the user lock was
+        released), and proto_ipsec_send() references the transaction's context
+        as well. ipsec_handle_register() passes the lookup's reference to the
+        message context.
+
+        A list reference is now dropped only by whoever unlinks the context from
+        that list: ipsec_ctx_find() is replaced by ipsec_ctx_unlink(), so an SA
+        shared by several contacts is released once, the timer unlinks an
+        expired association from its user, and ipsec_ctx_release_tmp_user()
+        unlinks the temporary associations it drops instead of leaving them in
+        the user's list. A dropped temporary association is marked invalid under
+        its lock, and ipsec_usrloc_insert() no longer confirms an invalid one,
+        so it cannot be saved after it left its user. ipsec_ctx_push_user()
+        counts the lists' references before the context can be found there. The
+        user reference a context holds is released when the context is freed,
+        also when it was unlinked before.
+
+        Also release the user reference ipsec_handle_register() took when the
+        message is accepted, and the creation reference of a context restored
+        from usrloc, which the user's list keeps referenced; both were leaked,
+        as was the temporary list entry allocated for a context that is not
+        temporary.
+
+        Add unit tests: a context found by the received ports or by the UE
+        address is referenced until released, an expired or dropped temporary
+        association leaves its user and keeps only its owner's reference, a
+        confirmed one keeps its place in the user, and unlinking a shared SA a
+        second time finds nothing.
+
+        (cherry picked from commit 100978df281c8d73d132466400fb64423bb13c04)
+
+
+2026-11-19  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [bd565a2aab] :
+
+        Merge pull request #4426 from Sahana2524/sip-i-param-max-len
+
+        sip_i: keep $isup_param values within PARAM_MAX_LEN
+
+        (cherry picked from commit d4f88fbcf1cd9e4069205860a7d32ed672a99b63)
+
+
+2026-11-19  Liviu Chircu  <liviu@opensips.org>
+        * [a86e2bc087] :
+
+        stir_shaken: Clear error queue before parsing certs
+
+        It seems the T-Mobile cert linked in the issue below is non-compliant
+        with RFC 5758 §3.2, since it includes a NULL "parameters" field (value:
+        05 00), where the RFC says implementations MUST omit it fully, so 2
+        bytes shorter.
+
+        So this commit does not fix the behavior difference across the two SSL
+        libraries, it only restores normal processing of subsequent certs:
+
+        * WolfSSL continues to reject the above T-Mobile cert (non-compliant)
+        * OpenSSL continues to accept it
+
+        Fixes #4448
+
+        (cherry picked from commit a8429a8a0e027f444e7efd346dfa69abb782abe5)
+        (cherry picked from commit 61574998831e8b1eb101997d5ef9bbee2cc63a2c)
+
+
+2026-11-19  Norm Brandinger  <n.brandinger@gmail.com>
+        * [10ead9b09b] :
+
+        tls_openssl: share cert store and chain instead of giving them away
+
+        tls_ctx_set_cert_store() and tls_ctx_set_cert_chain() copied the
+        domain's X509_STORE and certificate chain into a foreign SSL_CTX with
+        SSL_CTX_set_cert_store() and SSL_CTX_set0_chain(), both of which take
+        over the caller's reference. The helpers never owned one, so freeing
+        the foreign context also freed objects still owned by the tls_mgm
+        domain.
+
+        event_rabbitmq hits this on every amqps reconnect: librabbitmq frees
+        its SSL_CTX in amqp_destroy_connection(), and the next connect (or the
+        shutdown of the domain) uses or frees the store again.
+
+        Take our own references: X509_STORE_up_ref() before setting the store,
+        and SSL_CTX_set1_chain() for the chain.
+
+        Fixes #4447
+
+
+2026-11-18  Ovidiu Sas  <osas@voipembedded.com>
+        * [18d2d8d58e] :
+
+        compression: allow mc_compress() and mc_compact() to be called from BRANCH_ROUTE
+
+        (cherry picked from commit 4d6ac4c207f69082721746cb86d1bbc7922dc14f)
+
+        compression: documentation updates
+
+        (cherry picked from commit 07d464665234b58f599e55d4c0e2654c6a7aa935)
+        (cherry picked from commit f6bbc8797952ac02248eca5424de550e6313b42d)
+
+
+2026-11-18  Ovidiu Sas  <osas@voipembedded.com>
+        * [5adea565d6] :
+
+        compression: Documentation updates
+
+        (cherry picked from commit 7019f13cfd0477e2664f0f4e24d13495ab3a5746)
+
+
+2026-11-18  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [122057da83] :
+
+        [sip_i] fixed pv_set_isup_param() when the value writing fails ...
+
+        ... and creates an empty optional parameter.
+        A missing optional parameter is now allocated and linked only after its value is accepted. A failed assignment leaves the parameter absent with no impact on the isup body.
+
+        (cherry picked from commit 8a8b48c4d8725706cd23bd1cf8ef3d7881542f46)
+
+
+2026-11-18  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [2e8e530c7d] :
+
+        Merge pull request #4465 from Sahana2524/stun-tlv-header-bound
+
+        stun: check for a full attribute header in getTlvAttribute
+        (cherry picked from commit 95963eb13e86cdf09fc33e64183accbd074108fd)
+
+
+2026-11-18  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [c41d6b06f9] :
+
+        [pua] fix the expiring and deletion of the SUBSCRIBE records
+
+        DO not rush (based on update_timer) the expiring of the records, but wait and un-subscribe right wnhen the expires gets to zero.
+        To avoid scanning the hash table to often, but still to gain some accuracy on expiring time, we use a temporary separate list of SUBSCRIBE records - these are records that need explicit expiring (must do an un-subscribe for a shorter lifetime) within the next update_timer cycle - the list is to be consumed by a second, more accurate, 1 sec timer, which will send the unsubscribe
+        Fixes the fast expiring and also the the premature deletion from hash (the un-subscribe TM callback still needs the record).
+        Fixes in #4388 by @robdyck
+
+        (cherry picked from commit 13b9c3b74528cb272cb98e1d94a3281f1c848fcb)
+        (cherry picked from commit 5e7c4e5e88743116f0df798eaaeae0dc655e58d3)
+
+
+2026-11-18  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [e762856227] :
+
+        Merge pull request #4460 from Sahana2524/digest-param-name-bound
+
+        bound parameter name lookahead to the body in parse_param_name
+
+        (cherry picked from commit 63d62cbfcf5aa5975c1fa0d8ac5b3d78c328ed70)
+
+
+2026-11-17  kordian  <kordianpawelec2@gmail.com>
+        * [6c8e504556] :
+
+        tracer: report the real local port for the incoming msgs when the recieving socket has an advertised address, TRACE_GET_DST_PORT always reported the advertised port. On TCP/TLS connections opened by OpenSips otself the local port is empheral, so replies arriving on them were traced with advertised port instead of the real one.
+
+        (cherry picked from commit 9258ca082517ed9371069144c0aeeffe6e1d7edb)
+
+
+2026-11-17  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [c72f79cb50] :
+
+        [tm] fixed potential overflow in t_lookup_callid()
+
+        Instead of detecting and generating err on overflow in t_lookup_callid - too long callid or cseq strings -, this is a rework of the entire function. Instead of using the `callid` and `cseq` fields in transaction (which are full hdrs), better use the parsed values from the t->uas.request. If an UAC transaction (no uas msg), we know how the hdrs are build, so we can easily extract the values.
+
+        Better alternative to #4429.
+        Thanks to @Sahana2524 for the report
+
+        (cherry picked from commit 804e09230bb96d923a8a29f926f5e14c866a0eb2)
+
+
+2026-11-17  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [b57920cc56] :
+
+        Merge pull request #4463 from ClarkChiu/fix-dset-realloc
+
+        core: fix dangling msg branch URIs when the branch array grows
+        (cherry picked from commit f64fe62c544a30d74bdf7b34ec89fe5b06d90a3f)
+
+
+2026-11-17  Razvan Crainea  <razvan@opensips.org>
+        * [e35d074f2d] :
+
+        Harden TM cluster replication input
+
+        Reporter reference: Yang Hailong / Alipay Security Team
+
+        (cherry picked from commit b420695bf164e6dd404140d8d4eaee1c9d177284)
+
+
+2026-11-17  Razvan Crainea  <razvan@opensips.org>
+        * [e8aa5f5f48] :
+
+        tracer: harden syslog (and other types) parsing
+
+        (cherry picked from commit 5c32b839429946f68b25bb8ec052aa5f120181b6)
+
+
+2026-11-16  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [f85a83445d] :
+
+        [tracer] fix SYSLOG parsing in trace_id modparam
+
+        Cover the ":" separator also
+
+        (cherry picked from commit 8aa28ae200e75240b896e9dcd4b744cd0e1c5011)
+
+
+2026-11-13  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [c77b01323c] :
+
+        Merge pull request #4245 from greenbea/fix_mid_regstrar_tcp_persistant
+
+        mid_registrar: persist TCP connections for absorbed REGISTERs
+
+        (cherry picked from commit 04a5299569bdac1ba52363b5299619e33ea34a00)
+
+
+2026-11-12  Dragos Oancea  <dragos.oancea.3.141592@gmail.com>
+        * [db7ad81684] :
+
+        rtpengine: fail the call when rtpengine replies with an error
+
+        Since the failover change (3d0959a44f), an error reply that is not a
+        failover error breaks out of the retry loop and is returned as a
+        success. So rtpengine_delete(), the recording, block, forward and
+        unsubscribe functions return true when rtpengine refused them, and
+        error_pv is never set for such errors.
+
+        Go to the error path instead, as before that change and as the async
+        path does.
+
+        (cherry picked from commit 9aa23bf50759c0acc4ddd6714a60b1cf3e94561b)
+
+
+2026-11-11  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [b3fd4ea19c] :
+
+        Merge pull request #4446 from vladpaiu/fix_startup_route
+
+        fix duplicate startup_route execution and startup_done use-after-free
+
+        (cherry picked from commit c3a85c327c7acb2c5c0a68933d40bc8cb5f4d96b)
+
+
+2026-11-11  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [bc0e459c1a] :
+
+        Merge pull request #4437 from vasilevalex/fix-get-updated-body-part-ct
+
+        sipmsgops: keep message headers in get_updated_body_part()
+        (cherry picked from commit a30ef892a9f42e838fed248e54568490232fb751)
+
+
+2026-11-10  Norm Brandinger  <n.brandinger@gmail.com>
+        * [598a72bf6d] :
+
+        fuzz: keep the fuzz build off the parallel allocator
+
+        oss-fuzz-build.sh disables the custom allocators, but not
+        F_PARALLEL_MALLOC. Until 731e5b0ae that did not matter: Makefile.defs
+        added -DQ_MALLOC when F_MALLOC, Q_MALLOC and HP_MALLOC were all absent.
+        Now F_PARALLEL_MALLOC counts as an available allocator, so the fallback
+        is skipped and the fuzz build has no shared-memory allocator: mem/shm_mem.c
+        stops at a misspelled preprocessor test and rpm_mem.h has no rpmem_lock.
+
+        Disable F_PARALLEL_MALLOC there too, so the build gets Q_MALLOC again,
+        and correct the "#elif define F_PARALEL_MALLOC" test.
+
+        (cherry picked from commit da7b7aa78c040179b2678918025cb20c16950586)
+
+
+2026-11-10  Liviu Chircu  <liviu@opensips.org>
+        * [8ceb394353] :
+
+        db_sqlite: Fix representation of empty BLOB values
+
+        This fixes a potential buffer overrun when supplying an empty BLOB
+        value to be stored in SQLite.
+
+        Follow-up: 3e89bcfa9 (db_sqlite: properly store BLOB values in DB)
+        (cherry picked from commit 32a680b82660da0ec0294418ce8a0c2e1db5292b)
+
+
+2026-11-10  Norm Brandinger  <n.brandinger@gmail.com>
+        * [bf1d538705] :
+
+        ci: retry ldconfig when it crashes under qemu on arm64
+
+        Ubuntu 22.04's ldconfig is a static-pie binary that randomly segfaults
+        under qemu-user, depending on the address it gets loaded at.  During
+        dependency installation this fails the libc-bin trigger ("qemu: uncaught
+        target signal 11", exit status 139) and with it the arm64 qemu cross
+        jobs in the Unit Tests and Multi-Arch workflows.
+
+        For those jobs, divert /sbin/ldconfig.real to a wrapper that reruns it
+        when it gets killed by SIGSEGV, up to 10 times.  Other errors are
+        returned unchanged.
+
+        (cherry picked from commit a9c7ec1ad414a9562d3ffe9dfedfc40af61b80e3)
+
+
+2026-11-10  Razvan Crainea  <razvan@opensips.org>
+        * [d3e240b778] :
+
+        mem: fix parallel allocator preprocessor branch
+
+        (cherry picked from commit 71fbf17309511586238484c378771fdf9fc650df)
+
+
+2026-11-09  Alejandro Pacheco  <alepacheco99@gmail.com>
+        * [39a2a8ecbb] :
+
+        proto_ipsec: walk and prune the user map by the address length
+
+        The users are kept in a tree with one level per address byte, 4 for IPv4
+        and 16 for IPv6, and only the nodes of the last level hold a users list
+        (in a union with the children array of the other levels).
+
+        ipsec_dump_users_rec() treated level 4 as the last one for both maps:
+        for an IPv6 user it read the children array of the fifth byte as a users
+        list and crashed, and it could only print IPv4 addresses. The dump runs
+        on every user lookup, at any log level, so the first IPv6 UE handled by
+        the module took the process down. Take the depth from the address
+        length, skip leaves without users, print the address with ip_addr2a()
+        and only walk the tree when debug logs are printed.
+
+        Removing a user's node also lost other users:
+        - ipsec_remove_node() moved the nodes after the removed one with source
+          and destination swapped, so the removed node stayed and the last one
+          was dropped;
+        - a parent node was removed as soon as one of its children was, even when
+          it still had others, dropping every user below it.
+        A leaf left without users made the next lookup of that address follow a
+        NULL users list. Fix both, and prune the node in the same lock hold that
+        empties it (it was done after releasing the lock, so a lookup in between
+        saw the empty leaf).
+
+        Releasing the last reference of a user dropped the count under the user
+        lock and only then took the map lock to unlink it, so a lookup in between
+        could take a new reference to a user about to be freed. Drop the last
+        reference and unlink the user in one map lock hold, as lookups take
+        theirs under that lock.
+
+        The OOM path of ipsec_get_user() took the map lock again while holding
+        it; it now prunes under the lock it already holds, also when the nodes
+        could not all be added, and ipsec_get_create_user() no longer
+        dereferences a NULL impi entry when allocating it failed.
+
+        Add unit tests for proto_ipsec that create, find and release users on
+        IPv4 and IPv6 addresses sharing or not sharing parent nodes, three
+        siblings with the middle one removed, and two users on one address.
+
+        (cherry picked from commit 8f69c98a2389d849ce3ff18ca365b92b2b0e1e6e)
+
+
+2026-11-09  Norm Brandinger  <n.brandinger@gmail.com>
+        * [06059d4885] :
+
+        ci: retry Docker image pulls when starting build containers
+
+        docker run does not retry a failed implicit pull, so a transient registry
+        error such as a 502 from Docker Hub failed the job before it built anything.
+        Pull the images first, with up to 5 attempts.
+
+        (cherry picked from commit 6515515b68b3e08d2af6e2e0fb6346e1722cb6f2)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [ea38263c9c] :
+
+        mem: select a compiled default allocator
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [a3215615ad] :
+
+        proto_bins: fix tls_trace MI cmd with own cmd
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [b361c531ec] :
+
+        core: align stream framing with SIP Content-Length parsing
+
+        GHSA-rwrg-jm2f-8954
+
+        (cherry picked from commit 8d74843d170bfe030e7a387e422208000a14dfb6)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [12ef353c5c] :
+
+        uac: reject empty route-parameter values
+
+        Fixes GHSA-fxm5-qgjh-qgw8
+
+        (cherry picked from commit 6b3c485a87ba9881e937d0495e04a45315521721)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [d86997ab74] :
+
+        proto_hep: reject truncated HEPv2 timestamps
+
+        Fixes GHSA-p35m-8mrp-r3mj
+
+        Thanks to Finlay Moss (@fm0ss) for the report, analysis, reproducer, and coordinated disclosure.
+
+        (cherry picked from commit edfec41e9f23c0b306ab841d6792c6df4a3cc61d)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [02b65f1a9d] :
+
+        b2b_entities: initialize body-less extra headers
+
+        Fixes GHSA-m3xj-g278-fj43
+
+        Thanks to Juanjo Aroztegi (@jjaroztegi) for the report, analysis, packet capture, and coordinated disclosure.
+
+        (cherry picked from commit a416f461dd5ba4dcd91f48e20f27804f1722a1b0)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [3666282fca] :
+
+        proto_ws: require exact WebSocket accept values
+
+        Fixes GHSA-h462-5wh8-j68v
+
+        Thanks to Finlay Moss (@fm0ss) for the report, analysis, reproducer, and coordinated disclosure.
+
+        (cherry picked from commit 327fd7fdc67185307afe8a4a7bfddff450506469)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [8cfa00db26] :
+
+        core: bound replacement parser entries
+
+        Fixes GHSA-7g7q-w8wq-vxr5
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude (Anthropic) for the report, analysis, reproducer, validation, and coordinated disclosure.
+
+        (cherry picked from commit 7ef664d595fa522e374bf77514752f5ca66b0053)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [c83fa608e6] :
+
+        core: bound final substitution copy
+
+        Fixes GHSA-m226-qqcp-rp5r
+
+        Thanks to sip2poison Oliver Cieliszak (@i-am-oliver) and
+        Stephan Lipp (@sphl) from Ada Logics for the report, analysis,
+        reproducers, validation, and coordinated disclosure.
+
+        (cherry picked from commit d805b49985cbc0e49c5b67f2e646625ccf3346ed)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [296b1f7f01] :
+
+        core: adapt command fixup bounds fix to release branches
+
+        Reporter reference: opensips-F-054
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [41d30274d6] :
+
+        dialog: reject malformed replicated contacts
+
+        Reporter reference: opensips-F-065
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for the report, analysis, reproducer, and coordinated disclosure.
+
+        (cherry picked from commit 581b83fe9cb7e970852d92024c413298160fcb20)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [89203c9ab5] :
+
+        dialog: bound replicated route sets
+
+        Fixes GHSA-89rf-f3q3-gwc8
+
+        Reporter reference: opensips-F-064
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for the report, analysis, reproducer, validation, and coordinated disclosure.
+
+        (cherry picked from commit 39055a745e7ce595207edad8bbae590bd95f65e7)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [96dcf1a02c] :
+
+        dialog: cap leg allocation count
+
+        Fixes GHSA-47gp-x45p-632w
+
+        Reporter reference: opensips-F-063
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for the report, analysis, reproducer, validation, and coordinated disclosure.
+
+        (cherry picked from commit 0680978fe6e64cefb3e081f7d457ff003917adc7)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [a3e7d2a450] :
+
+        digest_auth: reject missing session cnonce
+
+        Fixes GHSA-gx84-px6g-x7f9
+
+        Reporter reference: opensips-F-061
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for finding, analyzing, reproducing, validating, and responsibly disclosing this issue.
+
+        (cherry picked from commit facf81a0ab4a81f676856898bfa661e2edf01572)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [85c65fbc23] :
+
+        permissions: bound dynamic rule file loading
+
+        Reject new rule files once MAX_RULE_FILES is reached, preventing out-of-bounds writes when runtime basenames are supplied.
+
+        Fixes GHSA-39h2-fxv7-6hm8
+
+        Reporter reference: opensips-F-055
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit 169e2a4deea5f0703ce24a2890ea10317519f0f6)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [d2a58fa31c] :
+
+        core: align command fixup scratch storage
+
+        Use zero-based temporary PV-value storage to match the zero-based command
+        parameter pointers. This avoids reading or writing past `tmp_vals` for the
+        eighth command parameter.
+
+        Reporter reference: opensips-F-054
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit a241fd62b48acc80b6359954f7eb2bc2c24f759e)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [302e678591] :
+
+        tls: validate subjectAltName IP lengths
+
+        Reject malformed certificate IP address entries before copying them into the fixed-size address buffer in both TLS backends.
+
+        Fixes GHSA-24cx-hpw7-9266
+
+        Reporter reference: opensips-F-053
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit 871711d23fc5e7773ef6ccfea6d606b075eb0338)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [45846bed92] :
+
+        tm: free partial route sets on parse failure
+
+        Release route entries already allocated when a later Record-Route header fails to parse.
+
+        Fixes GHSA-xfj5-p543-p47j
+
+        Reporter reference: opensips-F-052
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit 47daf1ab0aa3705364d1cb5e9588ed7ee9fd494e)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [3807d10aa4] :
+
+        dns_cache: bound cached DNS key names
+
+        Reject names that cannot fit the cachedb key buffer before copying them into the fixed-size storage.
+
+        Fixes GHSA-jjmf-hxmc-x8rj
+
+        Reporter reference: opensips-F-045
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit 4bfa94e2d3151d28783d19c67d321583ef76b59e)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [b9d28198f1] :
+
+        pua_bla: reject empty parsed contacts
+
+        Handle wildcard Contact headers without dereferencing a missing contact entry.
+
+        Fixes GHSA-cv35-9242-pvhw
+
+        Reporter reference: opensips-F-043
+
+        Thanks Stephan Lipp (@sphl) for reporting and validating this issue.
+
+        (cherry picked from commit 2bbbe4fe2f989a3ea1d6af6b33742ce2a487cccb)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [734e4f8ea1] :
+
+        sdp: keep token cursor aligned after skipped tokens
+
+        Prevent negative token lengths when SDP lines contain consecutive spaces.
+
+        Fixes GHSA-mm7g-c8fj-hq6f
+
+        Reporter reference: opensips-F-023
+
+        Reported-by: Stephan Lipp (@sphl)
+
+        Analysis-by: Claude
+        (cherry picked from commit d3a7ae01771badf0d9272d20135499b064746a4c)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [15c83b5bf8] :
+
+        sdp: prevent out-of-bounds SDP line operations
+
+        Reject insertions into a full SDP line array and edits at the end of the valid line range.
+
+        Fixes GHSA-f7p8-jg74-9fx2
+
+        Reporter reference: opensips-F-022
+
+        Reported-by: Stephan Lipp (@sphl)
+
+        Analysis-by: Claude
+        (cherry picked from commit 17d4db08ab47f900921514a64884d1b09adb2fdf)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [3d2ff2a0d2] :
+
+        proto_hep: release failed decompression buffers
+
+        Fixes GHSA-hw8m-g6jh-xvgf
+
+        Reporter reference: opensips-F-020
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for the report, analysis, reproducer, validation, and coordinated disclosure.
+
+        (cherry picked from commit 40dfb8da28ce0a3fc061ef8396e06cddca2d9501)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [6950c6fb73] :
+
+        proto_hep: retain context across asynchronous requests
+
+        Fixes GHSA-42g7-4rgf-g65m
+
+        Reporter reference: opensips-F-019
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude from Anthropic for the report, analysis, reproducer, validation, and coordinated disclosure.
+
+        (cherry picked from commit 137214b99b37b4459c42d91a326d3ca71f081b5a)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [5ed87c3596] :
+
+        registrar: bound temporary-GRUU decoding length
+
+        Fixes GHSA-mrc9-6qr4-v5x5
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics and Claude (Anthropic) for reporting this issue.
+
+        (cherry picked from commit 84faa74f4f3491042fa85fc04b1657083b6d13b0)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [01ff16187f] :
+
+        pua_reginfo: avoid an invalid reg library dependency
+
+        Fixes GHSA-qqx8-95fj-c526
+
+        Reporter reference: opensips-F-039
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics for the report and validation.
+
+        (cherry picked from commit e84f39fc6a210c38f06aefdc01ca231e4be38b70)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [0634f0dae0] :
+
+        pua_reginfo: release usrloc locks for parsed AoRs
+
+        Fixes GHSA-qqx8-95fj-c526
+
+        Reporter reference: opensips-F-039
+
+        Thanks to Stephan Lipp (@sphl) from Ada Logics for the report and validation.
+
+        (cherry picked from commit 3b0427857b233106198e696eb65d62674df5e29f)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [b0c24304c7] :
+
+        pua_reginfo: reject missing XML attributes
+
+        Ignore missing Call-ID/id and unknown-param name attributes while parsing reginfo+xml notifications instead of passing NULL to strlen().
+
+        Fixes GHSA-4vcc-xg8m-8c84
+
+        Reporter reference: opensips-F-038
+
+        Thanks Stephan Lipp (@sphl) from Ada Logics for reporting, analyzing, reproducing, and validating this issue.
+
+        (cherry picked from commit 6129376cff2b700909283c49bf2fe7834f969eae)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [2d3d5db066] :
+
+        sip_i: validate CSeq before reply type deduction
+
+        Reject automatic ISUP reply type deduction when a 200 response has no parsed CSeq header.
+
+        Fixes GHSA-xxq4-cq9v-g64
+
+        Reporter reference: opensips-F-034
+
+        Thanks Stephan Lipp (@sphl) from Ada Logics for reporting, analyzing, reproducing, and validating this issue.
+
+        (cherry picked from commit b9ed51055218454f5b32fcd71c21cca303292e58)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [7e371e6382] :
+
+        sip_i: reject P-Asserted-Identity without user
+
+        Ignore PAI URIs without a user part when building default IAM data instead of dereferencing a NULL pointer.
+
+        Fixes GHSA-79jp-5fj8-gv44
+
+        Reporter reference: opensips-F-016
+
+        Thanks Stephan Lipp (@sphl) from Ada Logics for reporting, analyzing, reproducing, and validating this issue.
+
+        (cherry picked from commit 21025b41b218671733094d024aba7deeaef7882e)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [0b859c9732] :
+
+        sip_i: bound ISUP parameter assignments
+
+        Reject oversized script assignments before writing fixed-size ISUP fields and validate whole-parameter hex lengths.
+
+        Fixes GHSA-cv9w-ff58-q74r
+
+        Thanks Stephan Lipp (@sphl) from Ada Logics for reporting, analyzing, reproducing, and validating this issue.
+
+        (cherry picked from commit d1905eaa66cf3f5da25bec66922f7731a31af67d)
+
+
+2026-11-09  Razvan Crainea  <razvan@opensips.org>
+        * [8521bb0b42] :
+
+        registrar: validate temporary-GRUU separators
+
+        Fixes GHSA-f79q-j6x5-cfqv
+
+        (cherry picked from commit 2da697e25d3a4155f76e98e35aa47d43d04d398c)
+
+
+2026-11-06  Dragos Oancea  <dragos.oancea.3.141592@gmail.com>
+        * [4397fc0901] :
+
+        presence_callinfo: reject line-seize on an appearance already in a call
+
+        A new line-seize could overwrite the state of an appearance already in a
+        call when no live seizure remained. In 3.6, starting an outbound call
+        clears the seizure, allowing a competing SUBSCRIBE to replace the active
+        appearance state with "seized".
+
+        Look up the current state of the index without creating it and reply 480
+        if it is progressing, alerting or active, preserving the call state.
+
+        Adapt the backport to 3.6: use LM_DBG, return zero for an unknown index,
+        and omit the HELD state, which this branch does not implement.
+
+        Fixes #4193
+
+        (cherry picked from commit 61faa5d141200748ddda9cdafcd90a7c9ec2143c)
+        (cherry picked from commit 61758ceeef0d79c91da5d4ff3bb0576694fc1dc5)
+
+
+2026-11-06  Liviu Chircu  <liviu@opensips.org>
+        * [2cd957a4e7] :
+
+        usrloc: Fix pinging in CacheDB clustering mode
+
+        Adjust the original fix (see below), which was likely meant to address
+        some 32-bit ARM arch (?) compiler warnings, but fell short.
+
+        Fixes: 52f21088b (usrloc: Fix a data packing bug)
+
+        Credits for this disclosure of this issue with full reproducer:
+          * Ada Logics team (Stephan Lipp, David Korczynski, Adam Korczynski)
+          * Claude (Anthropic)
+
+        (cherry picked from commit 534cd4f943ed4d137e0d468e3211fe6e394e0899)
+
+
+2026-11-06  Liviu Chircu  <liviu@opensips.org>
+        * [5870ea0ed6] :
+
+        nathelper: Fix possible UAF on ping timer routine
+
+        Avoid calling .delete_ucontact_from_coords(_d, ct_coords, 0) with a
+        @ct_coords that could be previously freed.
+
+        (cherry picked from commit 08c4c6ce8b8a79e0772aed4a83ca9eaf295e3fa2)
+
+
+2026-11-06  Liviu Chircu  <liviu@opensips.org>
+        * [b27548dae8] :
+
+        nathelper: Use cell-owned coordinates when reusing a ping cell
+
+        A cachedb scan allocates fresh coordinates for each contact.  When an
+        existing ping cell is reused, release the duplicate and encode the
+        cell-owned coordinates in the Via branch.
+
+        Previously, the branch carried the duplicate's address after it was
+        freed, allowing reply matching to dereference freed SHM.
+
+        Fixes: b7934ad82b ("nathelper/usrloc: Fix shm memleak")
+        (cherry picked from commit 2a69ee9a6e45d43c45f23d39b1535b261b9f86c1)
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [d3e8545e26] :
+
+        ci: unlock module tests on qemu
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [149358b9e9] :
+
+        ci: in unit tests workflow add a step that reports the failing module suites
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [fe96801e69] :
+
+        ci: make the unit tests workflow run the modules tests too
+
+        Add a "Run module tests" step driving `make -k test-modules`, so every
+        failing suite is reported instead of stopping at the first one.  Left out
+        under qemu emulation for now: unlike the core suite, a module suite parses a
+        config, opens a UDP socket and forks workers.
+
+        Collect module_tests.log next to unit_tests.log, and always run the
+        collection step so the logs survive a failing suite.
+
+
+2026-11-06  Razvan Crainea  <razvan@opensips.org>
+        * [9f41679e06] :
+
+        github: do not build images or docs on forks
+
+
+2026-11-06  Razvan Crainea  <razvan@opensips.org>
+        * [07f8cab03f] :
+
+        net: make UDP_RX_REUSEPORT_BUILD tunable and disable for qemu
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [d83775c7ea] :
+
+        ci: module_tests: limit udp_workers to 1 for qemu
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [28750bac35] :
+
+        build: install tzdata in CI
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [a34b5bafdd] :
+
+        test: add make targets for the per-module unit test suites
+
+        Makefile.test grows one test-<module> target per module that ships a
+        test/opensips.cfg, plus a test-modules target that runs them all.  The
+        config doubles as the marker for "this module has unit tests", so a module
+        excluded from the build drops out along with its suite.  The suites share
+        udp:localhost:5059, so they cannot run under -j.
+
+        main.c's -T handling now probes modules-contrib/ before falling back to
+        modules/, so a contrib module's suite is found too, and drain's suite gets
+        the matching mpath.
+
+
+2026-11-06  Stefan Darius  <darius.stefan@opensips.org>
+        * [1718cb6d79] :
+
+        time_rec: fix open-ended recurrences never matching on 32-bit
+
+
+2026-11-05  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [4ba0b6c202] :
+
+        [pua_usrloc] fix PIDF body leak when retrying a refresh as an insert
+
+        Assign the generated retry body to the local body pointer so the existing cleanup frees both the PIDF buffer and its wrapper on success or failure.
+
+        (cherry picked from commit 0ac11960c0f1338cfa1e4ccd2dc4f7f46b3257a0)
+
+
+2026-11-05  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [79ecf30d17] :
+
+        [presence] remove usage of prep statements in update_db_subs
+
+        It is wrong to reuse the same prepared statements all the time, as the function may operate on different connections with different tables like directly from presence module or via API from the RLS module
+
+        (cherry picked from commit 3cc5ca30fcf0f4ee34e09b827785dc110cae9a1a)
+
+
+2026-11-05  Bogdan-Andrei Iancu  <bogdan@opensips.org>
+        * [b3f6fb1c8f] :
+
+        [presence] fix using the corrent table for subscriptions
+
+        Do not force the usage of a certain table within the update_db_subs() function, as it is suposed to be used by the module or by other modules (via API) over different tables (for example RLS uses the function over the rls_watchers table.
+        The top functions using update_db_subs() are responsible for setting the right table and pass the connection to update_db_subs().
+
+        Reported by @robdyck
+        Closes #4324
+
+        (cherry picked from commit 6352d6eed43ecbe6638abade6513ab6e45382b27)
+
+
+2026-11-05  Dragos Oancea  <4988814+dragos-oancea@users.noreply.github.com>
+        * [ca5fa7f7b6] :
+
+        tls_wolfssl: fix async handshake timeout accounting and polling direction
+
+        Add testable async timeout and poll helpers
+        Add tests for the handshake timeout and polling fixes.
+
+        Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+        Claude-Session: https://claude.ai/code/session_01VcBU5HAjFM7MDwawnmEsmV
+        (cherry picked from commit c5d2b83bedb88404c16f30acfc66642934a56314)
+
+
+2026-11-05  Dragos Oancea  <dragos.oancea.3.141592@gmail.com>
+        * [71de684359] :
+
+        tls_openssl: fix async handshake timeout accounting and polling direction
+
+        openssl_tls_async_connect() had the same two problems fixed for
+        tls_wolfssl in #4416:
+
+        - the cumulative elapsed time was subtracted from the remaining timeout
+          on every retry, so a handshake needing several round trips could time
+          out well before the configured limit;
+        - it always polled for POLLIN|POLLOUT, so on a writable socket waiting
+          for SSL_ERROR_WANT_READ it woke up immediately and spun until the
+          peer answered (the select() path only ever waited for writability).
+
+        Compute the remaining time against the original deadline, and wait only
+        for the direction OpenSSL asks for, in both the poll() and select()
+        paths. Add testable helpers and a standalone regression test.
+
+        (cherry picked from commit 60fcf748c80ccc50ad275fae49a9807cd0fb60b7)
+
+
+2026-11-04  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [5c8e900a68] :
+
+        Merge pull request #4369 from Sahana2524/hep-unpack-v12-bounds
+
+        proto_hep: bound HEPv1/v2 header reads to the received packet
+
+        (cherry picked from commit b2fe62b2e0e12f6f53e86c4397814c7d7bf9b59e)
+
+
+2026-11-04  Razvan Crainea  <razvan@opensips.org>
+        * [6145d2e610] :
+
+        parser: accept const security agreement bodies
+
+        (cherry picked from commit 6abfdccca7426187e3f5d7d22fdae63d0f7b5301)
+
+
+2026-11-03  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [6b2476e363] :
+
+        Merge pull request #4392 from Lt-Flash/fix/ipc-send-rpc-all-empty-slots
+
+        ipc: skip empty process slots in ipc_send_rpc_all() and make busy_wait_for() wait by time
+        (cherry picked from commit d56931f73e28d87ae94c4cfa301b086295cb908a)
+
+
+2026-11-03  jarrodb  <jarrod@46labs.com>
+        * [90ceaf1602] :
+
+        statistics: expire stat series slots by bucket number, not slot index
+
+        (cherry picked from commit e7e0447508fdd69773029bb9f73f8eeec32ad141)
+
+
+2026-11-03  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [e0f66cc986] :
+
+        Merge pull request #4413 from jarrodb/fix/parse-to-multi-body-double-free
+
+        parser: clear the freed body list on a multi-body parse error
+        (cherry picked from commit c185cb01b9e27957157f12c858cabc945185d895)
+
+
+2026-11-03  Sahana Bogar  <sahana@digiscrypt.com>
+        * [eab5d7673f] :
+
+        parser: fix double free of sec-agree body ending in ','
+
+        (cherry picked from commit da11663e80c168cb6d70823af5add8d8d481d8f5)
+
+
+2026-11-03  Evgeniy Gostkov  <1623449+gostkov@users.noreply.github.com>
+        * [3b7a3891e9] :
+
+        [tm] fix crash on replicated CANCEL with hash index 0
+
+        When a CANCEL is auto-replicated over the tm cluster (cluster_auto_cancel),
+        the receiving node builds a minimal sip_msg with no parsed Call-ID/CSeq and
+        relies on the hash index sent by the originating node.
+
+        0 is a valid hash value (one in TM_TABLE_ENTRIES calls), but
+        t_lookupOriginalT() treats it as "not computed yet" and tries to compute it
+        from p_msg->callid / p_msg->cseq, which are NULL in this case, causing a
+        NULL pointer dereference:
+
+          #0 t_lookupOriginalT() at modules/tm/t_lookup.c:582
+          #1 tm_repl_cancel()    at modules/tm/cluster.c:140
+          #2 receive_tm_repl()   at modules/tm/cluster.c:241
+          #3 run_mod_packet_cb() at modules/clusterer/clusterer.c:1297
+
+        Only compute the hash when the needed headers are available.
+
+        (cherry picked from commit 4af6c35e7f4554bf6b3ce45c3c9ea401207668fe)
+
+
+2026-11-03  Dragos Oancea  <4988814+dragos-oancea@users.noreply.github.com>
+        * [8f1c614e0b] :
+
+        qos: fix pending SDP cleanup list corruption and use-after-free
+
+        (cherry picked from commit a6a4eabf81d673fdac9d3313dd90c4d1f616b46d)
+
+
+2026-11-03  Razvan Crainea  <razvan@opensips.org>
+        * [51127c5919] :
+
+        net/tls: do not arm WRITE reactor when handshake is pending
+
+
+2026-11-02  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [8428de1938] :
+
+        Merge pull request #4312 from gmaruzz/pua_usrloc_expire_shtag
+
+        pua_usrloc: cluster_id + cluster_sharing_tag to publish a contact's expiry once
+
+        (cherry picked from commit b2d5055101d1f34476f75c7577d2a116d54b405f)
+
+
+2026-11-02  Bogdan Andrei IANCU  <bogdan@opensips.org>
+        * [b7251237d8] :
+
+        Merge pull request #4389 from Sahana2524/privacy-value-bound
+
+        pass the remaining body length to parse_priv_value in parse_privacy
+
+        (cherry picked from commit 00c092ae1e5657e22d325dd9019f864a8e5ef999)
+
+
+2026-10-29  Razvan Crainea  <razvan@opensips.org>
+        * [905f57da45] :
+
+        tracer: fix default syslog log level and doc
+
+        (cherry picked from commit 0cd20ffb55fc924635da5f2d209b3fde020b1b7f)
+
+
+2026-10-28  sekhar.prabhala  <sekhar.prabhala@genesys.com>
+        * [56e17912a8] :
+
+        rest_client: guard fd selection against libcurl wakeup eventfd
+
+        curl_multi_fdset()'s read set can include libcurl's own wakeup eventfd
+        alongside the real transfer socket (observed on 8.21.0, not 8.17.0).
+        is_new_transfer() only checks fd numbers, not fd type, so it could
+        register the eventfd instead of the socket. Add a SO_TYPE check before
+        trusting a candidate fd.
+
+        Also zero wset/eset before curl_multi_fdset(), and improve the sanity
+        check on `connect_poll_interval` modparam.
+
+        (cherry picked from commit 54edbe6a54dc733749eb4231d1104b6546666e84)
+
+
 =========================== Release 3.6.10 ==============================
 
 2026-10-28  jarrodb  <jarrod@46labs.com>
