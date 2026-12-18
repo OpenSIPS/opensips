@@ -1218,7 +1218,18 @@ int _b2b_handle_reply(struct sip_msg *msg, b2bl_tuple_t *tuple,
 
 	if(!peer)
 	{
-		LM_DBG("No peer found\n");
+		if ((cur_route_ctx.flags & B2BL_RT_NO_TRANS) &&
+			method_value == METHOD_INVITE &&
+			statuscode >= 200 && statuscode < 300 && !entity->disconnected) {
+			/* an entity replicated while it rang, whose peer was not
+			 * (the call was not answered yet on the node that died): no
+			 * one is left to take this call */
+			LM_DBG("2xx for an entity without a peer, ending it\n");
+			ack_and_term_entity(tuple, entity, statuscode);
+			b2b_mark_todel(tuple);
+		} else {
+			LM_DBG("No peer found\n");
+		}
 		goto done;
 	}
 
@@ -1555,6 +1566,8 @@ int b2b_logic_notify_reply(int src, struct sip_msg* msg, str* key, str* body, st
 	cur_route_ctx.extra_headers = extra_headers;
 	cur_route_ctx.flags = (flags & B2B_NOTIFY_FL_TERMINATED) ?
 		B2BL_RT_ENTITY_TERM : 0;
+	if (flags & B2B_NOTIFY_FL_NO_TRANS)
+		cur_route_ctx.flags |= B2BL_RT_NO_TRANS;
 
 	if (!ref_script_route_check_and_update(tuple->reply_route)
 	|| tuple->scenario_id == B2B_TOP_HIDING_ID_PTR) {
