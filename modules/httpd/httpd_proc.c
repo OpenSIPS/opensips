@@ -54,7 +54,6 @@
 
 
 extern int port;
-extern str ip;
 extern str buffer;
 extern unsigned int hd_conn_timeout_s;
 extern int post_buf_size;
@@ -932,6 +931,7 @@ void httpd_proc(int rank)
 {
 	struct httpd_cb *cb = httpd_cb_list;
 	struct httpd_server *s = NULL, *o;
+	str ip;
 	int i, acc = 0;
 
 	for (i = 0; i < httpd_n_servers; i++) {
