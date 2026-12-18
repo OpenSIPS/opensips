@@ -38,7 +38,7 @@
 	4 x 80ms = 0.32 sec */
 #define FIFO_REPLY_RETRIES  4
 
-/* maximum size for the composed fifo reply name */
+/* maximum size of a fifo reply file name, without the reply dir */
 #define MAX_MI_FILENAME 128
 
 /* we are waiting for a while between fifo file checks */
