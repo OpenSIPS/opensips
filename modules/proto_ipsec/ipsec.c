@@ -165,7 +165,7 @@ static void ipsec_allocate_spi(struct ipsec_spi *spi)
 static struct ipsec_spi *ipsec_alloc_known_spi(unsigned int uspi)
 {
 	struct ipsec_spi *spi;
-	if (uspi < ipsec_min_spi || uspi > ipsec_max_spi + 1) {
+	if (uspi < ipsec_min_spi || uspi > ipsec_max_spi) {
 		LM_ERR("SPI %u out of range [%u, %u]\n", uspi, ipsec_min_spi, ipsec_max_spi);
 		return NULL;
 	}
