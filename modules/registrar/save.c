@@ -916,8 +916,10 @@ done:
  * @return:      1 on success, negative on failure
  */
 int _remove(struct sip_msg *msg, void *udomain, str *aor_uri, str *match_ct,
-            str *match_next_hop, str *match_sin, int* bflag)
+            str *match_next_hop, str *match_sin, void *bflag_mask)
 {
+	/* bflag_fixup() stores the flag mask itself in the param, not a pointer */
+	unsigned int bflag = (unsigned int)(unsigned long)bflag_mask;
 	struct hostent delete_nh_he, *he;
 	urecord_t *record;
 	ucontact_t *contact, *it;
@@ -940,7 +942,7 @@ int _remove(struct sip_msg *msg, void *udomain, str *aor_uri, str *match_ct,
 	}
 
 	/* without any additional filtering, delete the whole urecord entry */
-	if (!match_ct && !match_next_hop && !match_sin && (!bflag ||!*bflag)) {
+	if (!match_ct && !match_next_hop && !match_sin && !bflag) {
 		if (ul.delete_urecord((udomain_t *)udomain, &aor_user, record, 0) != 0) {
 			LM_ERR("failed to delete urecord for aor '%.*s'\n",
 			        aor_user.len, aor_user.s);
@@ -1019,8 +1021,8 @@ int _remove(struct sip_msg *msg, void *udomain, str *aor_uri, str *match_ct,
 				continue;
 		}
 
-		if (bflag && *bflag) {
-			if ((contact->cflags & *(bflag)) == 0)
+		if (bflag) {
+			if ((contact->cflags & bflag) == 0)
 				continue;
 		}
 
