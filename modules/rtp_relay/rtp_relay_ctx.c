@@ -1350,17 +1350,17 @@ static int rtp_relay_delete(struct rtp_relay_session *info,
 		info->to_tag = &ctx->to_tag;
 
 	LM_DBG("callid=[%.*s] ftag=[%.*s] ttag=[%.*s] "
-			"ctx-flags=[%.*s] delete-flags=[%.*s]\n",
+			"ctx-delete=[%.*s] delete-flags=[%.*s]\n",
 			RTP_RELAY_S(info->callid),
 			RTP_RELAY_S(info->from_tag),
 			RTP_RELAY_S(info->to_tag),
-			(ctx && ctx->flags.s?ctx->flags.len:0),
-			(ctx && ctx->flags.s?ctx->flags.s:NULL),
+			(ctx && ctx->delete.s?ctx->delete.len:0),
+			(ctx && ctx->delete.s?ctx->delete.s:NULL),
 			RTP_RELAY_FLAGS_S(leg, RTP_RELAY_FLAGS_DELETE));
 	if (info->branch == RTP_RELAY_ALL_BRANCHES)
 		info->flags |= RTP_RELAY_SESS_DELETE_ALL_BRANCHES;
 	ret = sess->relay->funcs.delete(info, &sess->server,
-			(ctx && ctx->delete.s?&ctx->flags:NULL),
+			(ctx && ctx->delete.s?&ctx->delete:NULL),
 			RTP_RELAY_FLAGS(leg, RTP_RELAY_FLAGS_DELETE));
 	if (ret < 0)
 		return -1;
