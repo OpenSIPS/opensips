@@ -5376,6 +5376,7 @@ static int rtpengine_api_offer(struct rtp_relay_session *sess,
 		str *global_flags, str *flags, str *extra_flags)
 {
 	struct rtpe_set* rset;
+	struct sip_msg *msg;
 	str *newflags, *node;
 	pv_value_t val;
 	int ret;
@@ -5400,17 +5401,21 @@ static int rtpengine_api_offer(struct rtp_relay_session *sess,
 			global_flags, flags, extra_flags);
 	if (!newflags)
 		return -1;
-	ret = rtpengine_offer_answer_body(sess->msg, newflags, node,
+	/* an offer from a reply generated locally (e.g. by B2B) has no message */
+	msg = (sess->msg?sess->msg:get_dummy_sip_msg());
+	ret = rtpengine_offer_answer_body(msg, newflags, node,
 			&media_pvar, sess->body, body, rset, OP_OFFER);
 	pkg_free(newflags->s);
 	if (ret >= 0) {
-		if (pv_get_spec_value(sess->msg, &media_pvar, &val) >= 0)
+		if (pv_get_spec_value(msg, &media_pvar, &val) >= 0)
 			fill_rtpengine_node(server, &val.rs);
 		else
 			LM_ERR("could not retrieve the value of the used rtpengine!\n");
-		if (pv_set_value(sess->msg, &media_pvar, EQ_T, NULL) < 0)
+		if (pv_set_value(msg, &media_pvar, EQ_T, NULL) < 0)
 			LM_ERR("could not reset the used rtpengine variable!\n");
 	}
+	if (is_dummy_sip_msg(msg) == 0)
+		release_dummy_sip_msg(msg);
 	return ret;
 }
 
