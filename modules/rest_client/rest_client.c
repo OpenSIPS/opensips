@@ -91,7 +91,7 @@ static int fixup_max_redirects(void **param);
  */
 static int w_rest_get(struct sip_msg *msg, str *url, pv_spec_t *body_pv,
                       pv_spec_t *ctype_pv, pv_spec_t *code_pv,
-                      int *max_redirects);
+                      int *max_redirects, pv_spec_t *source_pv, int *cache_ttl);
 static int w_rest_post(struct sip_msg *msg, str *url, str *body, str *_ctype,
 					pv_spec_t *body_pv, pv_spec_t *ctype_pv, pv_spec_t *code_pv,
 					int *max_redirects);
@@ -101,7 +101,7 @@ static int w_rest_put(struct sip_msg *msg, str *url, str *body, str *_ctype,
 
 static int w_async_rest_get(struct sip_msg *msg, async_ctx *ctx, str *url,
 				pv_spec_t *body_pv, pv_spec_t *ctype_pv, pv_spec_t *code_pv,
-				int *max_redirects);
+				int *max_redirects, pv_spec_t *source_pv, int *cache_ttl);
 static int w_async_rest_post(struct sip_msg *msg, async_ctx *ctx,
 			str *url, str *body, str *_ctype, pv_spec_t *body_pv,
 			pv_spec_t *ctype_pv, pv_spec_t *code_pv, int *max_redirects);
@@ -113,6 +113,14 @@ static int w_rest_append_hf(struct sip_msg *msg, str *hfv);
 static int w_rest_init_client_tls(struct sip_msg *msg, str *tls_client_dom);
 int validate_curl_http_version(const int *http_version);
 
+static const stat_export_t mod_stats[] = {
+	{"rest_cache_hits",    0, &rest_cache_hits    },
+	{"rest_cache_misses",  0, &rest_cache_misses  },
+	{"rest_cache_stores",  0, &rest_cache_stores  },
+	{"rest_cache_skipped", 0, &rest_cache_skipped },
+	{0, 0, 0}
+};
+
 /* module dependencies */
 static const dep_export_t deps = {
 	{ /* OpenSIPS module dependencies */
@@ -120,6 +128,7 @@ static const dep_export_t deps = {
 		{ MOD_TYPE_NULL, NULL, 0 }
 	},
 	{ /* modparam dependencies */
+		{ "cachedb_url", get_deps_cachedb_url },
 		{ NULL, NULL}
 	}
 };
@@ -130,7 +139,9 @@ static const acmd_export_t acmds[] = {
 		{CMD_PARAM_VAR,0,0},
 		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
 		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
-		{CMD_PARAM_INT|CMD_PARAM_OPT,fixup_max_redirects,0}, {0,0,0}}},
+		{CMD_PARAM_INT|CMD_PARAM_OPT,fixup_max_redirects,0},
+		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
+		{CMD_PARAM_INT|CMD_PARAM_OPT,0,0}, {0,0,0}}},
 	{"rest_post",(acmd_function)w_async_rest_post, {
 		{CMD_PARAM_STR,0,0},
 		{CMD_PARAM_STR,0,0},
@@ -160,7 +171,9 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_VAR,0,0},
 		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
 		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
-		{CMD_PARAM_INT|CMD_PARAM_OPT,fixup_max_redirects,0}, {0,0,0}},
+		{CMD_PARAM_INT|CMD_PARAM_OPT,fixup_max_redirects,0},
+		{CMD_PARAM_VAR|CMD_PARAM_OPT,0,0},
+		{CMD_PARAM_INT|CMD_PARAM_OPT,0,0}, {0,0,0}},
 		ALL_ROUTES},
 	{"rest_post",(cmd_function)w_rest_post, {
 		{CMD_PARAM_STR,0,0},
@@ -217,6 +230,10 @@ static const param_export_t params[] = {
 	{ "enable_expect_100",	INT_PARAM, &enable_expect_100	},
 	{ "no_concurrent_connects",	INT_PARAM, &no_concurrent_connects	},
 	{ "curl_conn_lifetime",	INT_PARAM, &curl_conn_lifetime	},
+	{ "cachedb_url",		STR_PARAM, &rest_cache_url		},
+	{ "cache_ttl",			INT_PARAM, &rest_cache_ttl		},
+	{ "cache_max_ttl",		INT_PARAM, &rest_cache_max_ttl	},
+	{ "cache_max_body",		INT_PARAM, &rest_cache_max_body	},
 	{ 0, 0, 0 }
 };
 
@@ -234,7 +251,7 @@ struct module_exports exports = {
 	cmds,             /* Exported functions */
 	acmds,            /* Exported async functions */
 	params,           /* Exported parameters */
-	NULL,             /* exported statistics */
+	mod_stats,        /* exported statistics */
 	NULL,             /* exported MI functions */
 	NULL,             /* exported pseudo-variables */
 	trans,	          /* exported transformations */
@@ -288,6 +305,11 @@ static int mod_init(void)
 		return -1;
 	}
 
+	if (rest_cache_init(max_transfer_size) != 0) {
+		LM_ERR("failed to init the response cache\n");
+		return -1;
+	}
+
 	LM_INFO("Module initialized!\n");
 
 	return 0;
@@ -317,12 +339,13 @@ static int child_init(int rank)
 		return -1;
 	}
 
-	return 0;
+	return rest_cache_connect();
 }
 
 
 static void mod_destroy(void)
 {
+	rest_cache_destroy();
 	curl_global_cleanup();
 }
 
@@ -538,13 +561,32 @@ error:
 /**************************** Module functions *******************************/
 
 
+/* the cache lifetime rest_get() was given for this call, if any */
+static int get_call_ttl(int *cache_ttl, int *ttl)
+{
+	*ttl = cache_ttl ? *cache_ttl : REST_CACHE_TTL_UNSET;
+	if (cache_ttl && *ttl < 0) {
+		LM_ERR("bad cache lifetime %d\n", *ttl);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int w_rest_get(struct sip_msg *msg, str *url, pv_spec_t *body_pv,
                       pv_spec_t *ctype_pv, pv_spec_t *code_pv,
-                      int *max_redirects)
+                      int *max_redirects, pv_spec_t *source_pv, int *cache_ttl)
 {
+	struct rest_cache_ctx cache;
 	str url_nt;
-	int lrc = RCL_OK, rc;
+	int lrc = RCL_OK, rc, ttl, redirects = max_redirects ? *max_redirects : 0;
 	char *host;
+
+	if (get_call_ttl(cache_ttl, &ttl) < 0)
+		return RCL_INTERNAL_ERR;
+	if (rest_cache_try(msg, url, redirects, ttl, &cache, body_pv, ctype_pv,
+	                   code_pv, source_pv))
+		return RCL_OK;
 
 	if (pkg_nt_str_dup(&url_nt, url) < 0) {
 		LM_ERR("No more pkg memory\n");
@@ -555,7 +597,8 @@ static int w_rest_get(struct sip_msg *msg, str *url, pv_spec_t *body_pv,
 		return lrc;
 
 	rc = rest_sync_transfer(REST_CLIENT_GET, msg, url_nt.s, NULL, NULL,
-	                          body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0);
+	                          body_pv, ctype_pv, code_pv, redirects, &cache,
+	                          source_pv);
 
 	if (lrc == RCL_OK_LOCKED)
 		rcl_release_url(host, rc == RCL_OK);
@@ -585,7 +628,8 @@ static int w_rest_post(struct sip_msg *msg, str *url, str *body, str *_ctype,
 		ctype = *_ctype;
 
 	rc = rest_sync_transfer(REST_CLIENT_POST, msg, url_nt.s, body, &ctype,
-	                          body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0);
+	                          body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0,
+	                          NULL, NULL);
 
 	if (lrc == RCL_OK_LOCKED)
 		rcl_release_url(host, rc == RCL_OK);
@@ -615,7 +659,8 @@ static int w_rest_put(struct sip_msg *msg, str *url, str *body, str *_ctype,
 		ctype = *_ctype;
 
 	rc = rest_sync_transfer(REST_CLIENT_PUT, msg, url_nt.s, body, &ctype,
-	                          body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0);
+	                          body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0,
+	                          NULL, NULL);
 
 	if (lrc == RCL_OK_LOCKED)
 		rcl_release_url(host, rc == RCL_OK);
@@ -627,7 +672,8 @@ static int w_rest_put(struct sip_msg *msg, str *url, str *body, str *_ctype,
 int async_rest_method(enum rest_client_method method, struct sip_msg *msg,
                       char *url, str *body, str *ctype, async_ctx *ctx,
                       pv_spec_p body_pv, pv_spec_p ctype_pv, pv_spec_p code_pv,
-                      int max_redirects)
+                      int max_redirects, struct rest_cache_ctx *cache,
+                      pv_spec_p source_pv)
 {
 	rest_async_param *param;
 	pv_value_t val;
@@ -641,6 +687,9 @@ int async_rest_method(enum rest_client_method method, struct sip_msg *msg,
 		return RCL_INTERNAL_ERR;
 	}
 	memset(param, '\0', sizeof *param);
+	if (cache)
+		param->cache = *cache;
+	param->source_pv = source_pv;
 
 	if (no_concurrent_connects && (lrc=rcl_acquire_url(url, &host)) < RCL_OK)
 		return lrc;
@@ -649,7 +698,8 @@ int async_rest_method(enum rest_client_method method, struct sip_msg *msg,
 			ctx->timeout_s : curl_timeout;
 
 	rc = start_async_http_req(msg, method, url, body, ctype,
-			param, &param->body, ctype_pv ? &param->ctype : NULL, &read_fd,
+			param, &param->body,
+			ctype_pv || param->cache.on ? &param->ctype : NULL, &read_fd,
 			max_redirects);
 
 	/* error occurred; no transfer done */
@@ -669,10 +719,11 @@ int async_rest_method(enum rest_client_method method, struct sip_msg *msg,
 
 	/* no need for async - transfer already completed! */
 	} else if (read_fd == ASYNC_SYNC) {
-		if (code_pv) {
-			curl_easy_getinfo(param->handle, CURLINFO_RESPONSE_CODE, &http_rc);
-			LM_DBG("HTTP response code: %ld\n", http_rc);
+		http_rc = 0;
+		curl_easy_getinfo(param->handle, CURLINFO_RESPONSE_CODE, &http_rc);
+		LM_DBG("HTTP response code: %ld\n", http_rc);
 
+		if (code_pv) {
 			val.flags = PV_VAL_INT|PV_TYPE_INT;
 			val.ri = (int)http_rc;
 			if (pv_set_value(msg, (pv_spec_p)code_pv, 0, &val) != 0) {
@@ -699,8 +750,11 @@ int async_rest_method(enum rest_client_method method, struct sip_msg *msg,
 			}
 		}
 
+		rest_cache_done(msg, &param->cache, rc == RCL_OK, http_rc,
+			&param->body, &param->ctype, source_pv);
+
 		pkg_free(param->body.s);
-		if (ctype_pv && param->ctype.s)
+		if (param->ctype.s)
 			pkg_free(param->ctype.s);
 		curl_easy_cleanup(param->handle);
 		pkg_free(param);
@@ -735,10 +789,19 @@ done:
 
 static int w_async_rest_get(struct sip_msg *msg, async_ctx *ctx, str *url,
 				pv_spec_t *body_pv, pv_spec_t *ctype_pv, pv_spec_t *code_pv,
-				int *max_redirects)
+				int *max_redirects, pv_spec_t *source_pv, int *cache_ttl)
 {
+	struct rest_cache_ctx cache;
 	str url_nt;
-	int rc;
+	int rc, ttl, redirects = max_redirects ? *max_redirects : 0;
+
+	if (get_call_ttl(cache_ttl, &ttl) < 0)
+		return RCL_INTERNAL_ERR;
+	if (rest_cache_try(msg, url, redirects, ttl, &cache, body_pv, ctype_pv,
+	                   code_pv, source_pv)) {
+		async_status = ASYNC_SYNC;
+		return RCL_OK;
+	}
 
 	if (pkg_nt_str_dup(&url_nt, url) < 0) {
 		LM_ERR("No more pkg memory\n");
@@ -749,7 +812,7 @@ static int w_async_rest_get(struct sip_msg *msg, async_ctx *ctx, str *url,
 			body_pv, ctype_pv, code_pv);
 
 	rc = async_rest_method(REST_CLIENT_GET, msg, url_nt.s, NULL, NULL, ctx,
-				body_pv, ctype_pv, code_pv, max_redirects ? *max_redirects : 0);
+				body_pv, ctype_pv, code_pv, redirects, &cache, source_pv);
 
 	pkg_free(url_nt.s);
 	return rc;
@@ -776,7 +839,7 @@ static int w_async_rest_post(struct sip_msg *msg, async_ctx *ctx,
 
 	rc = async_rest_method(REST_CLIENT_POST, msg, url_nt.s, body, &ctype, ctx,
 							body_pv, ctype_pv, code_pv,
-							max_redirects ? *max_redirects : 0);
+							max_redirects ? *max_redirects : 0, NULL, NULL);
 
 	pkg_free(url_nt.s);
 	return rc;
@@ -803,7 +866,7 @@ static int w_async_rest_put(struct sip_msg *msg, async_ctx *ctx,
 
 	rc = async_rest_method(REST_CLIENT_PUT, msg, url_nt.s, body, &ctype, ctx,
 						body_pv, ctype_pv, code_pv,
-						max_redirects ? *max_redirects : 0);
+						max_redirects ? *max_redirects : 0, NULL, NULL);
 
 	pkg_free(url_nt.s);
 	return rc;

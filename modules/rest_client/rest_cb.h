@@ -28,6 +28,7 @@
 #include "rest_client.h"
 
 #include "../../str.h"
+#include "rest_cache.h"
 #include "../../mem/mem.h"
 #include "../../error.h"
 #include "../../dprint.h"
@@ -40,6 +41,12 @@
 #define MAX_HEADER_FIELD_LEN	 1024 /* arbitrary */
 
 size_t write_func(char *ptr, size_t size, size_t nmemb, void *userdata);
+/* what header_func() fills in; either may be NULL */
+struct rest_hdr_sink {
+	str *ctype;
+	struct rest_cache_hdrs *cache;
+};
+
 size_t header_func(char *ptr, size_t size, size_t nmemb, void *userdata);
 
 #endif /* _REST_CB_H_ */

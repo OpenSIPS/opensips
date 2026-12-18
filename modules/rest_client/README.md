@@ -23,6 +23,39 @@ asynchronous HTTP requests.  These connections are not shared among OpenSIPS
 workers — each worker maintains its own set of connections.
 
 
+### Response Caching
+
+
+With [cachedb_url](#cachedb_url-string) set, the responses to
+**rest_get()** are kept in a cachedb backend, and a repeated query is
+answered from it with no HTTP request. Only GET is cached. Without the
+parameter nothing changes.
+
+
+How long a response is kept is the origin's word: *Cache-Control*
+(*s-maxage*, else *max-age*, less *Age*), else *Expires*. A response marked
+*no-store*, *no-cache* or *private*, or one which sets a cookie, is not
+stored. Neither is one with *Vary: \**, one whose transfer did not complete, nor one
+with a status other than 200, 203, 204, 300, 301, 308, 404, 405, 410, 414
+or 501. When the origin gives no lifetime, the response is kept for
+[cache_ttl](#cache_ttl-integer) seconds, if that is set. A lifetime given to
+**rest_get()** itself goes before the headers of the origin.
+
+
+An entry is found by the URL, the headers added with **rest_append_hf()**
+for the request, in the order they were added, the TLS client domain and
+whether redirects are followed. So one URL asked with two *Authorization*
+headers gives two entries. The keys in the backend are *rc1:* followed by
+32 hex digits.
+
+
+The backend decides who shares the cache: *cachedb_local* keeps it within
+one OpenSIPS instance, a *cachedb_redis* server used by several instances is
+shared by them. The lookup and the store are blocking calls to the backend,
+made by the SIP worker, for the asynchronous **rest_get()** too. After a
+failed call the cache is left out for 10 seconds.
+
+
 ### Dependencies
 
 
@@ -32,7 +65,7 @@ workers — each worker maintains its own set of connections.
 The following modules must be loaded before this module:
 
 
-- *No dependencies on other OpenSIPS modules.*.
+- *a cachedb module*, if [cachedb_url](#cachedb_url-string) is set.
 
 
 #### External Libraries or Applications
@@ -301,10 +334,84 @@ modparam("rest_client", "curl_conn_lifetime", 1800)
 ```
 
 
+#### cachedb_url (string)
+
+
+The cachedb backend which holds the cached responses (see
+[Response Caching](#response-caching)). Setting it turns the cache on. The
+backend needs *get* and *set*. With one which does not expire its keys, no
+response is served past its lifetime, but the space is never freed.
+
+
+*Default value is NULL (no cache).*
+
+
+```opensips title="Setting the cachedb_url parameter"
+...
+loadmodule "cachedb_local.so"
+modparam("rest_client", "cachedb_url", "local://")
+...
+```
+
+
+#### cache_ttl (integer)
+
+
+The lifetime, in seconds, of a cached response for which the origin gave no
+lifetime. With **0** such a response is not cached. It never stands in for a
+lifetime the origin did give, also not for one which is over.
+
+
+*Default value is *0*.*
+
+
+```opensips title="Setting the cache_ttl parameter"
+...
+modparam("rest_client", "cache_ttl", 60)
+...
+```
+
+
+#### cache_max_ttl (integer)
+
+
+The longest lifetime, in seconds, taken from the origin: a longer one is cut
+down to it. **0** means no limit. The lifetime given to **rest_get()** is
+not limited.
+
+
+*Default value is *86400*.*
+
+
+```opensips title="Setting the cache_max_ttl parameter"
+...
+modparam("rest_client", "cache_max_ttl", 3600)
+...
+```
+
+
+#### cache_max_body (integer)
+
+
+The largest response body, in bytes, which is cached. A larger one is
+returned to the script, but not stored. It may not exceed
+[max_transfer_size](#max_transfer_size-integer).
+
+
+*Default value is *65536*.*
+
+
+```opensips title="Setting the cache_max_body parameter"
+...
+modparam("rest_client", "cache_max_body", 262144)
+...
+```
+
+
 ### Exported Functions
 
 
-#### rest_get(url, body_pv, [ctype_pv], [retcode_pv], [max_redirects])
+#### rest_get(url, body_pv, [ctype_pv], [retcode_pv], [max_redirects], [source_pv], [cache_ttl])
 
 
 Perform a blocking HTTP GET on the given *url* and
@@ -328,6 +435,17 @@ to follow. A missing or **0** value preserves the previous behavior and does not
 follow redirects. Values from **1** to **30** enable redirects up to the requested
 limit. Only `http` and `https` redirect targets are accepted; values outside the
 **0** to **30** range are invalid.
+- *source_pv* (var, optional) - output variable which tells where the
+response came from, with the [response cache](#response-caching) on:
+**hit** (the cache), **miss** (the origin), **bypass** (the cache took no
+part in the call) or **miss:reason** (the origin, and the response was not
+stored). The reasons are *status*, *vary*, *set-cookie*, *no-store*,
+*no-cache*, *private*, *expired* (the lifetime the origin gave is over, or
+cannot be read), *silent* (no lifetime from the origin, and no
+[cache_ttl](#cache_ttl-integer)), *oversize* and *incomplete*.
+- *cache_ttl* (integer, optional) - the lifetime, in seconds, of this
+response in the cache, whatever the origin says. **0** leaves the cache out
+of this call.
 
 When redirects are enabled, libcurl applies its normal HTTP redirect method
 semantics. In particular, POST requests may be converted to GET after some
@@ -378,6 +496,19 @@ if ($var(rcode) != 200) {
 	send_reply(403, "Forbidden");
 	exit;
 }
+...
+```
+
+
+```opensips title="rest_get usage with the response cache"
+...
+# a rate table: kept for five minutes, whatever the origin says
+rest_get("https://rates.example.org/?prefix=$rU", $var(rate), , $var(rcode),
+         , $var(src), 300);
+xlog("the rate of $rU came from: $var(src)\n");
+
+# a fraud check is never answered from the cache
+rest_get("https://fraud.example.org/?num=$fU", $var(score), , , , , 0);
 ...
 ```
 
@@ -615,14 +746,17 @@ if (!rest_get("https://example.com"))
 ### Exported Asynchronous Functions
 
 
-#### rest_get(url, body_pv, [ctype_pv], [retcode_pv], [max_redirects])
+#### rest_get(url, body_pv, [ctype_pv], [retcode_pv], [max_redirects], [source_pv], [cache_ttl])
 
 
 Perform an asynchronous HTTP GET.  This function behaves exactly the same as
 **rest_get()**
 (in terms of input, output and processing),
 but in a non-blocking manner.  Script execution is suspended until the
-entire content of the HTTP response is available. The optional *max_redirects* argument has the same behavior in asynchronous mode.
+entire content of the HTTP response is available. The optional *max_redirects*,
+*source_pv* and *cache_ttl* arguments have the same behavior in asynchronous mode.
+A response found in the cache completes the call at once, and the resume
+route runs as usual.
 
 
 ```opensips title="async rest_get usage"
@@ -719,6 +853,34 @@ route [resume] {
 	...
 }
 ```
+
+
+### Exported Statistics
+
+
+#### rest_cache_hits
+
+
+Number of GET requests answered from the response cache.
+
+
+#### rest_cache_misses
+
+
+Number of GET requests looked up in the response cache and not found there.
+
+
+#### rest_cache_stores
+
+
+Number of responses written to the response cache.
+
+
+#### rest_cache_skipped
+
+
+Number of responses fetched from the origin and not stored; the *source_pv*
+of **rest_get()** tells why for each of them.
 
 
 ### Exported script transformations

@@ -30,6 +30,8 @@
 #include "../../error.h"
 #include "../../mem/mem.h"
 
+#include "rest_cb.h"
+
 /* maximum size for the first line */
 #define FLINE_MAX 512
 #define BODY_MAX 1024
@@ -122,13 +124,25 @@ typedef struct rest_async_param_ {
 	pv_spec_p body_pv;
 	pv_spec_p ctype_pv;
 	pv_spec_p code_pv;
+	pv_spec_p source_pv;
+
+	struct rest_hdr_sink hdr_sink;
+	struct rest_cache_ctx cache;
 } rest_async_param;
 
 int init_sync_handle(void);
 int rcl_init_internals(void);
 int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
                        char *url, str *body, str *ctype, pv_spec_p body_pv,
-                       pv_spec_p ctype_pv, pv_spec_p code_pv, int max_redirects);
+                       pv_spec_p ctype_pv, pv_spec_p code_pv, int max_redirects,
+                       struct rest_cache_ctx *cache, pv_spec_p source_pv);
+int rest_cache_try(struct sip_msg *msg, const str *url, int max_redirects,
+                   int call_ttl, struct rest_cache_ctx *cache,
+                   pv_spec_p body_pv, pv_spec_p ctype_pv, pv_spec_p code_pv,
+                   pv_spec_p source_pv);
+void rest_cache_done(struct sip_msg *msg, struct rest_cache_ctx *cache,
+                     int complete, long http_rc, const str *body,
+                     const str *ctype, pv_spec_p source_pv);
 int rcl_acquire_url(const char *url, char **url_host);
 void rcl_release_url(char *url_host, int update_conn_ts);
 

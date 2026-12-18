@@ -708,6 +708,82 @@ static inline char rest_easy_perform(
 	}
 }
 
+static void rest_cache_source(struct sip_msg *msg, pv_spec_p source_pv,
+                              const struct rest_cache_ctx *cache)
+{
+	pv_value_t val;
+
+	if (!source_pv)
+		return;
+
+	val.flags = PV_VAL_STR;
+	val.rs = *cache->src;
+	if (pv_set_value(msg, source_pv, 0, &val) != 0)
+		LM_ERR("failed to set the source pv\n");
+}
+
+/* answers a GET from the response cache: 1 if the output pvars were set from
+ * it; on a miss @cache is ready for the store which follows the transfer */
+int rest_cache_try(struct sip_msg *msg, const str *url, int max_redirects,
+                   int call_ttl, struct rest_cache_ctx *cache,
+                   pv_spec_p body_pv, pv_spec_p ctype_pv, pv_spec_p code_pv,
+                   pv_spec_p source_pv)
+{
+	str val, body, ctype;
+	pv_value_t pv_val;
+	int code;
+
+	if (!rest_cache_begin(cache, call_ttl))
+		return 0;
+
+	rest_cache_key(cache, url, header_list, tls_dom ? &tls_dom->name : NULL,
+		max_redirects);
+	if (!rest_cache_get(cache, &val, &body, &ctype, &code))
+		return 0;
+
+	if (code_pv) {
+		pv_val.flags = PV_VAL_INT|PV_TYPE_INT;
+		pv_val.ri = code;
+		if (pv_set_value(msg, code_pv, 0, &pv_val) != 0)
+			LM_ERR("Set code pv value failed!\n");
+	}
+
+	pv_val.flags = PV_VAL_STR;
+	pv_val.rs = body;
+	if (pv_set_value(msg, body_pv, 0, &pv_val) != 0)
+		LM_ERR("Set body pv value failed!\n");
+
+	if (ctype_pv) {
+		pv_val.rs = ctype;
+		if (pv_set_value(msg, ctype_pv, 0, &pv_val) != 0)
+			LM_ERR("Set content type pv value failed!\n");
+	}
+
+	rest_cache_source(msg, source_pv, cache);
+	pkg_free(val.s);
+
+	/* what was pending for this request is used up, as by a transfer */
+	clean_header_list;
+	if (tls_dom) {
+		tls_api.release_domain(tls_dom);
+		tls_dom = NULL;
+	}
+
+	return 1;
+}
+
+/* hands a fetched response to the cache and tells the script its source */
+void rest_cache_done(struct sip_msg *msg, struct rest_cache_ctx *cache,
+                     int complete, long http_rc, const str *body,
+                     const str *ctype, pv_spec_p source_pv)
+{
+	if (!cache || !cache->src)
+		return;
+
+	rest_cache_put(cache, complete, (int)http_rc, body, ctype);
+	rest_cache_source(msg, source_pv, cache);
+}
+
 /**
  * rest_sync_transfer - performs a blocking HTTP request,
  *                      and stores results in pvars
@@ -719,11 +795,15 @@ static inline char rest_easy_perform(
  * @body_pv:   pseudo var which will hold the result body
  * @ctype_pv:  pvar which will hold the result content type
  * @code_pv:   pvar to hold the HTTP return code
+ * @max_redirects: how many redirects to follow
+ * @cache:     the response cache state of a GET, NULL for the other verbs
+ * @source_pv: pvar to hold where the response came from
  */
 int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
           /* in */    char *url, str *body, str *ctype,
           /* out */   pv_spec_p body_pv, pv_spec_p ctype_pv, pv_spec_p code_pv,
-          /* in */    int max_redirects)
+          /* in */    int max_redirects, struct rest_cache_ctx *cache,
+          /* out */   pv_spec_p source_pv)
 {
 	int ret;
 	CURLcode rc;
@@ -731,6 +811,7 @@ int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
 	pv_value_t pv_val;
 	rest_trace_param_t tparam;
 	str st = STR_NULL, res_body = STR_NULL, tbody, ttype;
+	struct rest_hdr_sink sink;
 
 	curl_easy_reset(sync_handle);
 	if (init_transfer(sync_handle, url, 0, max_redirects) != 0) {
@@ -759,9 +840,11 @@ int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
 	w_curl_easy_setopt(sync_handle, CURLOPT_WRITEFUNCTION, write_func);
 	w_curl_easy_setopt(sync_handle, CURLOPT_WRITEDATA, &res_body);
 
+	sink.ctype = &st;
+	sink.cache = cache && cache->on ? &cache->hdrs : NULL;
 	w_curl_easy_setopt(sync_handle, CURLOPT_HEADERFUNCTION, header_func);
 	/* coverity[bad_sizeof] */
-	w_curl_easy_setopt(sync_handle, CURLOPT_HEADERDATA, &st);
+	w_curl_easy_setopt(sync_handle, CURLOPT_HEADERDATA, &sink);
 
 	if (rest_trace_enabled())
 		init_rest_trace(sync_handle, msg, &tparam);
@@ -779,8 +862,10 @@ int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
 		}
 	}
 
-	if (ret < 0 && ret != RCL_TRANSFER_TIMEOUT)
+	if (ret < 0 && ret != RCL_TRANSFER_TIMEOUT) {
+		rest_cache_done(msg, cache, 0, http_rc, &res_body, &st, source_pv);
 		return ret;
+	}
 
 	tbody = res_body;
 	trim(&tbody);
@@ -792,6 +877,9 @@ int rest_sync_transfer(enum rest_client_method method, struct sip_msg *msg,
 		LM_ERR("Set body pv value failed!\n");
 		return RCL_INTERNAL_ERR;
 	}
+
+	rest_cache_done(msg, cache, ret == RCL_OK, http_rc, &res_body, &st,
+		source_pv);
 
 	if (res_body.s)
 		pkg_free(res_body.s);
@@ -892,9 +980,12 @@ int start_async_http_req(struct sip_msg *msg, enum rest_client_method method,
 	w_curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, write_func);
 	w_curl_easy_setopt(handle, CURLOPT_WRITEDATA, body);
 
+	async_parm->hdr_sink.ctype = ctype;
+	async_parm->hdr_sink.cache =
+		async_parm->cache.on ? &async_parm->cache.hdrs : NULL;
 	if (ctype) {
 		w_curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, header_func);
-		w_curl_easy_setopt(handle, CURLOPT_HEADERDATA, ctype);
+		w_curl_easy_setopt(handle, CURLOPT_HEADERDATA, &async_parm->hdr_sink);
 	}
 
 	if (rest_trace_enabled()) {
@@ -1231,6 +1322,9 @@ cleanup:
 
 	LM_DBG("HTTP response code: %ld\n", http_rc);
 
+	rest_cache_done(msg, &param->cache, ret == RCL_OK && !timed_out, http_rc,
+		&param->body, &param->ctype, param->source_pv);
+
 out:
 	mrc = curl_multi_remove_handle(multi_handle, param->handle);
 	if (mrc != CURLM_OK) {
@@ -1240,7 +1334,7 @@ out:
 	put_multi(param->multi_list);
 
 	pkg_free(param->body.s);
-	if (param->ctype_pv && param->ctype.s)
+	if (param->ctype.s)
 		pkg_free(param->ctype.s);
 	curl_easy_cleanup(param->handle);
 	if ( param->tparam ) {
