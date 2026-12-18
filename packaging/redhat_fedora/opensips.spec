@@ -49,7 +49,7 @@
 
 Summary:  Very fast and configurable SIP server
 Name:     opensips
-Version:  4.0.3
+Version:  4.0.4
 Release:  1%{?dist}
 License:  GPLv2+
 Group:    System Environment/Daemons
@@ -1740,6 +1740,9 @@ fi
 
 
 %changelog
+* Fri Dec 18 2026 Liviu Chircu <liviu@opensips.org> - 4.0.4-1
+- OpenSIPS minor stable release: 4.0.4-1
+
 * Wed Oct 28 2026 Liviu Chircu <liviu@opensips.org> - 4.0.3-1
 - OpenSIPS minor stable release: 4.0.3-1
 
