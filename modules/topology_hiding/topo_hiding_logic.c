@@ -103,7 +103,9 @@ int topology_hiding(struct sip_msg *req,int extra_flags, struct th_params *param
 				return -1;
 			}
 
-			return topo_hiding_with_dlg(req, t, dlg, extra_flags, params);
+			/* a dialog keeps its own state: the flag is for dialog-less hiding */
+			return topo_hiding_with_dlg(req, t, dlg,
+				extra_flags & ~TOPOH_NO_STATE, params);
 		} else {
 			return topo_hiding_no_dlg(req, t, extra_flags, params);
 		}
