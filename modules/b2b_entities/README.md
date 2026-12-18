@@ -227,6 +227,16 @@ The B2B modules have support for the 3 type of database storage
 *Default value is "2" (WRITE BACK).*
 
 
+In WRITE BACK mode, dialogs that are already terminated are not written
+by the periodic update (and any partial record stored earlier for them is
+removed).
+
+
+When the stored dialogs are loaded at startup, a record that is missing
+required fields is skipped and an error is logged; it does not prevent
+the module from starting.
+
+
 ```opensips title="Set db_mode parameter"
 ...
 modparam("b2b_entities", "db_mode", 1)
