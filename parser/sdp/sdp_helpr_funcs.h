@@ -58,6 +58,23 @@ char *find_sdp_line(char *p, char *plimit, char linechar);
 char *find_next_sdp_line(char *p, char *plimit, char linechar, char *defptr);
 char *find_sdp_line_complex(char* p, char* plimit, char * name);
 
+/* RFC 8866 section 5 recommends accepting LF as well as CRLF.
+ * Return the separator length, or zero for an unterminated last line. */
+static inline int sdp_read_line(char *start, const char *limit, str *line)
+{
+	char *p = start;
+
+	while (p < limit && *p != '\r' && *p != '\n')
+		p++;
+
+	line->s = start;
+	line->len = p - start;
+	if (p == limit)
+		return 0;
+
+	return *p == '\r' && p + 1 < limit && p[1] == '\n' ? 2 : 1;
+}
+
 char* get_sdp_hdr_field(char* , char* , struct hdr_field* );
 
 #endif

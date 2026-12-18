@@ -1658,7 +1658,6 @@ int tr_eval_sdp(struct sip_msg *msg, tr_param_t *tp,int subtype,
 	str media;
 	char *bodylimit;
 	char *answer;
-	char *answerEnd;
 	char searchLine;
 	int entryNo,i,lenoff;
 
@@ -1741,17 +1740,12 @@ int tr_eval_sdp(struct sip_msg *msg, tr_param_t *tp,int subtype,
 				}
 			}
 
-			/* find CR */
-			answerEnd = strchr(answer,13);
-			if (answerEnd == NULL)
-			{
+			if (!sdp_read_line(answer, bodylimit, &val->rs)) {
 				LM_ERR("malformed SDP body\n");
 				goto error;
 			}
 
 			val->flags = PV_VAL_STR;
-			val->rs.s = answer;
-			val->rs.len = answerEnd - answer;
 
 			break;
 
