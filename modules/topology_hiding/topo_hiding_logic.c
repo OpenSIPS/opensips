@@ -1501,8 +1501,17 @@ static inline char *dlg_th_rebuild_req(struct sip_msg *msg,int *len)
 
 static inline char *dlg_th_rebuild_rpl(struct sip_msg *msg,int *len)
 {
-	return build_res_buf_from_sip_res(msg,(unsigned int*)len,
+	char *buf;
+	int bk_disable_503_translation = disable_503_translation;
+
+	/* we only rewrite the Call-ID of a raw reply here, this is not a
+	 * relayed reply, so its status code must not be changed (503 -> 500) */
+	disable_503_translation = 1;
+	buf = build_res_buf_from_sip_res(msg,(unsigned int*)len,
 			NULL,MSG_TRANS_NOVIA_FLAG);
+	disable_503_translation = bk_disable_503_translation;
+
+	return buf;
 }
 
 #define MSG_SKIP_BITMASK	(METHOD_REGISTER|METHOD_PUBLISH|METHOD_SUBSCRIBE)
