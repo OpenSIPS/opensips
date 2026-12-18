@@ -230,6 +230,40 @@ void *httpd_alloc(size_t size) { return pkg_malloc(size); }
 void httpd_free(void *ptr) { pkg_free(ptr); return; }
 
 /**
+ * Completion callback: releases the per-request POST data (post_request
+ * structure, body list and post processor) whenever libmicrohttpd finishes
+ * or aborts a request.
+ *
+ * Requests that completed normally are already cleaned up by
+ * answer_to_connection() (*con_cls set to NULL), so in practice this only
+ * fires for requests that died before completing -- aborted connections,
+ * truncated bodies or malformed POSTs -- which previously leaked pkg memory
+ * in the httpd process on every occurrence.
+ *
+ * @param cls NULL (not used)
+ * @param connection The MHD connection being terminated.
+ * @param con_cls Per-request context, holding a struct post_request (or NULL).
+ * @param toe Termination code (completed, timeout, aborted, etc).
+ */
+static void httpd_request_completed(void *cls, struct MHD_Connection *connection,
+				void **con_cls, enum MHD_RequestTerminationCode toe)
+{
+	struct post_request *pr = (struct post_request *)*con_cls;
+
+	if (pr == NULL)
+		return;
+
+	LM_DBG("request terminated with code %d before completion, "
+		"freeing POST data [%p]\n", toe, pr);
+	if (pr->pp)
+		MHD_destroy_post_processor(pr->pp);
+	if (pr->p_list)
+		slinkedl_list_destroy(pr->p_list);
+	pkg_free(pr);
+	*con_cls = NULL;
+}
+
+/**
  * Function to extract data from an element of a slinkedl_list list.
  *
  * @param e_data Pointer to the data stored by the current
@@ -1128,6 +1162,7 @@ void httpd_proc(int rank)
 	set_proc_attrs("HTTPD %s:%d", ip_repr, port);
 	dmn = MHD_start_daemon(mhd_flags, port, NULL, NULL,
 			&(answer_to_connection), NULL,
+			MHD_OPTION_NOTIFY_COMPLETED, &httpd_request_completed, NULL,
 			MHD_OPTION_ARRAY, mhd_opts,
 			MHD_OPTION_END);
 
