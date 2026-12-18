@@ -46,11 +46,18 @@ static void cgr_conn_schedule(struct cgr_conn *c);
 static int cgrc_conn_sched(int fd, void *p)
 {
 	struct cgr_conn *c = (struct cgr_conn *)p;
-	/* if connect not succeeded, re-schedule */
+
+	/* the timer is one-shot: have the reactor close its fd once we return */
+	async_status = ASYNC_DONE_CLOSE_FD;
+
 	LM_INFO("re-connecting to %.*s:%d\n", c->engine->host.len,
 			c->engine->host.s, c->engine->port);
-	if (cgrc_reconn(c) < 0)
+	/* if connect not succeeded, re-schedule; refresh the disable time,
+	 * otherwise cgr_conn_schedule() re-connects immediately, in a loop */
+	if (cgrc_reconn(c) < 0) {
+		c->disable_time = time(NULL);
 		cgr_conn_schedule(c);
+	}
 	return 1;
 }
 
@@ -81,12 +88,15 @@ static void cgr_conn_schedule(struct cgr_conn *c)
 	if (timerfd_settime(fd, 0, &its, NULL) < 0) {
 		LM_ERR("failed to set timer FD (%d) <%s>\n",
 			errno, strerror(errno));
+		close(fd);
 		return;
 	}
 
 	/* schedule re-connect */
-	if (register_async_fd(fd, cgrc_conn_sched, c) < 0)
+	if (register_async_fd(fd, cgrc_conn_sched, c) < 0) {
 		LM_ERR("could not schedule conn reconnect\n");
+		close(fd);
+	}
 }
 
 #else /* HAVE_TIMER_FD */
@@ -103,8 +113,12 @@ void cgrc_conn_rpc(int sender, void *p)
 static void cgrc_reconn_rpc(int sender, void *p)
 {
 	struct cgr_conn *c = (struct cgr_conn *)p;
-	if (cgrc_reconn(c) < 0)
+	/* refresh the disable time, so that the next attempt is done
+	 * after retry_timeout, not immediately */
+	if (cgrc_reconn(c) < 0) {
+		c->disable_time = time(NULL);
 		cgr_conn_schedule(c);
+	}
 }
 
 
