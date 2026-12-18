@@ -14,6 +14,7 @@
 #include "../dlg_vals.h"
 #include "../dlg_db_handler.h"
 #include "../dlg_timer.h"
+#include "../dlg_replication.h"
 
 #ifndef FAKE_DIALOG_TL
 #define FAKE_DIALOG_TL ((struct dlg_tl*)-1)
@@ -422,8 +423,36 @@ static void test_dlg_wheel_wrap(void)
 	w_teardown();
 }
 
+static int role_for_test;
+static int test_lookup_role(str *tag, int cluster_id)
+{
+	return role_for_test;
+}
+
+static void test_backup_copy(void)
+{
+	struct dlg_cell dlg = {0};
+	shtag_get_f saved = clusterer_api.shtag_get;
+
+	clusterer_api.shtag_get = test_lookup_role;
+	dlg.shtag.s = "owner";
+	dlg.shtag.len = 5;
+	role_for_test = SHTAG_STATE_BACKUP;
+	ok(!dlg_is_backup_copy(&dlg), "locally created call counts even with a backup tag");
+	dlg.received_replica = 1;
+	ok(dlg_is_backup_copy(&dlg), "exclude a backup copy");
+	role_for_test = SHTAG_STATE_ACTIVE;
+	ok(!dlg_is_backup_copy(&dlg), "count a promoted copy");
+	role_for_test = -1;
+	ok(!dlg_is_backup_copy(&dlg), "count a copy on lookup error");
+	dlg.shtag.s = NULL;
+	ok(!dlg_is_backup_copy(&dlg), "count an untagged copy");
+	clusterer_api.shtag_get = saved;
+}
+
 void mod_tests(void)
 {
+	test_backup_copy();
 	test_dlg_val_bool();
 	test_dlg_wheel_model("few entries, every second checked", 1000,
 		300, 100000, 6);
