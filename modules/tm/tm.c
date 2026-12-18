@@ -1708,12 +1708,16 @@ int w_t_inject_branches(struct sip_msg* msg, void *source, void *extra_flags)
 		/* remember that this trasaction is ref++ by us !! */
 	}
 
-	if (!is_local)
+	/* a local T in a request route (e.g. an async resume route) is not
+	 * under the reply lock either, so lock it as t_relay() does there */
+	if (!is_local || route_type==REQUEST_ROUTE)
 		LOCK_REPLIES(t);
 
 	/* we have the transaction to operate with, do the stuff now */
 	rc = t_inject_branch( t, msg, flags);
 
+	if (is_local && route_type==REQUEST_ROUTE)
+		UNLOCK_REPLIES(t);
 	if (!is_local) {
 		UNLOCK_REPLIES(t);
 		UNREF(t);
