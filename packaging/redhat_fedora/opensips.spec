@@ -45,7 +45,7 @@
 
 Summary:  Very fast and configurable SIP server
 Name:     opensips
-Version:  3.6.10
+Version:  3.6.11
 Release:  1%{?dist}
 License:  GPLv2+
 Group:    System Environment/Daemons
@@ -1694,6 +1694,9 @@ fi
 
 
 %changelog
+* Fri Dec 18 2026 Liviu Chircu <liviu@opensips.org> - 3.6.11-1
+- OpenSIPS minor stable release: 3.6.11-1
+
 * Wed Oct 28 2026 Liviu Chircu <liviu@opensips.org> - 3.6.10-1
 - OpenSIPS minor stable release: 3.6.10-1
 
