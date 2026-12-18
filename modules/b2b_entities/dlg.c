@@ -1487,8 +1487,13 @@ logic_notify:
 					leg = b2b_add_leg(dlg, msg, &to_tag);
 					if (!leg) {
 						LM_ERR("No leg found for PRACK [%.*s]\n", to_tag.len, to_tag.s);
+						str text = str_init("Server Internal Error");
+						if(run_tm_api(&tmb, t_reply_with_body, tm_tran, 500,
+						&text, 0, 0, &to_tag) < 0)
+							LM_ERR("failed to send reply with tm\n");
+						tmb.unref_cell(tm_tran); /* for t_newtran() */
 						B2BE_LOCK_RELEASE(table, hash_index);
-						return SCB_DROP_MSG;
+						goto scb_drop_msg;
 					}
 					if (leg_idx > 0)
 						leg->id = leg_idx - 1;
@@ -1680,7 +1685,10 @@ run_cb:
 		{
 			LM_ERR("No more private memory\n");
 			B2BE_LOCK_RELEASE(table, hash_index);
-			goto scb_run_all;
+			/* the transaction is already owned by the dialog (or was
+			 * released, for CANCEL), so it must not reach the script and
+			 * tm's post-script cleanup, which would unref it again */
+			goto scb_drop_msg;
 		}
 		memcpy(logic_key.s, dlg->logic_key.s, dlg->logic_key.len);
 		logic_key.len = dlg->logic_key.len;
@@ -3249,15 +3257,21 @@ dlg_leg_t* b2b_new_leg(struct sip_msg* msg, str* to_tag, int mem_type)
 	if( msg->cseq==NULL || msg->cseq->body.s==NULL)
 	{
 		LM_ERR("failed to parse cseq header\n");
-		goto error;
+		goto error_free;
 	}
 	if (str2int( &(get_cseq(msg)->number), &new_leg->cseq)!=0 )
 	{
 		LM_ERR("failed to parse cseq number - not an integer\n");
-		goto error;
+		goto error_free;
 	}
 
 	return new_leg;
+
+error_free:
+	if(mem_type == SHM_MEM_TYPE)
+		shm_free(new_leg);
+	else
+		pkg_free(new_leg);
 
 error:
 	return 0;
