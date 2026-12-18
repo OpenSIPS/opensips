@@ -1846,7 +1846,25 @@ static int handle_rtp_relay_ctx_leg_reply(struct rtp_relay_ctx *ctx,
 		if (!rtp_sess_late(sess)) {
 			if (rpl == FAKED_REPLY)
 				info.msg = req;
-			rtp_relay_delete(&info, ctx, sess, type);
+			if (!rtp_relay_ctx_b2b(ctx)) {
+				rtp_relay_delete(&info, ctx, sess, type);
+			} else if (rtp_relay_ctx_established(ctx)) {
+				/* all the sessions of a B2B call share the relay's call:
+				 * a refused re-INVITE must not delete the established
+				 * media */
+				LM_DBG("negative reply in an established B2B call\n");
+			} else if (rpl != FAKED_REPLY && rpl->cseq &&
+					get_cseq(rpl)->method_id != METHOD_INVITE) {
+				/* nor does a request refused while the call is still
+				 * being set up (an early UPDATE) end the call */
+				LM_DBG("negative reply to an early in-dialog request\n");
+			} else {
+				/* B2B sessions are engaged with the context's tags, not
+				 * with the ones of the message */
+				if (ctx->from_tag.len)
+					info.from_tag = &ctx->from_tag;
+				rtp_relay_delete(&info, ctx, sess, type);
+			}
 		} else {
 			/* nothing to do */
 			LM_DBG("negative reply on late branch\n");
