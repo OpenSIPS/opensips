@@ -226,7 +226,7 @@ int openssl_tls_var_comp(int ind, void *ssl, str *res)
 
 	if (get_cert(&cert, ssl, my) < 0) return -1;
 
-	name = issuer ? X509_get_issuer_name(cert) : X509_get_subject_name(cert);
+	name = (X509_NAME *)(issuer ? X509_get_issuer_name(cert) : X509_get_subject_name(cert));
 	if (!name) {
 		LM_ERR("cannot extract subject or issuer name from peer"
 				" certificate\n");
@@ -255,8 +255,8 @@ int openssl_tls_var_comp(int ind, void *ssl, str *res)
 			goto err;
 		}
 
-		e = X509_NAME_get_entry(name, index);
-		asn1 = X509_NAME_ENTRY_get_data(e);
+		e = (X509_NAME_ENTRY *)X509_NAME_get_entry(name, index);
+		asn1 = (ASN1_STRING *)X509_NAME_ENTRY_get_data(e);
 		text.len = ASN1_STRING_to_UTF8((unsigned char**)(void*)&text.s, asn1);
 		if (text.len < 0 || text.len >= 1024) {
 			LM_ERR("failed to convert ASN1 string\n");
