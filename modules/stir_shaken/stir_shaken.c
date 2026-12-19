@@ -1375,7 +1375,7 @@ static int cert_has_tn_authlist(X509 *cert)
 	char oid[128];
 	X509_EXTENSION *ext;
 	for (i = 0; i < X509_get_ext_count(cert); i++) {
-		ext = X509_get_ext(cert, i);
+		ext = (X509_EXTENSION *)X509_get_ext(cert, i);
 		if (ext && OBJ_obj2txt(oid, sizeof(oid),
 			X509_EXTENSION_get_object(ext), 1) > 0 &&
 			!strcmp(oid, TN_AUTH_LIST_OID))
@@ -1587,11 +1587,11 @@ static int validate_certificate(X509 *cert, STACK_OF(X509) *certchain,
 		 */
 		ext_count = X509_get_ext_count(cert);
 		for (i = 0; i < ext_count; i++) {
-			ext = X509_get_ext(cert, i);
+			ext = (X509_EXTENSION *)X509_get_ext(cert, i);
 			if (!ext)
 				continue;
 
-			ext_obj = X509_EXTENSION_get_object(ext);
+			ext_obj = (ASN1_OBJECT *)X509_EXTENSION_get_object(ext);
 			if (!ext_obj)
 				continue;
 
@@ -1638,7 +1638,7 @@ static int validate_certificate(X509 *cert, STACK_OF(X509) *certchain,
 			/* Fail closed on delegated JWT constraints until their complete
 			 * validation profile is supported. Never silently ignore them. */
 			for (k = 0; k < X509_get_ext_count(issuer); k++) {
-				ext = X509_get_ext(issuer, k);
+				ext = (X509_EXTENSION *)X509_get_ext(issuer, k);
 				if (ext && OBJ_obj2txt(ext_oid, sizeof(ext_oid),
 					X509_EXTENSION_get_object(ext), 1) > 0 &&
 					!strcmp(ext_oid, "1.3.6.1.5.5.7.1.27")) rc = 0;

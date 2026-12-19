@@ -153,7 +153,7 @@ static void test_authority(str *pem)
 		if (OBJ_obj2txt(oid, sizeof(oid), X509_EXTENSION_get_object(X509_get_ext(cert, i)), 1) > 0 &&
 			!strcmp(oid, "1.3.6.1.5.5.7.1.26")) { index = i; break; }
 	if (index < 0) { ok(0, "TNAuthList test fixture setup"); goto done; }
-	data = X509_EXTENSION_get_data(X509_get_ext(cert, index));
+	data = (ASN1_OCTET_STRING *)X509_EXTENSION_get_data(X509_get_ext(cert, index));
 	ok(passport_certificate_authority(cert, &inside),
 		"trusted SPC TNAuthList is recognized under the SHAKEN SP authority model");
 	encoded.s = (char *)one; encoded.len = sizeof(one)-1;
