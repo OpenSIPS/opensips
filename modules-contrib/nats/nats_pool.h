@@ -236,6 +236,17 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 #endif
 
 /*
+ * How long, in milliseconds, nats_pool_get_kv() fails at once for a bucket
+ * whose bind or create request the broker did not answer (its stream has no
+ * leader, for example): each such request blocks the caller for
+ * nats_pool_kv_op_timeout_ms.  Other buckets are not affected, and a
+ * reconnect ends the pause.
+ */
+#ifndef NATS_POOL_NO_PROTOTYPES
+extern int nats_pool_kv_retry_ms;
+#endif
+
+/*
  * Destroy the connection pool and release all resources.
  *
  * Drains the connection (flushes pending publishes), closes it, and

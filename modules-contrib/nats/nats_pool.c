@@ -209,6 +209,61 @@ static kv_cache_entry _kv_cache[NATS_POOL_MAX_KV_BUCKETS];
 static int            _kv_cache_cnt = 0;
 static int            _kv_epoch = 0;
 
+/* See nats_pool.h.  The buckets whose request was left without an answer,
+ * and when (monotonic ms; 0 = free slot).  Per bucket: the request goes to
+ * the leader of the bucket's own stream, so one silent bucket says nothing
+ * about another.  Not in _kv_cache: a bucket that does not open must not
+ * take the place of one that does. */
+#define NATS_POOL_KV_RETRY_MS_DEFAULT 2000
+int nats_pool_kv_retry_ms = NATS_POOL_KV_RETRY_MS_DEFAULT;
+
+static struct {
+	char    bucket[sizeof(((kv_cache_entry *)0)->bucket)];
+	int64_t at;
+} _kv_silent[NATS_POOL_MAX_KV_BUCKETS];
+
+static int64_t pool_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int kv_silent_paused(int i, int64_t now)
+{
+	return _kv_silent[i].at && now - _kv_silent[i].at < nats_pool_kv_retry_ms;
+}
+
+/* Was @bucket left without an answer just now? */
+static int pool_kv_is_paused(const char *bucket)
+{
+	int64_t now = pool_now_ms();
+	int i;
+
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS; i++)
+		if (kv_silent_paused(i, now) &&
+		    strcmp(_kv_silent[i].bucket, bucket) == 0)
+			return 1;
+	return 0;
+}
+
+/* @bucket got no answer.  With no free slot it is not remembered: the next
+ * call just asks again. */
+static void pool_kv_pause(const char *bucket)
+{
+	int64_t now = pool_now_ms();
+	int i;
+
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS; i++)
+		if (!kv_silent_paused(i, now)) {
+			snprintf(_kv_silent[i].bucket, sizeof(_kv_silent[i].bucket),
+				"%s", bucket);
+			_kv_silent[i].at = now;
+			return;
+		}
+}
+
 /* Main thread only: destroy the cached KV handles. */
 static void pool_kv_cache_clear(void)
 {
@@ -1739,6 +1794,8 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 			LM_NOTICE("NATS pool: KV cache cleared after reconnect\n");
 		}
 		_kv_epoch = epoch;
+		/* another server may answer */
+		memset(_kv_silent, 0, sizeof(_kv_silent));
 	}
 
 	/* Check cache for an existing handle for this bucket */
@@ -1747,8 +1804,40 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 			return _kv_cache[i].kv;
 	}
 
+	/* Cache full: do NOT hand back an uncached handle.  Callers treat the
+	 * result as pool-owned and never kvStore_Destroy() it, so every
+	 * subsequent call for this bucket would create and leak another
+	 * handle.  Fail loudly instead, before the broker is asked for (or
+	 * made to create) a bucket that cannot be used -- raise
+	 * NATS_POOL_MAX_KV_BUCKETS if more buckets are genuinely needed. */
+	if (_kv_cache_cnt >= NATS_POOL_MAX_KV_BUCKETS) {
+		LM_ERR("NATS pool: KV bucket cache full (%d buckets); refusing "
+			"bucket '%s' to avoid leaking handles.  Raise "
+			"NATS_POOL_MAX_KV_BUCKETS if you need more.\n",
+			NATS_POOL_MAX_KV_BUCKETS, bucket);
+		return NULL;
+	}
+
+	/* JetStream did not answer for this bucket just now: another request
+	 * would most likely hold this process (a SIP worker) for its whole
+	 * timeout again. */
+	if (pool_kv_is_paused(bucket)) {
+		LM_DBG("NATS pool: JetStream did not answer; KV bucket '%s' not "
+			"asked for\n", bucket);
+		return NULL;
+	}
+
 	/* Try to bind to existing bucket on the server first */
 	s = nats_dl.js_KeyValue(&kv, _js, bucket);
+	if (s == NATS_TIMEOUT) {
+		/* no answer: nothing says that the bucket is missing, and a
+		 * create request would wait for nothing, too */
+		pool_kv_pause(bucket);
+		LM_ERR("NATS pool: KV bucket '%s' bind failed: %s; not asked for "
+			"again within %d ms\n", bucket, NATS_ERR_TEXT(s),
+			nats_pool_kv_retry_ms);
+		return NULL;
+	}
 	if (s != NATS_OK) {
 		/* Bucket does not exist on server — create it */
 		LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
@@ -1763,6 +1852,8 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 
 		s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
 		if (s != NATS_OK) {
+			if (s == NATS_TIMEOUT)
+				pool_kv_pause(bucket);
 			LM_ERR("NATS pool: KV bucket '%s' create failed: %s\n",
 				bucket, NATS_ERR_TEXT(s));
 			return NULL;
@@ -1776,25 +1867,10 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 	}
 
 	/* Cache the handle for future lookups */
-	if (_kv_cache_cnt < NATS_POOL_MAX_KV_BUCKETS) {
-		snprintf(_kv_cache[_kv_cache_cnt].bucket,
-			sizeof(_kv_cache[_kv_cache_cnt].bucket), "%s", bucket);
-		_kv_cache[_kv_cache_cnt].kv = kv;
-		_kv_cache_cnt++;
-	} else {
-		/* Cache full: do NOT hand back an uncached handle.  Callers
-		 * treat the result as pool-owned and never kvStore_Destroy()
-		 * it, so every subsequent call for this bucket would create
-		 * and leak another handle.  Destroy this one and fail loudly
-		 * instead -- raise NATS_POOL_MAX_KV_BUCKETS if more buckets
-		 * are genuinely needed. */
-		LM_ERR("NATS pool: KV bucket cache full (%d buckets); refusing "
-			"bucket '%s' to avoid leaking handles.  Raise "
-			"NATS_POOL_MAX_KV_BUCKETS if you need more.\n",
-			NATS_POOL_MAX_KV_BUCKETS, bucket);
-		nats_dl.kvStore_Destroy(kv);
-		return NULL;
-	}
+	snprintf(_kv_cache[_kv_cache_cnt].bucket,
+		sizeof(_kv_cache[_kv_cache_cnt].bucket), "%s", bucket);
+	_kv_cache[_kv_cache_cnt].kv = kv;
+	_kv_cache_cnt++;
 
 	return kv;
 }
@@ -2049,6 +2125,7 @@ void nats_pool_test_reset(void)
 	atomic_store(&_connected, 0);
 	atomic_store(&_reconnect_epoch, 0);
 	_kv_epoch = 0;
+	memset(_kv_silent, 0, sizeof(_kv_silent));
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;
@@ -2065,6 +2142,7 @@ void nats_pool_test_reset(void)
 	nats_pool_js_ack_timeout_ms = NATS_JS_ACK_TIMEOUT_MS_DEFAULT;
 	nats_pool_js_publish_retries = NATS_JS_PUBLISH_RETRIES_DEFAULT;
 	nats_pool_kv_op_timeout_ms = 1000;
+	nats_pool_kv_retry_ms = NATS_POOL_KV_RETRY_MS_DEFAULT;
 	nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
 	nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 	nats_pool_srv_retry_s = 5;

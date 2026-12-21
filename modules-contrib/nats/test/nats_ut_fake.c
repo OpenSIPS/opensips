@@ -192,8 +192,10 @@ static natsStatus f_PubMsgAsync(jsCtx *js, natsMsg **m, jsPubOptions *o)
 static char kv_handles[64];
 static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 {
-	(void)js; (void)bucket;
+	(void)js;
 	nf.n_kv_bind_calls++;
+	if (nf.kv_silent && strcmp(nf.kv_silent, bucket) == 0)
+		return NATS_TIMEOUT;
 	if (nf.kv_bind_status != NATS_OK)
 		return nf.kv_bind_status;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_bind++ % (int)sizeof(kv_handles)];
@@ -203,6 +205,8 @@ static natsStatus f_CreateKeyValue(kvStore **kv, jsCtx *js, kvConfig *cfg)
 {
 	(void)js; (void)cfg;
 	nf.n_kv_create_calls++;
+	if (nf.kv_create_status != NATS_OK)
+		return nf.kv_create_status;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_create++ % (int)sizeof(kv_handles)];
 	return NATS_OK;
 }
@@ -259,6 +263,7 @@ static void reset_recorders(void)
 	nf.servers_status = NATS_OK;
 	nf.resend_status = NATS_OK;
 	nf.kv_bind_status = NATS_OK;
+	nf.kv_create_status = NATS_OK;
 	nf.connurl_status = NATS_OK;
 	nf.last_no_randomize = -1;
 	nf.last_reconnect_buf = -1;

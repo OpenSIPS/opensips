@@ -23,7 +23,9 @@
  * pool's to destroy, so a bucket that does not fit the cache is refused
  * instead of handed out uncached (the callers never destroy a handle:
  * each call would bind and leak another one).  After a reconnect the
- * cached handles are destroyed and bound again.
+ * cached handles are destroyed and bound again.  A request the broker does
+ * not answer blocks the caller for its whole timeout, so it is not made
+ * while disconnected, nor again right after one that was not answered.
  *
  * The real pool (nats_pool.c) against the fake libnats of nats_ut_fake.c.
  */
@@ -83,16 +85,130 @@ static int s_cache_full_refused_not_leaked(void)
 			return 0;
 	if (nf.n_kv_bind != NATS_POOL_MAX_KV_BUCKETS || nf.n_kv_destroy != 0)
 		return 0;
-	/* the 17th: bound, then destroyed and refused -- every time */
+	/* the 17th: refused before the broker is asked for it -- and before
+	 * a bucket that is not there is created */
+	nf.kv_bind_status = NATS_NOT_FOUND;
 	for (i = 1; i <= 3; i++)
 		if (bucket(100) != NULL
-		    || nf.n_kv_bind != NATS_POOL_MAX_KV_BUCKETS + i
-		    || nf.n_kv_destroy != i)
+		    || nf.n_kv_bind_calls != NATS_POOL_MAX_KV_BUCKETS
+		    || nf.n_kv_create_calls != 0)
 			return 0;
 	/* the cached ones are still handed out, without a bind */
 	return bucket(0) != NULL && bucket(NATS_POOL_MAX_KV_BUCKETS - 1) != NULL
-		&& nf.n_kv_bind == NATS_POOL_MAX_KV_BUCKETS + 3
+		&& nf.n_kv_bind_calls == NATS_POOL_MAX_KV_BUCKETS
+		&& nf.n_kv_destroy == 0
 		&& strstr(nats_ut_log(), "KV bucket cache full") != NULL;
+}
+
+/* connected, but JetStream does not answer (no leader): each request
+ * holds the caller for kv_op_timeout_ms */
+static int s_no_answer_not_created(void)
+{
+	/* nothing says that the bucket is missing */
+	nf.kv_bind_status = NATS_TIMEOUT;
+	return open_js() && bucket(1) == NULL
+		&& nf.n_kv_bind_calls == 1 && nf.n_kv_create_calls == 0;
+}
+
+static int s_no_answer_not_repeated(void)
+{
+	int i;
+
+	nf.kv_bind_status = NATS_TIMEOUT;
+	if (!open_js())
+		return 0;
+	/* one caller waits; the next ones do not */
+	for (i = 0; i < 10; i++)
+		if (bucket(1) != NULL)
+			return 0;
+	if (nf.n_kv_bind_calls + nf.n_kv_create_calls != 1)
+		return 0;
+	/* asked again after nats_pool_kv_retry_ms */
+	nats_pool_kv_retry_ms = 0;
+	nf.kv_bind_status = NATS_OK;
+	return bucket(1) != NULL && nf.n_kv_bind_calls == 2;
+}
+
+/* It is the leader of the bucket's own stream that did not answer: other
+ * buckets are not held back by it. */
+static int s_no_answer_other_bucket_opened(void)
+{
+	nf.kv_silent = "bucket_1";
+	return open_js()
+		&& bucket(1) == NULL && nf.n_kv_bind_calls == 1
+		&& bucket(2) != NULL && nf.n_kv_bind_calls == 2
+		/* and the silent one is still paused */
+		&& bucket(1) == NULL && bucket(2) != NULL
+		&& nf.n_kv_bind_calls == 2;
+}
+
+static int s_no_answer_many_buckets(void)
+{
+	int i, n;
+
+	/* each has its own pause, as far as the pool can keep track; a
+	 * bucket beyond that is asked for at each call */
+	nf.kv_bind_status = NATS_TIMEOUT;
+	if (!open_js())
+		return 0;
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS + 1; i++)
+		if (bucket(i) != NULL)
+			return 0;
+	n = nf.n_kv_bind_calls;
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS; i++)
+		if (bucket(i) != NULL)
+			return 0;
+	if (n != NATS_POOL_MAX_KV_BUCKETS + 1 || nf.n_kv_bind_calls != n)
+		return 0;
+	if (bucket(NATS_POOL_MAX_KV_BUCKETS) != NULL
+	    || nf.n_kv_bind_calls != n + 1)
+		return 0;
+	/* pauses that are over make room */
+	nats_pool_kv_retry_ms = 0;
+	if (bucket(100) != NULL)
+		return 0;
+	nats_pool_kv_retry_ms = 2000;
+	n = nf.n_kv_bind_calls;
+	return bucket(100) == NULL && nf.n_kv_bind_calls == n;
+}
+
+static int s_no_answer_to_create_not_repeated(void)
+{
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	nf.kv_create_status = NATS_TIMEOUT;
+	return open_js() && bucket(1) == NULL && bucket(1) == NULL
+		&& nf.n_kv_bind_calls == 1 && nf.n_kv_create_calls == 1;
+}
+
+static int s_no_answer_cached_still_served(void)
+{
+	kvStore *kv;
+
+	if (!open_js() || !(kv = bucket(1)))
+		return 0;
+	nf.kv_bind_status = NATS_TIMEOUT;
+	return bucket(2) == NULL && bucket(1) == kv && nf.n_kv_bind_calls == 2;
+}
+
+static int s_no_answer_forgotten_by_reconnect(void)
+{
+	nf.kv_bind_status = NATS_TIMEOUT;
+	if (!open_js() || bucket(1) != NULL)
+		return 0;
+	/* another server may answer */
+	nf.disconnected_cb(nats_pool_get(), NULL);
+	nf.reconnected_cb(nats_pool_get(), NULL);
+	nf.kv_bind_status = NATS_OK;
+	return bucket(1) != NULL && nf.n_kv_bind_calls == 2;
+}
+
+static int s_refusal_asked_again(void)
+{
+	/* an answer costs a round trip, not a timeout: no pause */
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	nf.kv_create_status = NATS_ERR;
+	return open_js() && bucket(1) == NULL && bucket(1) == NULL
+		&& nf.n_kv_create_calls == 2;
 }
 
 static int s_reconnect_rebinds(void)
@@ -211,8 +327,24 @@ void nats_ut_pool_kv_cache(void)
 		s_bound_once);
 	nats_ut_run("a bucket that does not exist is created, then cached",
 		s_missing_bucket_created);
-	nats_ut_run("17th bucket: its handle is destroyed and the call refused",
+	nats_ut_run("17th bucket: refused without a broker call",
 		s_cache_full_refused_not_leaked);
+	nats_ut_run("no answer to the bind: the bucket is not created",
+		s_no_answer_not_created);
+	nats_ut_run("no answer to the bind: the next calls do not wait again",
+		s_no_answer_not_repeated);
+	nats_ut_run("no answer for one bucket: another one is opened meanwhile",
+		s_no_answer_other_bucket_opened);
+	nats_ut_run("no answer for many buckets: a pause for each",
+		s_no_answer_many_buckets);
+	nats_ut_run("no answer to the create: the next call does not wait again",
+		s_no_answer_to_create_not_repeated);
+	nats_ut_run("no answer: a cached handle is still served",
+		s_no_answer_cached_still_served);
+	nats_ut_run("no answer: asked again at once after a reconnect",
+		s_no_answer_forgotten_by_reconnect);
+	nats_ut_run("bucket refused by the broker: asked again at each call",
+		s_refusal_asked_again);
 	nats_ut_run("after a reconnect the handles are destroyed and bound again",
 		s_reconnect_rebinds);
 	nats_ut_run("a disconnect destroys no handle: the epoch has not moved",

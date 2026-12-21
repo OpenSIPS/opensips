@@ -38,6 +38,9 @@ struct nats_ut_fake {
 	natsStatus servers_status;     /* of natsOptions_SetServers */
 	natsStatus resend_status;      /* of js_PublishMsgAsync */
 	natsStatus kv_bind_status;     /* of js_KeyValue */
+	const char *kv_silent;         /* js_KeyValue: NATS_TIMEOUT for this
+	                                * bucket, whatever kv_bind_status is */
+	natsStatus kv_create_status;   /* of js_CreateKeyValue */
 	const char *err_stack;         /* of nats_GetLastErrorStack */
 	natsStatus connurl_status;     /* of natsConnection_GetConnectedUrl;
 	                                * on an error the buffer is left alone */

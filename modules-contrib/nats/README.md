@@ -307,6 +307,7 @@ NULL at once, without a request to the broker.
 | Connection lost mid-operation | The operation ends at its own timeout; the next one fails fast. A dead broker is detected in about 20 s (10 s pings, 2 outstanding). |
 | JetStream publish (*event_nats*) without an ack | The ack wait ([js_ack_timeout_ms](../event_nats/README.md#js_ack_timeout_ms-integer)) expires and the pool's ack handler resends the message with its `Nats-Msg-Id`, at most [js_publish_retries](../event_nats/README.md#js_publish_retries-integer) times (`nats_js_retry.h`); the server drops a resend whose first copy was stored. `test/test_pool_js_ack.c` covers it. |
 | Broker down when an operation starts | Operations return an error immediately instead of blocking a SIP worker (table below). |
+| Connected, but JetStream does not answer for a KV bucket (for example its stream has no leader) | If this process has not opened the bucket yet, the request for it waits [kv_op_timeout_ms](../cachedb_nats/README.md#kv_op_timeout_ms-integer), logs `KV bucket '<name>' bind failed`, and is not repeated for 2 seconds: calls that need this bucket fail at once meanwhile. Other buckets, open or not, are not affected, and a reconnect ends the pause. |
 | Broker comes back | KV handles are refreshed, consumer subscriptions are rebuilt (durables resume where they stopped), the KV watcher resumes after the last change it delivered (so changes made during the outage still raise E_NATS_KV_CHANGE), and the async RPC inbox is re-created. No restart needed. |
 | Stream, consumer or bucket deleted on the server | Ephemeral consumers are re-created automatically. A durable consumer on a deleted stream stays failed until an operator unbinds it and binds it again after re-creating the stream. |
 
@@ -482,7 +483,8 @@ These apply to all the NATS modules. Each module's README lists its own.
   libnats is not found. The helper script builds libnats only on x86_64
   and aarch64 and skips cross-compiles.
 - **Pool limits:** at most 16 server URLs; at most 16 KV buckets open per
-  process, with names up to 127 characters; at most 4096 pending
+  process, with names up to 127 characters (another bucket is refused
+  without asking the broker for it); at most 4096 pending
   asynchronous JetStream publishes per process (a publish then waits up
   to 50 ms and fails).
 - **Dead-broker detection takes about 20 seconds.** Operations issued in
