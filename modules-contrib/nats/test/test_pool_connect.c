@@ -111,6 +111,23 @@ static int s_broker_appears(void)
 		&& nats_pool_get_reconnect_epoch() == epoch + 1;
 }
 
+/* The callbacks run on a libnats thread: one may run before the pool gets
+ * to look at what natsConnection_Connect() returned. */
+static int s_lost_right_after_connect(void)
+{
+	nf.connect_cb = -1;
+	return reg() == 0 && nats_pool_get() != NULL
+		&& !nats_pool_is_connected();
+}
+
+static int s_connects_right_after_degraded(void)
+{
+	nf.connect_status = NATS_NOT_YET_CONNECTED;
+	nf.connect_cb = 1;
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nats_pool_is_connected();
+}
+
 static int s_connected_at_once(void)
 {
 	return reg() == 0 && nats_pool_get() != NULL
@@ -294,6 +311,10 @@ void nats_ut_pool_connect(void)
 		"pool connected and bumps the epoch", s_broker_appears);
 	nats_ut_run("broker up: connected by the first attempt",
 		s_connected_at_once);
+	nats_ut_run("connection lost before the connect call returns: not connected",
+		s_lost_right_after_connect);
+	nats_ut_run("degraded start, up before the connect call returns: connected",
+		s_connects_right_after_degraded);
 
 	/* failures of the first connect */
 	nats_ut_run("TLS error: not retried", s_tls_error_not_retried);

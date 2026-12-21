@@ -35,6 +35,9 @@ struct nats_ut_fake {
 	/* answers, set by a scenario before it calls the pool */
 	natsStatus auth_status;        /* of the four credential calls */
 	natsStatus connect_status;     /* of natsConnection_Connect */
+	int connect_cb;                /* natsConnection_Connect: before it
+	                                * returns, the libnats thread reports
+	                                * -1 a disconnect, 1 a connect */
 	natsStatus servers_status;     /* of natsOptions_SetServers */
 	natsStatus resend_status;      /* of js_PublishMsgAsync */
 	natsStatus kv_bind_status;     /* of js_KeyValue */

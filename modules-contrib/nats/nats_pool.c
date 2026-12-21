@@ -168,6 +168,7 @@ static jsCtx           *_js = NULL;              /* JetStream context */
  * Single-threaded (mod_init / mod_destroy run before fork / at shutdown). */
 static int              _register_count = 0;
 static atomic_int       _connected = 0;          /* 1 if connected */
+#define POOL_CONNECTING 2   /* _connected during natsConnection_Connect() */
 static atomic_int       _reconnect_epoch = 0;    /* bumped on each reconnect */
 
 /* pthread_atfork() prepare handler, registered once nats.c is open */
@@ -1544,6 +1545,8 @@ natsConnection *nats_pool_get(void)
 	 * gates startup only; runtime reconnection is unlimited (set above). */
 	{
 		int attempts = 0;
+
+		atomic_store(&_connected, POOL_CONNECTING);
 		for (;;) {
 			s = nats_dl.natsConnection_Connect(&_nc, opts);
 			if (s == NATS_OK)
@@ -1619,12 +1622,20 @@ natsConnection *nats_pool_get(void)
 
 	nats_dl.natsOptions_Destroy(opts);
 
+	/* What the connect call returned may be old news: the callbacks run
+	 * on a libnats thread and may have reported a disconnect (or, after
+	 * a degraded start, the connect) by now, which must stand. */
+	{
+		int connecting = POOL_CONNECTING;
+
+		atomic_compare_exchange_strong(&_connected, &connecting,
+			s == NATS_OK ? 1 : 0);
+	}
+
 	/* Degraded start: skip the connected bookkeeping -- the
 	 * first-connect callback handles it when the broker appears. */
 	if (s != NATS_OK)
 		return _nc;
-
-	atomic_store(&_connected, 1);
 
 	/* Log connected URL — natsConnection_GetConnectedUrl is documented
 	 * to strip credentials, but redact defensively in case any nats.c
@@ -1642,6 +1653,7 @@ natsConnection *nats_pool_get(void)
 	return _nc;
 
 error:
+	atomic_store(&_connected, 0);
 	if (opts)
 		nats_dl.natsOptions_Destroy(opts);
 	return NULL;
@@ -1796,7 +1808,7 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 	if (!_js && !nats_pool_get_js())
 		return NULL;
 
-	if (!atomic_load(&_connected)) {
+	if (!nats_pool_is_connected()) {
 		LM_DBG("NATS pool: disconnected; no KV handle for bucket '%s'\n",
 			bucket);
 		return NULL;
@@ -2081,7 +2093,7 @@ int nats_pool_has_servers(void)
  */
 int nats_pool_is_connected(void)
 {
-	return atomic_load(&_connected) ? 1 : 0;
+	return atomic_load(&_connected) == 1;
 }
 
 /**

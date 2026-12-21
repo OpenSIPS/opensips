@@ -140,6 +140,10 @@ static natsStatus f_Connect(natsConnection **nc, natsOptions *o)
 	if (nf.connect_status == NATS_OK ||
 	    nf.connect_status == NATS_NOT_YET_CONNECTED)
 		*nc = (natsConnection *)&fake_obj;
+	if (nf.connect_cb < 0)
+		nf.disconnected_cb((natsConnection *)&fake_obj, NULL);
+	else if (nf.connect_cb > 0)
+		nf.retry_cb((natsConnection *)&fake_obj, NULL);
 	return nf.connect_status;
 }
 static natsStatus f_ConnUrl(natsConnection *nc, char *buf, size_t len)
