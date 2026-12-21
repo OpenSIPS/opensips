@@ -600,11 +600,22 @@ modparam("nats", "reconnect_buf_size", 33554432)
 #### drain_timeout_ms (integer)
 
 
-Shutdown drain timeout, in milliseconds.  When OpenSIPS shuts down,
-every NATS connection is drained so in-flight publish acks land on the
-broker before the process exits; this parameter caps how long that
-drain may block per connection.  Cross-DC deployments with high broker
-round-trip latency may need a larger budget.
+Shutdown drain timeout, in milliseconds.  When a process that has a NATS
+connection exits, at shutdown or because auto-scaling retires a worker,
+it waits until the broker has acknowledged its JetStream publishes and
+has read everything else it sent; this parameter caps how long that may
+take.  With no publish outstanding it is one round trip.  Cross-DC
+deployments with high broker round-trip latency may need a larger budget.
+
+
+A process that is disconnected does not wait: what is in its reconnect
+buffer is lost.  Nor does one that is ended by a SIGTERM instead of the
+request OpenSIPS sends its processes at shutdown: the processes without
+an IPC pipe (the *cachedb_nats* watcher and reaper, the *event_nats*
+subscriber), and all of them if the service manager signals the whole
+group (use `KillMode=mixed` in a systemd unit).  At shutdown OpenSIPS
+kills the processes still running after 5 seconds, whatever this value
+is.
 
 
 *event_nats* and *cachedb_nats* accept the same parameter and pass it

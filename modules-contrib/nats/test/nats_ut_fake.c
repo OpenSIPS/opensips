@@ -156,7 +156,9 @@ static natsStatus f_ConnUrl(natsConnection *nc, char *buf, size_t len)
 	return nf.connurl_status;
 }
 static natsStatus f_DrainTimeout(natsConnection *nc, int64_t ms)
-{ (void)nc; nf.n_drain++; nf.drain_wait = ms; nf.seq_drain = ++nf.seq;
+{ (void)nc; (void)ms; nf.n_drain++; return NATS_OK; }
+static natsStatus f_FlushTimeout(natsConnection *nc, int64_t ms)
+{ (void)nc; nf.n_flush++; nf.flush_wait = ms; nf.seq_flush = ++nf.seq;
   return NATS_OK; }
 static void f_ConnDestroy(natsConnection *nc)
 { (void)nc; nf.n_conn_destroy++; nf.seq_conn_destroy = ++nf.seq; }
@@ -258,6 +260,7 @@ static void fill_table(void)
 	nats_dl.natsConnection_Connect = f_Connect;
 	nats_dl.natsConnection_GetConnectedUrl = f_ConnUrl;
 	nats_dl.natsConnection_DrainTimeout = f_DrainTimeout;
+	nats_dl.natsConnection_FlushTimeout = f_FlushTimeout;
 	nats_dl.natsConnection_Destroy = f_ConnDestroy;
 	nats_dl.jsOptions_Init = f_jsOptInit;
 	nats_dl.jsPubOptions_Init = f_PubOptInit;

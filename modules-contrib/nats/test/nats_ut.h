@@ -39,6 +39,7 @@ void nats_ut_nats_rank(void);
 void nats_ut_pool_auth_opts(void);
 void nats_ut_pool_connect(void);
 void nats_ut_pool_connect_opts(void);
+void nats_ut_pool_exit(void);
 void nats_ut_pool_fork(void);
 void nats_ut_pool_js_ack(void);
 void nats_ut_pool_kv_cache(void);

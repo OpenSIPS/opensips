@@ -249,9 +249,10 @@ extern int nats_pool_kv_retry_ms;
 /*
  * Destroy the connection pool and release all resources.
  *
- * Drains the connection (flushes pending publishes), closes it, and
- * frees all cached JetStream / KV handles.  Called from mod_destroy
- * during OpenSIPS shutdown.
+ * Waits for the outstanding publish acks, flushes the connection, closes
+ * it, and frees all cached JetStream / KV handles.  Called from mod_destroy
+ * during OpenSIPS shutdown, which only the attendant runs: the connection
+ * of any other process is flushed by an atexit() handler of the pool.
  *
  * Thread safety: NOT thread-safe.  Call only from mod_destroy
  *                (single process context).
@@ -394,8 +395,8 @@ int nats_pool_should_init(int rank);
 #endif
 
 /*
- * Drain timeout for the shutdown drain in nats_pool_destroy(), in
- * milliseconds.
+ * Drain timeout, in milliseconds: how long nats_pool_destroy() and the
+ * exit of a process with a connection wait for outstanding publishes.
  *
  * Each module loaded against modules-contrib/nats may override this from its own
  * mod_init (e.g. via a modparam) to tune how long shutdown waits for
