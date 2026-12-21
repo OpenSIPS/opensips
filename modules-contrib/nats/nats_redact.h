@@ -35,7 +35,8 @@
  * Replaces every "user[:pass]@" segment with the literal string
  * "[redacted]" followed by '@'.  The segment is scrubbed whether or not it
  * follows a "scheme://" prefix (a scheme-less "user:pass@host" token still
- * carries credentials).  Handles comma-separated lists of URLs.  URLs
+ * carries credentials), and reaches up to the last '@' of the URL, as
+ * libnats reads it.  Handles comma-separated lists of URLs.  URLs
  * without userinfo are copied unchanged.  Always NUL-terminates @out
  * unless out_sz == 0.
  *

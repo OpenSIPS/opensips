@@ -344,7 +344,9 @@ an error. `modules-contrib/cachedb_nats/test/test_disconnected_ops.c` covers thi
 Credentials in server URLs (`nats://user:pass@host`,
 `nats://token@host`) are never logged: every log line that prints a URL
 passes it through `nats_redact_url()` (`nats_redact.c`), which replaces
-the whole user-info part with `[redacted]`, per URL in a seed list. The
+the whole user-info part with `[redacted]`, per URL in a seed list: all
+that comes before the last `@`, which is what libnats takes as
+credentials, so a password may contain `@` and `/`. The
 connection itself uses the real URL. The credential parameters
 ([user](#user-string) and the others) keep secrets out of the URLs.
 
