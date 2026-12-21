@@ -826,6 +826,7 @@ void nats_pool_set_pub_ack_cb(void (*cb)(int outcome))
 static void pool_js_ack_log_error(const jsPubAckErr *pae)
 {
 	char buf[256];
+	int i;
 	int len = snprintf(buf, sizeof(buf),
 		"NATS JetStream async publish error: %s\n",
 		pae->ErrText ? pae->ErrText : "unknown");
@@ -835,6 +836,11 @@ static void pool_js_ack_log_error(const jsPubAckErr *pae)
 	 * buffer and leak adjacent stack.  Clamp to the buffer. */
 	if (len >= (int)sizeof(buf))
 		len = (int)sizeof(buf) - 1;
+	/* and it must not split or forge log lines (as in nats_err.h); the
+	 * last character is the newline of the format, or cut off */
+	for (i = 0; i < len - 1; i++)
+		if ((unsigned char)buf[i] < 0x20 || buf[i] == 0x7f)
+			buf[i] = '?';
 	if (len > 0)
 		nats_pool_unsafe_log(buf, (size_t)len);
 }

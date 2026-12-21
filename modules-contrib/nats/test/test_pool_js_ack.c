@@ -172,6 +172,22 @@ void nats_ut_pool_js_ack(void)
 	ASSERT(nf.n_resend == 0 && last_outcome == NATS_PUB_ACK_FAILED,
 		"no stream: FAILED, not resent");
 
+	/* the error text comes from the broker: one line, whatever it holds */
+	reset();
+	nats_ut_log_clear();
+	{
+		jsPubAckErr pae;
+
+		memset(&pae, 0, sizeof pae);
+		pae.Err = NATS_ERR;
+		pae.ErrText = "no space\nERROR:core:main: forged\r\x1b[2J";
+		nf.ack_handler((jsCtx *)nats_ut_fake_obj(),
+			(natsMsg *)&nf.msgs[3], NULL, &pae, NULL);
+	}
+	ASSERT(strstr(nats_ut_log(), "publish error: no space?ERROR:core:main: "
+			"forged??[2J\n") != NULL,
+		"control characters of the broker's error text are not logged");
+
 	/* a resend that libnats refuses */
 	reset();
 	nf.resend_status = NATS_INSUFFICIENT_BUFFER;
