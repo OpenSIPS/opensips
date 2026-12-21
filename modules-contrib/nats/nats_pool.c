@@ -1515,6 +1515,11 @@ natsConnection *nats_pool_get(void)
 	 * so the ping timer above cannot declare the connection lost.  With
 	 * one, the write fails with NATS_TIMEOUT and libnats reconnects. */
 	nats_dl.natsOptions_SetWriteDeadline(opts, pool_write_deadline_ms());
+	/* The reply to a request that was sent on a lost connection never
+	 * arrives (its inbox was the lost connection's): end the request
+	 * when the connection is lost instead of holding the SIP worker for
+	 * the rest of its timeout.  It returns NATS_CONNECTION_DISCONNECTED. */
+	nats_dl.natsOptions_SetFailRequestsOnDisconnect(opts, true);
 	nats_dl.natsOptions_SetDisconnectedCB(opts, pool_disconnected_cb, NULL);
 	nats_dl.natsOptions_SetReconnectedCB(opts, pool_reconnected_cb, NULL);
 

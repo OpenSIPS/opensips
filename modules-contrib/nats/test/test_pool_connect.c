@@ -255,6 +255,14 @@ static int s_refusal_does_not_close(void)
 		&& nf.last_reconnect_on_proto_err == 1;
 }
 
+static int s_requests_end_with_connection(void)
+{
+	/* the reply to a request that was sent on a lost connection cannot
+	 * arrive: do not hold the SIP worker for the rest of the timeout */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_fail_requests == 1;
+}
+
 static int s_disconnect_reconnect(void)
 {
 	int epoch;
@@ -343,6 +351,8 @@ void nats_ut_pool_connect(void)
 		s_reconnect_unlimited);
 	nats_ut_run("credentials refused or -ERR: libnats keeps reconnecting",
 		s_refusal_does_not_close);
+	nats_ut_run("connection lost: libnats ends the requests in progress",
+		s_requests_end_with_connection);
 	nats_ut_run("disconnect, then reconnect: connected flag and epoch",
 		s_disconnect_reconnect);
 

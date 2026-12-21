@@ -58,6 +58,7 @@ struct nats_ut_fake {
 	int last_retry_on_failed;
 	int last_ignore_auth_abort;
 	int last_reconnect_on_proto_err;
+	int last_fail_requests;
 	long long last_ping_interval;
 	long long last_write_deadline;
 	long long last_reconnect_wait;
