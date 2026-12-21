@@ -172,3 +172,5 @@ NATS_DL_FN(natsSubscription_Unsubscribe)
 
 /* Added later: at the end, so that the entries above keep their place */
 NATS_DL_FN(natsOptions_SetWriteDeadline)
+NATS_DL_FN(natsOptions_SetIgnoreAuthErrorAbort)
+NATS_DL_FN(natsOptions_SetReconnectOnProtocolError)

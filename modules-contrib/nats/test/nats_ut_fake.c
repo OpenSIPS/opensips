@@ -83,6 +83,10 @@ static natsStatus f_PingInterval(natsOptions *o, int64_t v)
 { (void)o; nf.last_ping_interval = v; return NATS_OK; }
 static natsStatus f_WriteDeadline(natsOptions *o, int64_t v)
 { (void)o; nf.last_write_deadline = v; return NATS_OK; }
+static natsStatus f_IgnoreAuthErrorAbort(natsOptions *o, bool v)
+{ (void)o; nf.last_ignore_auth_abort = v ? 1 : 0; return NATS_OK; }
+static natsStatus f_ReconnectOnProtocolError(natsOptions *o, bool v)
+{ (void)o; nf.last_reconnect_on_proto_err = v ? 1 : 0; return NATS_OK; }
 static natsStatus f_ReconnectWait(natsOptions *o, int64_t v)
 { (void)o; nf.last_reconnect_wait = v; return NATS_OK; }
 static natsStatus f_ReconnectJitter(natsOptions *o, int64_t a, int64_t b)
@@ -232,6 +236,8 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetNoRandomize = f_NoRandomize;
 	nats_dl.natsOptions_SetPingInterval = f_PingInterval;
 	nats_dl.natsOptions_SetWriteDeadline = f_WriteDeadline;
+	nats_dl.natsOptions_SetIgnoreAuthErrorAbort = f_IgnoreAuthErrorAbort;
+	nats_dl.natsOptions_SetReconnectOnProtocolError = f_ReconnectOnProtocolError;
 	nats_dl.natsOptions_SetReconnectWait = f_ReconnectWait;
 	nats_dl.natsOptions_SetReconnectJitter = f_ReconnectJitter;
 	nats_dl.natsOptions_SetReconnectBufSize = f_ReconnectBufSize;
@@ -274,6 +280,8 @@ static void reset_recorders(void)
 	nf.last_max_reconnect = -2;
 	nf.last_max_pings_out = -1;
 	nf.last_retry_on_failed = -1;
+	nf.last_ignore_auth_abort = -1;
+	nf.last_reconnect_on_proto_err = -1;
 	nf.last_ping_interval = -1;
 	nf.last_write_deadline = -1;
 	nf.last_reconnect_wait = -1;

@@ -228,6 +228,16 @@ static int s_reconnect_unlimited(void)
 		&& nf.last_max_reconnect == -1;
 }
 
+static int s_refusal_does_not_close(void)
+{
+	/* libnats closes a connection for good on the second refusal of its
+	 * credentials in a row, and on any other -ERR; the pool opens one
+	 * connection per process and never replaces it */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_ignore_auth_abort == 1
+		&& nf.last_reconnect_on_proto_err == 1;
+}
+
 static int s_disconnect_reconnect(void)
 {
 	int epoch;
@@ -310,6 +320,8 @@ void nats_ut_pool_connect(void)
 	nats_ut_run("reconnect wait and jitter reach libnats", s_reconnect_jitter);
 	nats_ut_run("reconnects after the first connect are unlimited",
 		s_reconnect_unlimited);
+	nats_ut_run("credentials refused or -ERR: libnats keeps reconnecting",
+		s_refusal_does_not_close);
 	nats_ut_run("disconnect, then reconnect: connected flag and epoch",
 		s_disconnect_reconnect);
 

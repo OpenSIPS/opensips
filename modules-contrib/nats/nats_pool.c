@@ -1459,6 +1459,14 @@ natsConnection *nats_pool_get(void)
 	 * (INFO connect_urls) keeps working through any partition length.
 	 */
 	nats_dl.natsOptions_SetMaxReconnect(opts, -1);
+	/* Unlimited covers unreachable servers only.  By default libnats also
+	 * closes a connection for good when a server refuses its credentials
+	 * twice in a row, or sends any -ERR it does not know (a revoked user,
+	 * for example), and a closed connection never comes back: this
+	 * process would be without NATS until OpenSIPS restarts, long after
+	 * the server's accounts are in order again. */
+	nats_dl.natsOptions_SetIgnoreAuthErrorAbort(opts, true);
+	nats_dl.natsOptions_SetReconnectOnProtocolError(opts, true);
 	nats_dl.natsOptions_SetReconnectWait(opts, pool_cfg->reconnect_wait);
 	/* Spread runtime reconnects: without jitter, all N worker processes
 	 * reconnect in lockstep after a broker restart (a thundering herd that
