@@ -41,6 +41,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../../sr_module.h"
 #include "../nats_pool.h"
 
 #include "nats_ut.h"
@@ -183,6 +184,33 @@ static int s_ping_settings(void)
 		&& nf.last_ping_interval == 1500 && nf.last_max_pings_out == 3;
 }
 
+static int s_write_deadline(void)
+{
+	/* a broker that stops reading: without a deadline a publish blocks
+	 * for as long as TCP keeps the connection, with the libnats lock
+	 * held, so that the PINGs cannot find out either.  2 s, and the time
+	 * the 8 MB reconnect buffer takes at 1 MB/s: libnats sends it within
+	 * one deadline after a reconnect and drops the rest */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_write_deadline == 2000 + 8388;
+}
+
+static int deadline_for_buffer(int bytes)
+{
+	return nats_pool_reconnect_buf_size_setter(INT_PARAM,
+			(void *)(long)bytes) == 0
+		&& reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_reconnect_buf == bytes
+		&& nf.last_write_deadline == 2000 + bytes / 1000;
+}
+
+static int s_write_deadline_larger_buffer(void)
+{ return deadline_for_buffer(33554432); }
+static int s_write_deadline_smaller_buffer(void)
+{ return deadline_for_buffer(4096); }
+static int s_write_deadline_largest_buffer(void)
+{ return deadline_for_buffer(2147483647); }
+
 static int s_reconnect_jitter(void)
 {
 	/* up to one reconnect_wait of jitter, with and without TLS */
@@ -271,6 +299,14 @@ void nats_ut_pool_connect(void)
 	/* liveness and reconnects */
 	nats_ut_run("ping interval 10 s, 2 pings out", s_ping_liveness);
 	nats_ut_run("ping interval and pings out are settable", s_ping_settings);
+	nats_ut_run("a write to the broker has a deadline, long enough for the "
+		"reconnect buffer", s_write_deadline);
+	nats_ut_run("write deadline: grows with reconnect_buf_size",
+		s_write_deadline_larger_buffer);
+	nats_ut_run("write deadline: about 2 s with a small reconnect_buf_size",
+		s_write_deadline_smaller_buffer);
+	nats_ut_run("write deadline: the largest reconnect_buf_size",
+		s_write_deadline_largest_buffer);
 	nats_ut_run("reconnect wait and jitter reach libnats", s_reconnect_jitter);
 	nats_ut_run("reconnects after the first connect are unlimited",
 		s_reconnect_unlimited);

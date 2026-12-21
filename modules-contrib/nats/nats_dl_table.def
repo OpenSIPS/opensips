@@ -169,3 +169,6 @@ NATS_DL_FN(natsSubscription_Destroy)
 NATS_DL_FN(natsSubscription_Fetch)
 NATS_DL_FN(natsSubscription_IsValid)
 NATS_DL_FN(natsSubscription_Unsubscribe)
+
+/* Added later: at the end, so that the entries above keep their place */
+NATS_DL_FN(natsOptions_SetWriteDeadline)

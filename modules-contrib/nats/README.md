@@ -307,6 +307,7 @@ NULL at once, without a request to the broker.
 | Connection lost mid-operation | The operation ends at its own timeout; the next one fails fast. A dead broker is detected in about 20 s (10 s pings, 2 outstanding). |
 | JetStream publish (*event_nats*) without an ack | The ack wait ([js_ack_timeout_ms](../event_nats/README.md#js_ack_timeout_ms-integer)) expires and the pool's ack handler resends the message with its `Nats-Msg-Id`, at most [js_publish_retries](../event_nats/README.md#js_publish_retries-integer) times (`nats_js_retry.h`); the server drops a resend whose first copy was stored. `test/test_pool_js_ack.c` covers it. |
 | Broker down when an operation starts | Operations return an error immediately instead of blocking a SIP worker (table below). |
+| Broker stops reading (stopped process, black hole) while messages are published | Publishes go on into the socket buffer. Once it is full, the publish that finds it full blocks for at most 2 seconds plus one second per MB of [reconnect_buf_size](#reconnect_buf_size-integer) (about 10 seconds by default), fails, and the connection is given up and re-established (the ping detection above may be faster). |
 | Connected, but JetStream does not answer for a KV bucket (for example its stream has no leader) | If this process has not opened the bucket yet, the request for it waits [kv_op_timeout_ms](../cachedb_nats/README.md#kv_op_timeout_ms-integer), logs `KV bucket '<name>' bind failed`, and is not repeated for 2 seconds: calls that need this bucket fail at once meanwhile. Other buckets, open or not, are not affected, and a reconnect ends the pause. |
 | Broker comes back | KV handles are refreshed, consumer subscriptions are rebuilt (durables resume where they stopped), the KV watcher resumes after the last change it delivered (so changes made during the outage still raise E_NATS_KV_CHANGE), and the async RPC inbox is re-created. No restart needed. |
 | Stream, consumer or bucket deleted on the server | Ephemeral consumers are re-created automatically. A durable consumer on a deleted stream stays failed until an operator unbinds it and binds it again after re-creating the stream. |
@@ -567,6 +568,17 @@ Size, in bytes, of the libnats buffer that keeps what is sent while the
 connection is reconnecting (`natsOptions_SetReconnectBufSize()`); it is
 sent once the connection is back.  Each OpenSIPS process has its own
 connection, so each has its own buffer.
+
+
+libnats sends the whole buffer in one go after the reconnect, and drops
+what is not out by the write deadline of the connection.  The deadline
+is therefore 2 seconds plus one second per MB (1000000 bytes) of this
+parameter: about 10 seconds by default.  A full buffer needs a link of
+8 Mbit/s per connection to arrive complete, whatever its size; on a
+slower one the rest of it is lost.  The other side of the tradeoff: it is
+also how long a SIP worker may block in a publish when a broker stops
+reading without closing the connection, so a larger buffer means a longer
+block.
 
 
 *event_nats*, *cachedb_nats* and *nats_consumer* accept the same

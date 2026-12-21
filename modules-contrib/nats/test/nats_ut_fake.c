@@ -81,6 +81,8 @@ static natsStatus f_NoRandomize(natsOptions *o, bool v)
 { (void)o; nf.last_no_randomize = v ? 1 : 0; return NATS_OK; }
 static natsStatus f_PingInterval(natsOptions *o, int64_t v)
 { (void)o; nf.last_ping_interval = v; return NATS_OK; }
+static natsStatus f_WriteDeadline(natsOptions *o, int64_t v)
+{ (void)o; nf.last_write_deadline = v; return NATS_OK; }
 static natsStatus f_ReconnectWait(natsOptions *o, int64_t v)
 { (void)o; nf.last_reconnect_wait = v; return NATS_OK; }
 static natsStatus f_ReconnectJitter(natsOptions *o, int64_t a, int64_t b)
@@ -229,6 +231,7 @@ static void fill_table(void)
 	nats_dl.natsOptions_SetMaxReconnect = f_MaxReconnect;
 	nats_dl.natsOptions_SetNoRandomize = f_NoRandomize;
 	nats_dl.natsOptions_SetPingInterval = f_PingInterval;
+	nats_dl.natsOptions_SetWriteDeadline = f_WriteDeadline;
 	nats_dl.natsOptions_SetReconnectWait = f_ReconnectWait;
 	nats_dl.natsOptions_SetReconnectJitter = f_ReconnectJitter;
 	nats_dl.natsOptions_SetReconnectBufSize = f_ReconnectBufSize;
@@ -272,6 +275,7 @@ static void reset_recorders(void)
 	nf.last_max_pings_out = -1;
 	nf.last_retry_on_failed = -1;
 	nf.last_ping_interval = -1;
+	nf.last_write_deadline = -1;
 	nf.last_reconnect_wait = -1;
 	nf.last_jitter = -1;
 	nf.last_jitter_tls = -1;

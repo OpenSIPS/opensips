@@ -120,6 +120,18 @@
 int nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
 int nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 
+/* The longest a write to the broker's socket may block, ms.  After a
+ * reconnect libnats writes its whole reconnect buffer within one deadline,
+ * and drops what did not go out: on top of the base, allow for a full
+ * buffer at 1 MB/s (1000 bytes per ms). */
+#define NATS_POOL_WRITE_DEADLINE_MS     2000
+#define NATS_POOL_WRITE_BYTES_PER_MS    1000
+static int64_t pool_write_deadline_ms(void)
+{
+	return NATS_POOL_WRITE_DEADLINE_MS +
+		nats_pool_reconnect_buf_size / NATS_POOL_WRITE_BYTES_PER_MS;
+}
+
 /**
  * Pool configuration structure, allocated in shared memory.
  * Set during mod_init (pre-fork) and read-only after fork.  (The TLS
@@ -1487,6 +1499,13 @@ natsConnection *nats_pool_get(void)
 	 * (ping_interval_ms and max_pings_out change that). */
 	nats_dl.natsOptions_SetPingInterval(opts, (int64_t)nats_pool_ping_interval_ms);
 	nats_dl.natsOptions_SetMaxPingsOut(opts, nats_pool_max_pings_out);
+	/* A broker that stops reading (stopped process, black hole) lets the
+	 * socket's send buffer fill up.  Without a write deadline libnats
+	 * writes to a blocking socket: the publish in progress, in a SIP
+	 * worker, blocks until TCP gives up, and holds the connection's lock,
+	 * so the ping timer above cannot declare the connection lost.  With
+	 * one, the write fails with NATS_TIMEOUT and libnats reconnects. */
+	nats_dl.natsOptions_SetWriteDeadline(opts, pool_write_deadline_ms());
 	nats_dl.natsOptions_SetDisconnectedCB(opts, pool_disconnected_cb, NULL);
 	nats_dl.natsOptions_SetReconnectedCB(opts, pool_reconnected_cb, NULL);
 

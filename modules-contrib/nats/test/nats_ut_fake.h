@@ -54,6 +54,7 @@ struct nats_ut_fake {
 	int last_max_pings_out;
 	int last_retry_on_failed;
 	long long last_ping_interval;
+	long long last_write_deadline;
 	long long last_reconnect_wait;
 	long long last_jitter, last_jitter_tls;
 	natsConnectionHandler retry_cb, disconnected_cb, reconnected_cb;
