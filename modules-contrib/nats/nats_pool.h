@@ -214,7 +214,9 @@ jsCtx *nats_pool_get_js(void);
  * Caches handles per bucket name (process-local, up to
  * NATS_POOL_MAX_KV_BUCKETS entries).  Cached handles are automatically
  * invalidated and recreated when a reconnection is detected via the
- * epoch mechanism.
+ * epoch mechanism; a handle stays valid while the epoch read before the
+ * call is the current one.  While disconnected the call returns NULL at
+ * once, without a broker round trip.
  *
  * @param bucket    Bucket name (must be a valid NATS subject token:
  *                  no dots, colons, or spaces).

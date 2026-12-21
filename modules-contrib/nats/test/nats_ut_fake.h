@@ -65,7 +65,8 @@ struct nats_ut_fake {
 	int n_open, n_close, n_connect, n_sleep;
 	long long slept_ms;
 	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_drain;
-	int n_kv_bind, n_kv_create;
+	int n_kv_bind, n_kv_create;             /* handles handed out */
+	int n_kv_bind_calls, n_kv_create_calls; /* requests to the broker */
 	/* order of the teardown calls: each takes the next number, 0 = never */
 	int seq;
 	int seq_kv_destroy, seq_async_complete, seq_js_destroy, seq_drain,

@@ -284,14 +284,18 @@ example through the exec module) keeps its connection.
 #### Handle lifetime and the reconnect epoch
 
 
-`nats_pool_get_kv()` returns KV handles owned by the pool. A reconnect
-marks them stale, and they are destroyed and re-created, so a
-`kvStore *` kept across a reconnect is a use-after-free. Code that caches
-one tags it with a `nats_epoch_t` (`nats_epoch.h`) and checks it before
-use: snapshot, compare with `nats_epoch_current`, re-acquire, and call
-`nats_epoch_adopt` only on success. The disconnect callback sets the
-stale flag; the reconnect callback (also run on the first connect after
-a degraded start) sets it and bumps the epoch.
+`nats_pool_get_kv()` returns KV handles owned by the pool. The reconnect
+callback (also run on the first connect after a degraded start) bumps the
+reconnect epoch, and the next `nats_pool_get_kv()` call destroys the
+handles of the older epoch and binds new ones, so a `kvStore *` kept
+across a reconnect is a use-after-free. Code that caches one tags it with
+a `nats_epoch_t` (`nats_epoch.h`) and checks it before use: snapshot the
+epoch **before** the acquire, compare with `nats_epoch_current`,
+re-acquire, and call `nats_epoch_adopt` only on success. The epoch is the
+only signal: a handle whose tag is current is valid, also after a
+disconnect. While the connection is down `nats_pool_get_kv()` returns
+NULL at once, without a request to the broker.
+`test/test_pool_kv_cache.c` covers these rules.
 
 
 ### Behaviour during broker outages

@@ -105,12 +105,53 @@ static int s_reconnect_rebinds(void)
 		&& bucket(1) != NULL && nf.n_kv_bind == 3;
 }
 
-static int s_disconnect_rebinds(void)
+/* A handle is good while the reconnect epoch its holder tagged it with is
+ * the current one (nats_epoch.h).  A disconnect does not move the epoch, so
+ * no handle may be destroyed for it: a holder that finds its tag current
+ * would use a freed handle. */
+static int s_disconnect_keeps_handles(void)
 {
+	nats_epoch_t tag;
+
+	if (!open_js())
+		return 0;
+	tag.seen = nats_epoch_snapshot();
+	if (!bucket(1))
+		return 0;
+	nf.disconnected_cb(nats_pool_get(), NULL);
+	(void)bucket(2);           /* another user of the pool */
+	if (!nats_epoch_current(&tag) || nf.n_kv_destroy != 0)
+		return 0;
+	/* the epoch moved: now they go, and are bound again */
+	nf.reconnected_cb(nats_pool_get(), NULL);
+	return !nats_epoch_current(&tag) && bucket(1) != NULL
+		&& nf.n_kv_destroy == 1 && nf.n_kv_bind == 2;
+}
+
+/* Each broker call made here would hold the caller for kv_op_timeout_ms:
+ * nobody answers. */
+static int s_disconnected_no_broker_call(void)
+{
+	int i;
+
 	if (!open_js() || !bucket(1))
 		return 0;
 	nf.disconnected_cb(nats_pool_get(), NULL);
-	return bucket(1) != NULL && nf.n_kv_destroy == 1 && nf.n_kv_bind == 2;
+	nf.n_kv_bind_calls = nf.n_kv_create_calls = 0;
+	nf.kv_bind_status = NATS_TIMEOUT;
+	for (i = 0; i < 5; i++)
+		if (bucket(1) != NULL || bucket(2) != NULL)
+			return 0;
+	return nf.n_kv_bind_calls == 0 && nf.n_kv_create_calls == 0;
+}
+
+static int s_broker_down_at_start_no_broker_call(void)
+{
+	nf.connect_status = NATS_NOT_YET_CONNECTED;
+	if (!open_js() || bucket(1) != NULL || nf.n_kv_bind_calls != 0)
+		return 0;
+	nf.retry_cb(nats_pool_get(), NULL);
+	return bucket(1) != NULL && nf.n_kv_bind_calls == 1;
 }
 
 static int s_bad_names(void)
@@ -174,7 +215,12 @@ void nats_ut_pool_kv_cache(void)
 		s_cache_full_refused_not_leaked);
 	nats_ut_run("after a reconnect the handles are destroyed and bound again",
 		s_reconnect_rebinds);
-	nats_ut_run("after a disconnect too", s_disconnect_rebinds);
+	nats_ut_run("a disconnect destroys no handle: the epoch has not moved",
+		s_disconnect_keeps_handles);
+	nats_ut_run("disconnected: no handle and no broker call",
+		s_disconnected_no_broker_call);
+	nats_ut_run("broker down at startup: no broker call until it connects",
+		s_broker_down_at_start_no_broker_call);
 	nats_ut_run("NULL, empty and over-long bucket names are refused",
 		s_bad_names);
 	nats_ut_run("no handle without a registered pool", s_no_connection_no_handle);

@@ -193,6 +193,7 @@ static char kv_handles[64];
 static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 {
 	(void)js; (void)bucket;
+	nf.n_kv_bind_calls++;
 	if (nf.kv_bind_status != NATS_OK)
 		return nf.kv_bind_status;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_bind++ % (int)sizeof(kv_handles)];
@@ -201,6 +202,7 @@ static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 static natsStatus f_CreateKeyValue(kvStore **kv, jsCtx *js, kvConfig *cfg)
 {
 	(void)js; (void)cfg;
+	nf.n_kv_create_calls++;
 	*kv = (kvStore *)&kv_handles[nf.n_kv_create++ % (int)sizeof(kv_handles)];
 	return NATS_OK;
 }

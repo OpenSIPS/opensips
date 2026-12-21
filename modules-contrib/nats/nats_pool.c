@@ -53,10 +53,10 @@
  *   nats_pool_register().  Multiple modules can register; configs are merged.
  * - **Connection state** (_nc, _js, _kv_cache) is process-local, created
  *   post-fork on first access via nats_pool_get().
- * - **KV lazy invalidation**: On reconnect, the _kv_stale atomic flag is set
- *   by the reconnect callback.  The next call to nats_pool_get_kv() detects
- *   this and clears the KV cache, forcing fresh handle creation.  This avoids
- *   calling any OpenSIPS APIs from the callback thread.
+ * - **KV lazy invalidation**: the reconnect callback bumps _reconnect_epoch.
+ *   The next call to nats_pool_get_kv() sees that the cached handles belong
+ *   to an older epoch and clears the KV cache, forcing fresh handle creation.
+ *   This avoids calling any OpenSIPS APIs from the callback thread.
  * - **Connection lifetime**: _nc is never destroyed or replaced after
  *   creation (except in nats_pool_destroy at shutdown).  nats.c handles
  *   reconnection internally; all derived objects (_js, kvStore, kvWatcher)
@@ -198,7 +198,8 @@ void nats_pool_bind_tls(const char *modname)
 }
 
 /* KV handle cache — maps bucket names to kvStore pointers.
- * Process-local; invalidated on reconnection via _kv_stale. */
+ * Process-local; the handles are those of epoch _kv_epoch, and are destroyed
+ * once nats_pool_get_kv() finds that _reconnect_epoch moved on. */
 typedef struct {
 	char     bucket[128];
 	kvStore *kv;
@@ -206,6 +207,17 @@ typedef struct {
 
 static kv_cache_entry _kv_cache[NATS_POOL_MAX_KV_BUCKETS];
 static int            _kv_cache_cnt = 0;
+static int            _kv_epoch = 0;
+
+/* Main thread only: destroy the cached KV handles. */
+static void pool_kv_cache_clear(void)
+{
+	int i;
+
+	for (i = 0; i < _kv_cache_cnt; i++)
+		nats_dl.kvStore_Destroy(_kv_cache[i].kv);
+	_kv_cache_cnt = 0;
+}
 
 /* See nats_pool.h — module-tunable shutdown drain timeout, ms. */
 int nats_pool_drain_timeout_ms = 5000;
@@ -628,29 +640,6 @@ err_free_partial:
  * logging, etc.) in a safe context.
  * ---------------------------------------------------------------- */
 
-/**
- * KV stale flag — lazy invalidation for the KV handle cache.
- *
- * This flag implements a producer-consumer pattern across thread boundaries:
- *
- * - Producer (nats.c I/O thread): The disconnect and reconnect callbacks
- *   set this flag to 1 via atomic_store() when the connection state changes.
- *   KV handles may reference stale server-side state (streams, consumers)
- *   after a reconnection, so they must be recreated.
- *
- * - Consumer (OpenSIPS process thread): nats_pool_get_kv() checks this flag
- *   using atomic_exchange(&_kv_stale, 0), which atomically reads the value
- *   and clears it in one operation.  This prevents the Time-Of-Check to
- *   Time-Of-Use (TOCTOU) race that existed with the prior volatile
- *   read-then-write pattern, where a reconnect callback could set the
- *   flag between the read and the clear.
- *
- * Using atomic_int (C11) instead of volatile int because volatile only
- * prevents compiler reordering — it does not guarantee atomicity of
- * read-modify-write sequences or provide memory ordering between threads.
- */
-static atomic_int _kv_stale = 0;
-
 /*
  * Callback-thread-safe stderr emit.
  *
@@ -670,8 +659,10 @@ static void nats_pool_unsafe_log(const char *buf, size_t len)
 /**
  * Disconnect callback — called by nats.c I/O thread when the connection drops.
  *
- * Sets _connected to 0 and marks KV handles as stale.  Only uses atomic ops
- * and write() — no OpenSIPS APIs are safe here (see callback header comment).
+ * Sets _connected to 0.  The KV handles stay: their holders check them
+ * against the reconnect epoch, which a disconnect does not move.  Only uses
+ * atomic ops and write() — no OpenSIPS APIs are safe here (see callback
+ * header comment).
  *
  * @param nc       The NATS connection (provided by nats.c, unused).
  * @param closure  User closure (NULL, unused).
@@ -680,15 +671,14 @@ static void pool_disconnected_cb(natsConnection *nc, void *closure)
 {
 	/* safe: atomic op + raw write() — no OpenSIPS APIs */
 	atomic_store(&_connected, 0);
-	atomic_store(&_kv_stale, 1);  /* mark KV handles stale immediately on disconnect */
 	nats_pool_unsafe_log("NATS pool: disconnected\n", 24);
 }
 
 /**
  * Reconnect callback — called by nats.c I/O thread after a successful reconnect.
  *
- * Restores _connected, bumps the reconnect epoch (so modules can detect
- * reconnection), and marks KV handles as stale.  Logs the new server URL
+ * Bumps the reconnect epoch (so modules can detect the reconnection, and the
+ * pool its old KV handles) and restores _connected.  Logs the new server URL
  * via write() to stderr.
  *
  * Only atomic ops, nats.c APIs, and write() are used here — no OpenSIPS APIs.
@@ -710,9 +700,10 @@ static void pool_reconnected_cb(natsConnection *nc, void *closure)
 	url[0] = '\0';
 	nats_dl.natsConnection_GetConnectedUrl(nc, url, sizeof(url));
 	nats_redact_url(url, redacted, sizeof(redacted));
-	atomic_store(&_connected, 1);
+	/* the epoch first: whoever sees the connection up sees that its
+	 * handles are of an older epoch, too */
 	atomic_fetch_add(&_reconnect_epoch, 1);
-	atomic_store(&_kv_stale, 1);
+	atomic_store(&_connected, 1);
 
 	len = snprintf(buf, sizeof(buf),
 		"NATS pool: reconnected to %s\n", redacted);
@@ -1625,10 +1616,14 @@ jsCtx *nats_pool_get_js(void)
  * attempts to bind to an existing bucket on the server; if that fails,
  * creates a new bucket with the specified parameters.
  *
- * The cache is invalidated on reconnection via the _kv_stale atomic flag.
- * When a reconnect occurs, stale kvStore handles may reference outdated
- * server-side state (streams, consumers), so the cache is cleared and
- * fresh handles are obtained.
+ * The cache is invalidated when the reconnect epoch moves: after a
+ * reconnect, kvStore handles may reference outdated server-side state (the
+ * bucket may be gone), so the cache is cleared and fresh handles are
+ * obtained.  Until then a handle handed out stays valid, so a holder may
+ * use it as long as its epoch tag is current (nats_epoch.h).
+ *
+ * Without a connection there is no handle to be had: the call fails at
+ * once instead of waiting for a broker that cannot answer.
  *
  * @param bucket    KV bucket name (must be a valid NATS subject token).
  * @param replicas  Replication factor (used only when creating a new bucket).
@@ -1637,8 +1632,8 @@ jsCtx *nats_pool_get_js(void)
  * @return          kvStore pointer on success, NULL on error.
  *
  * Thread safety: Called from OpenSIPS process context only.
- * The KV cache is process-local.  The _kv_stale flag is set by the
- * reconnect callback (nats.c thread) and consumed here via atomic_exchange.
+ * The KV cache is process-local; the reconnect callback (nats.c thread)
+ * only bumps the epoch.
  */
 /* Read the bound bucket's backing-stream MaxAge (ns). */
 int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns)
@@ -1696,7 +1691,7 @@ int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps)
 kvStore *nats_pool_get_kv(const char *bucket, int replicas,
                           int history, int64_t ttl_secs)
 {
-	int i;
+	int i, epoch;
 	natsStatus s;
 	kvStore *kv = NULL;
 	kvConfig kvCfg;
@@ -1719,34 +1714,36 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 	if (!_js && !nats_pool_get_js())
 		return NULL;
 
-	/* Check if reconnection invalidated KV handles.
-	 *
-	 * atomic_exchange atomically reads the current value of _kv_stale
-	 * and sets it to 0 in a single operation.  This eliminates the
-	 * TOCTOU race that would exist with separate read-then-write:
-	 * a reconnect callback could set _kv_stale=1 between our read
-	 * and our clear, causing us to lose the invalidation signal.
+	if (!atomic_load(&_connected)) {
+		LM_DBG("NATS pool: disconnected; no KV handle for bucket '%s'\n",
+			bucket);
+		return NULL;
+	}
+
+	/* Check if a reconnection invalidated the KV handles.  The epoch is
+	 * the only signal, the same one the holders of a handle check: with a
+	 * second one (a "stale" flag) the pool could destroy a handle whose
+	 * holder still finds its epoch current, or hand out an old handle for
+	 * a new epoch.  A reconnect right after this read is seen by the next
+	 * call.
 	 *
 	 * libnats requires the caller to destroy kvStore handles when
 	 * done; see nats/nats.h kvStore_Destroy().  Earlier revisions
 	 * relied on refcounting to clean these up on reconnect, but the
 	 * public contract puts destruction on us, and skipping it leaks
 	 * one handle per bucket per reconnect event. */
-	if (atomic_exchange(&_kv_stale, 0)) {
-		for (i = 0; i < _kv_cache_cnt; i++) {
-			if (_kv_cache[i].kv) {
-				nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-				_kv_cache[i].kv = NULL;
-			}
+	epoch = atomic_load(&_reconnect_epoch);
+	if (epoch != _kv_epoch) {
+		if (_kv_cache_cnt > 0) {
+			pool_kv_cache_clear();
+			LM_NOTICE("NATS pool: KV cache cleared after reconnect\n");
 		}
-		_kv_cache_cnt = 0;
-		LM_NOTICE("NATS pool: KV cache cleared after reconnect\n");
+		_kv_epoch = epoch;
 	}
 
 	/* Check cache for an existing handle for this bucket */
 	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv &&
-		    strcmp(_kv_cache[i].bucket, bucket) == 0)
+		if (strcmp(_kv_cache[i].bucket, bucket) == 0)
 			return _kv_cache[i].kv;
 	}
 
@@ -1822,20 +1819,13 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 static void pool_prefork_teardown(void)
 {
 	natsStatus s;
-	int i;
 
 	if (process_no != 0 || !_lib_initialized)
 		return;
 
 	LM_INFO("NATS pool: closing the connection opened before fork; "
 		"each process connects on its own\n");
-	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv) {
-			nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-			_kv_cache[i].kv = NULL;
-		}
-	}
-	_kv_cache_cnt = 0;
+	pool_kv_cache_clear();
 	if (_js) {
 		nats_dl.jsCtx_Destroy(_js);
 		_js = NULL;
@@ -1850,7 +1840,6 @@ static void pool_prefork_teardown(void)
 			nats_dl.natsStatus_GetText(s));
 	_lib_initialized = 0;
 	atomic_store(&_connected, 0);
-	atomic_store(&_kv_stale, 1);
 	atomic_fetch_add(&_reconnect_epoch, 1);
 }
 
@@ -1915,13 +1904,7 @@ void nats_pool_destroy(void)
 	LM_INFO("NATS pool: destroying\n");
 
 	/* Step 1: Destroy KV handles (depend on _js) */
-	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv) {
-			nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-			_kv_cache[i].kv = NULL;
-		}
-	}
-	_kv_cache_cnt = 0;
+	pool_kv_cache_clear();
 
 	/* Step 2: Destroy JetStream context (depends on _nc).  First wait
 	 * (bounded) for outstanding async publishes to be acked, so events
@@ -2065,7 +2048,7 @@ void nats_pool_test_reset(void)
 	_lib_initialized = 0;
 	atomic_store(&_connected, 0);
 	atomic_store(&_reconnect_epoch, 0);
-	atomic_store(&_kv_stale, 0);
+	_kv_epoch = 0;
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;
