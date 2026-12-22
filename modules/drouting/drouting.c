@@ -957,7 +957,10 @@ static void dr_prob_handler(unsigned int ticks, void* param)
 
 
 		/* now send all the probs, outside the lock */
-		for( pack = pack_head ; pack ; pack=pack->next ) {
+		while (pack_head) {
+			pack = pack_head;
+			/* Advance before TM can take ownership or we free the probe */
+			pack_head = pack->next;
 
 			/* Execute the Dialog using the "request"-Method of the
 			 * TM-Module.*/
@@ -965,6 +968,7 @@ static void dr_prob_handler(unsigned int ticks, void* param)
 			  NULL, NULL,
 			  pack->sock?pack->sock:dr_probe_sock, &dlg)!=0) {
 				LM_ERR("failed to create new TM dlg\n");
+				shm_free(pack);
 				continue;
 			}
 			dlg->state = DLG_CONFIRMED;
