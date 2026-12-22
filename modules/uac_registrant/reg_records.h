@@ -30,7 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#include "../../lock_ops.h"
+#include "../../rw_locking.h"
 #include "../../statistics.h"
 #include "../../ut.h"
 #include "../../mem/shm_mem.h"
@@ -112,7 +112,23 @@ typedef struct record_coords {
 } record_coords_t;
 
 extern reg_table_t reg_htable;
+extern rw_lock_t *reg_reload_lock;
 extern unsigned int reg_hsize;
+
+/* Single-bucket access to the live table. Full scans take the read lock
+ * once around the scan and lock each bucket directly. */
+static inline void reg_lock_bucket(unsigned int i)
+{
+	lock_start_read(reg_reload_lock);
+	lock_get(&reg_htable[i].lock);
+}
+
+static inline void reg_unlock_bucket(unsigned int i)
+{
+	lock_release(&reg_htable[i].lock);
+	lock_stop_read(reg_reload_lock);
+}
+
 extern const stat_export_t reg_stats[];
 
 void *reg_alloc(size_t size);

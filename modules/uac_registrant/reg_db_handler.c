@@ -432,11 +432,17 @@ int load_reg_info_from_db(unsigned int mode, record_coords_t *coords)
 				uac_param.cluster_shtag.len, uac_param.cluster_shtag.s,
 				uac_param.cluster_id,
 				values[state_col].val.int_val);
-			lock_get(&reg_htable[uac_param.hash_code].lock);
+			/* A full reload owns the staging lists. Other loads update
+			 * the live bucket. */
+			if (mode != REG_DB_RELOAD)
+				reg_lock_bucket(uac_param.hash_code);
 			ret = add_record(&uac_param, &now, mode, coords);
-			lock_release(&reg_htable[uac_param.hash_code].lock);
+			if (mode != REG_DB_RELOAD)
+				reg_unlock_bucket(uac_param.hash_code);
 			if(ret<0) {
 				LM_ERR("can't load registrant\n");
+				if (mode == REG_DB_RELOAD)
+					goto error;
 				continue;
 			}
 		}
