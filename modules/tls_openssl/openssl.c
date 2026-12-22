@@ -97,7 +97,10 @@ int openssl_tls_var_validity(int ind, void *ssl, str *res);
 
 void tls_ctx_set_cert_store(void *ctx, void *src_ctx);
 int tls_ctx_set_cert_chain(void *ctx, void *src_ctx);
+int tls_ctx_set_pkey(void *ctx, void *src_ctx);
 int tls_ctx_set_pkey_file(void *ctx, char *pkey_file);
+void *tls_ctx_new(struct tls_domain *tls_dom);
+void tls_ctx_free(void *ctx);
 
 static const cmd_export_t cmds[] = {
 	{"load_tls_openssl", (cmd_function)load_tls_openssl,
@@ -334,7 +337,10 @@ static int load_tls_openssl(struct openssl_binds *binds)
 
 	binds->ctx_set_cert_store = tls_ctx_set_cert_store;
 	binds->ctx_set_cert_chain = tls_ctx_set_cert_chain;
+	binds->ctx_set_pkey = tls_ctx_set_pkey;
 	binds->ctx_set_pkey_file = tls_ctx_set_pkey_file;
+	binds->ctx_new = tls_ctx_new;
+	binds->ctx_free = tls_ctx_free;
 
 	return 1;
 }

@@ -40,12 +40,14 @@
 typedef struct web3_auth_api {
 	/**
 	 * Digest authentication function
+	 * Uses the auth module to validate credentials and nonces before Web3 verification.
+	 * The caller must enforce the To/From identity policy after success.
 	 * 
 	 * @param msg SIP message
 	 * @param realm Authentication realm
 	 * @param hftype Header field type (Authorization or Proxy-Authorization)
 	 * @param rmethod SIP method
-	 * @return 1 on success, -1 on failure
+	 * @return auth module result (AUTHORIZED on success, non-positive on failure)
 	 */
 	int (*digest_authenticate)(struct sip_msg *msg, str *realm,
 	                           hdr_types_t hftype, str *rmethod);

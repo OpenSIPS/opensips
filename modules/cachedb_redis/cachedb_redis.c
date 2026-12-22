@@ -50,6 +50,9 @@ int lazy_connect = 0;
 
 str cache_mod_name = str_init("redis");
 struct cachedb_url *redis_script_urls = NULL;
+#ifdef HAVE_REDIS_SSL
+struct openssl_binds openssl_api;
+#endif
 
 int set_connection(unsigned int type, void *val)
 {
@@ -201,6 +204,12 @@ static int mod_init(void)
 		LM_NOTICE("Unable to use TLS connections as libhiredis was not "
 			"compiled with TLS support!\n");
 		use_tls = 0;
+	}
+#endif
+#ifdef HAVE_REDIS_SSL
+	if (use_tls && load_tls_openssl_api(&openssl_api) != 0) {
+		LM_ERR("failed to load tls_openssl API!\n");
+		return -1;
 	}
 #endif
 	if (use_tls && load_tls_mgm_api(&tls_api) != 0) {

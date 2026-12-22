@@ -136,6 +136,7 @@ enum request_method {
                                       * b2b into standalone pkg memory, no
                                       * longer sharing the transaction clone
                                       * (GH#3796) */
+#define FL_NO_AUTO_100       (1<<26) /* do not send the automatic 100 Trying */
 
 /* define the # of unknown URI parameters to parse */
 #define URI_MAX_U_PARAMS 10
@@ -359,6 +360,8 @@ struct sip_msg {
 	struct timeval time;
 
 	struct msg_callback *msg_cb;
+	/* Replacement message buffer allocated from pkg memory, if any. */
+	char *pkg_buf;
 };
 
 
@@ -377,9 +380,7 @@ extern int sdp_get_custom_body(struct sip_msg *msg, str *body);
 int parse_msg_opt(char* buf, unsigned int len, struct sip_msg* msg,
 		int free_on_err);
 
-#define parse_headers(msg, flags,next) 	parse_headers_aux(msg,flags,next, 1)
-
-int parse_headers_aux(struct sip_msg* msg, hdr_flags_t flags, int next, int sip_well_known_parse);
+int parse_headers(struct sip_msg *msg, hdr_flags_t flags, int next);
 
 #define get_hdr_field(buf,end,hdr)	get_hdr_field_aux(buf,end,hdr,1)
 
@@ -431,17 +432,11 @@ inline static int char_msg_val( struct sip_msg *msg, char *cv )
 }
 
 
-/* returns the body of the SIP message (if none, an empty body will be returned)
- */
-inline static int get_body(struct sip_msg *msg, str *body)
+/* Return the body from the original message buffer, before any SDP edits. */
+inline static int get_received_body(struct sip_msg *msg, str *body)
 {
 	unsigned int hdrs_len;
 	int ct_len;
-
-	if (sdp_get_custom_body(msg, body) == 0) {
-		LM_DBG("found custom 'SDP ops' body, len: %d\n", body->len);
-		return 0;
-	}
 
 	if ( parse_headers(msg,HDR_EOH_F, 0)==-1 )
 		return -1;
@@ -482,6 +477,14 @@ inline static int get_body(struct sip_msg *msg, str *body)
 	}
 
 	return 0;
+}
+
+/* Return the current body, including any SDP edits. */
+inline static int get_body(struct sip_msg *msg, str *body)
+{
+	if (sdp_get_custom_body(msg, body) == 0)
+		return 0;
+	return get_received_body(msg, body);
 }
 
 /*

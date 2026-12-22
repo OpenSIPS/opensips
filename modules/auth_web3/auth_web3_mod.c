@@ -77,13 +77,14 @@ char *web3_ens_rpc_url = NULL;
 int web3_contract_debug_mode = 1;
 int web3_rpc_timeout = 10;
 
-/* Base auth module API - removed for OpenSIPS compatibility */
+/* Base auth module API */
+auth_api_t web3_auth_api;
 
 /* Function prototypes for exported functions */
-static int w_web3_www_authenticate(struct sip_msg *msg, char *realm,
-                                   char *method, char *param3, char *param4, char *param5, char *param6);
-static int w_web3_proxy_authenticate(struct sip_msg *msg, char *realm,
-                                     char *method, char *param3, char *param4, char *param5, char *param6);
+static int w_web3_www_authenticate(struct sip_msg *msg, str *realm,
+                                   str *method, char *param3, char *param4, char *param5, char *param6);
+static int w_web3_proxy_authenticate(struct sip_msg *msg, str *realm,
+                                     str *method, char *param3, char *param4, char *param5, char *param6);
 
 /*
  * Exported functions
@@ -113,6 +114,14 @@ static param_export_t params[] = {
     {"rpc_timeout", INT_PARAM, &web3_rpc_timeout},
     {0, 0, 0}};
 
+static const dep_export_t deps = {
+    {
+        { MOD_TYPE_DEFAULT, "auth", DEP_ABORT },
+        { MOD_TYPE_NULL, NULL, 0 },
+    },
+    { { NULL, NULL } },
+};
+
 /*
  * Module interface
  */
@@ -122,7 +131,7 @@ struct module_exports exports = {
 	MODULE_VERSION,         /* module version */
 	DEFAULT_DLFLAGS,        /* dlopen flags */
 	0,                      /* load function */
-	NULL,                   /* OpenSIPS module dependencies */
+	&deps,                  /* OpenSIPS module dependencies */
 	cmds,                   /* exported functions */
 	0,                      /* exported async cmds */
 	params,                 /* param exports */
@@ -142,6 +151,14 @@ struct module_exports exports = {
  * Module initialization function
  */
 static int mod_init(void) {
+  bind_auth_t bind_auth;
+
+  bind_auth = (bind_auth_t)find_export("bind_auth", 0);
+  if (!bind_auth || bind_auth(&web3_auth_api) < 0) {
+    LM_ERR("failed to bind auth module API\n");
+    return -1;
+  }
+
   LM_INFO("Authentication module initializing");
 
   /* Initialize curl globally */
@@ -280,45 +297,37 @@ static void init_config_from_env(void) {
 /*
  * WWW authentication wrapper function
  */
-static int w_web3_www_authenticate(struct sip_msg *msg, char *realm,
-                                   char *method, char *param3, char *param4, char *param5, char *param6) {
-  str srealm = {0, 0};
+static int w_web3_www_authenticate(struct sip_msg *msg, str *realm,
+                                   str *method, char *param3, char *param4, char *param5, char *param6) {
   str smethod = {0, 0};
 
-  srealm.s = realm;
-  srealm.len = strlen(realm);
-
-  if (srealm.len == 0) {
+  if (realm->len == 0) {
     LM_ERR("invalid realm value - empty content");
-    return -1;
+    return AUTH_ERROR;
   }
 
   /* Always use the actual SIP method from the message, not the config parameter */
   smethod = msg->first_line.u.request.method;
-  return web3_digest_authenticate(msg, &srealm, HDR_AUTHORIZATION_T, &smethod);
+  return web3_digest_authenticate(msg, realm, HDR_AUTHORIZATION_T, &smethod);
 }
 
 /*
  * Proxy authentication wrapper function
  */
-static int w_web3_proxy_authenticate(struct sip_msg *msg, char *realm,
-                                     char *method, char *param3, char *param4, char *param5, char *param6) {
-  str srealm = {0, 0};
+static int w_web3_proxy_authenticate(struct sip_msg *msg, str *realm,
+                                     str *method, char *param3, char *param4, char *param5, char *param6) {
   str smethod = {0, 0};
 
-  srealm.s = realm;
-  srealm.len = strlen(realm);
-
-  if (srealm.len == 0) {
+  if (realm->len == 0) {
     LM_ERR("invalid realm value - empty content");
-    return -1;
+    return AUTH_ERROR;
   }
 
 
   /* Always use the actual SIP method from the message, not the config parameter */
   smethod = msg->first_line.u.request.method;
 
-  return web3_digest_authenticate(msg, &srealm, HDR_PROXYAUTH_T, &smethod);
+  return web3_digest_authenticate(msg, realm, HDR_PROXYAUTH_T, &smethod);
 }
 
 

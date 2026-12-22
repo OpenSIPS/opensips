@@ -267,8 +267,30 @@ int free_tm_dlg(dlg_t *td)
 	{
 		if(td->route_set)
 			free_rr(&td->route_set);
+		if(td->rem_target.s)
+			pkg_free(td->rem_target.s);
 		pkg_free(td);
 	}
+	return 0;
+}
+
+/* dlg_update_contact() replaces the leg's contact under the dialog lock and
+ * frees the old one, possibly from another process, while the request built
+ * here still uses rem_target until it is sent: work on a private copy */
+static int dlg_copy_rem_target(struct dlg_cell *cell, int leg, dlg_t *td)
+{
+	dlg_lock_dlg(cell);
+	if (cell->legs[leg].contact.s==0 || cell->legs[leg].contact.len==0){
+		dlg_unlock_dlg(cell);
+		LM_ERR("no contact available\n");
+		return -1;
+	}
+	if (pkg_str_dup(&td->rem_target, &cell->legs[leg].contact) < 0) {
+		dlg_unlock_dlg(cell);
+		LM_ERR("out of pkg memory\n");
+		return -1;
+	}
+	dlg_unlock_dlg(cell);
 	return 0;
 }
 
@@ -320,11 +342,8 @@ after_strcseq:
 	}
 
 	/*remote target--- Request URI*/
-	if (cell->legs[dst_leg].contact.s==0 || cell->legs[dst_leg].contact.len==0){
-		LM_ERR("no contact available\n");
+	if (dlg_copy_rem_target(cell, dst_leg, td) < 0)
 		goto error;
-	}
-	td->rem_target = cell->legs[dst_leg].contact;
 
 	td->rem_uri = (dst_leg==DLG_CALLER_LEG)? *dlg_leg_from_uri(cell,dst_leg):
 					 *dlg_leg_to_uri(cell,dst_leg);
@@ -400,11 +419,8 @@ dlg_t * build_dialog_info(struct dlg_cell * cell, int dst_leg, int src_leg,
 	}
 
 	/*remote target--- Request URI*/
-	if (cell->legs[dst_leg].contact.s==0 || cell->legs[dst_leg].contact.len==0){
-		LM_ERR("no contact available\n");
+	if (dlg_copy_rem_target(cell, dst_leg, td) < 0)
 		goto error;
-	}
-	td->rem_target = cell->legs[dst_leg].contact;
 
 	td->rem_uri = (dst_leg==DLG_CALLER_LEG)? *dlg_leg_from_uri(cell,dst_leg):
 					 *dlg_leg_to_uri(cell,dst_leg);
@@ -437,6 +453,8 @@ static dlg_t *build_prack_dialog_info(struct dlg_cell *cell, struct sip_msg *rpl
 	unsigned int skip_rrs = 0;
 	contact_t *ct = NULL;
 	contact_body_t *parsed_body = NULL;
+	struct cell *t;
+	rr_t *rr = NULL;
 
 	if ((!rpl->cseq && parse_headers(rpl, HDR_CSEQ_F, 0) < 0) || !rpl->cseq ||
 			!rpl->cseq->parsed) {
@@ -501,18 +519,37 @@ static dlg_t *build_prack_dialog_info(struct dlg_cell *cell, struct sip_msg *rpl
 		LM_ERR("failed to parse record route headers in provisional reply\n");
 		goto error;
 	}
+	/* the route set towards the callee holds only the RRs added downstream:
+	 * skip the ones received with the INVITE and our own, as for the 2xx */
+	if (!(cell->mod_flags & TOPOH_ONGOING)) {
+		t = d_tmb.t_gett();
+		skip_rrs = cell->from_rr_nb;
+		if (t && t != T_UNDEFINED)
+			skip_rrs += TM_BRANCH(t, d_tmb.get_branch_index()).added_rr;
+	}
 	if (rpl->record_route &&
 			print_rr_body(rpl->record_route, &rr_set, 1, 0, &skip_rrs) != 0) {
 		LM_ERR("failed to print route records from provisional reply\n");
 		goto error;
 	}
-	if (rr_set.s && rr_set.len &&
-			parse_rr_body(rr_set.s, rr_set.len, &td->route_set) != 0) {
-		LM_ERR("failed to parse route set from provisional reply\n");
-		goto error;
+	/* rr_set is freed below, so td must keep its own copy of the route set */
+	if (rr_set.s && rr_set.len) {
+		if (parse_rr_body(rr_set.s, rr_set.len, &rr) != 0) {
+			LM_ERR("failed to parse route set from provisional reply\n");
+			goto error;
+		}
+		if (duplicate_rr(&td->route_set, rr, 0) != 0) {
+			LM_ERR("failed to duplicate route set from provisional reply\n");
+			free_rr(&rr);
+			goto error;
+		}
+		free_rr(&rr);
 	}
 
-	td->rem_target = contact;
+	if (pkg_str_dup(&td->rem_target, &contact) < 0) {
+		LM_ERR("out of pkg memory\n");
+		goto error;
+	}
 	td->rem_uri = (dst_leg == DLG_CALLER_LEG) ? *dlg_leg_from_uri(cell, dst_leg) :
 			*dlg_leg_to_uri(cell, dst_leg);
 	td->loc_uri = (dst_leg == DLG_CALLER_LEG) ? *dlg_leg_to_uri(cell, dst_leg) :
@@ -747,6 +784,7 @@ static inline int send_leg_bye(struct dlg_cell *cell, int dst_leg, int src_leg,
 err1:
 	unref_dlg(cell, 1);
 err:
+	free_tm_dlg(dialog_info);
 	return -1;
 }
 
@@ -950,8 +988,10 @@ int send_leg_msg(struct dlg_cell *dlg,str *method,int src_leg,int dst_leg,
 		(dst_leg==DLG_CALLER_LEG)?"caller":"callee", dst_leg);
 
 	/* set new processing context */
-	if (push_new_processing_context( dlg, &old_ctx, &new_ctx, NULL)!=0)
+	if (push_new_processing_context( dlg, &old_ctx, &new_ctx, NULL)!=0) {
+		free_tm_dlg(dialog_info);
 		return -1;
+	}
 
 	ctx_lastdstleg_set(dst_leg);
 

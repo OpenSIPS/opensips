@@ -812,6 +812,7 @@ int dlg_replicated_value(bin_packet_t *packet)
 			DLG_BIN_POP(str, packet, val.s, malformed);
 			break;
 		case DLG_VAL_TYPE_INT:
+		case DLG_VAL_TYPE_BOOL:
 			DLG_BIN_POP(int, packet, val.n, malformed);
 			break;
 		default:
@@ -826,10 +827,12 @@ int dlg_replicated_value(bin_packet_t *packet)
 
 	dlg = lookup_dlg_unsafe(h_entry, h_id);
 	if (!dlg) {
+		/* not created here yet, or already deleted: nothing to update,
+		 * as for the delete and cseq packets above */
 		LM_DBG("dialog not found (callid: |%.*s| [%u:%d]\n",
 				call_id.len, call_id.s, h_id, h_entry);
 		dlg_unlock(d_table, d_entry);
-		return -1;
+		return 0;
 	}
 
 	if (dlg->state == DLG_STATE_DELETED) {
@@ -1142,6 +1145,7 @@ void replicate_dialog_value(struct dlg_cell *dlg, str *name, int_str *val, int t
 			bin_push_str(&packet, &val->s);
 			break;
 		case DLG_VAL_TYPE_INT:
+		case DLG_VAL_TYPE_BOOL:
 			bin_push_int(&packet, val->n);
 			break;
 		default:

@@ -178,6 +178,7 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 {
 	str tls_dom_name;
 	SSL *ssl;
+	void *ssl_ctx;
 	struct tls_domain *d;
 
 	if (tls_dom == NULL || *tls_dom == NULL) {
@@ -206,7 +207,15 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 		d = *tls_dom;
 	}
 
-	ssl = SSL_new(((void**)d->ctx)[process_no]);
+	ssl_ctx = openssl_api.ctx_new(d);
+	if (!ssl_ctx) {
+		LM_ERR("failed to create TLS context\n");
+		tls_api.release_domain(*tls_dom);
+		return -1;
+	}
+
+	ssl = SSL_new(ssl_ctx);
+	openssl_api.ctx_free(ssl_ctx);
 	if (!ssl) {
 		LM_ERR("failed to create SSL structure (%d:%s)\n", errno, strerror(errno));
 		tls_print_errstack();
@@ -216,6 +225,7 @@ static int redis_init_ssl(char *url_extra_opts, redisContext *ctx,
 
 	if (redisInitiateSSL(ctx, ssl) != REDIS_OK) {
 		printf("Failed to init Redis SSL: %s\n", ctx->errstr);
+		SSL_free(ssl);
 		tls_api.release_domain(*tls_dom);
 		return -1;
 	}
@@ -310,7 +320,9 @@ int redis_connect(redis_con *con)
 {
 	redisContext *ctx;
 	redisReply *rpl;
+#ifdef HAVE_REDIS_SSL
 	struct tls_domain *tls_dom = NULL;
+#endif
 
 	/* Unix socket: skip cluster probe, force single instance */
 	if (con->flags & REDIS_UNIX_SOCKET) {
@@ -476,8 +488,10 @@ int redis_connect(redis_con *con)
 
 	redisFree(ctx);
 
+#ifdef HAVE_REDIS_SSL
 	if (use_tls && tls_dom)
 		tls_api.release_domain(tls_dom);
+#endif
 
 	con->flags |= REDIS_INIT_NODES;
 
@@ -493,8 +507,10 @@ int redis_connect(redis_con *con)
 
 error:
 	redisFree(ctx);
+#ifdef HAVE_REDIS_SSL
 	if (use_tls && tls_dom)
 		tls_api.release_domain(tls_dom);
+#endif
 	return -1;
 }
 

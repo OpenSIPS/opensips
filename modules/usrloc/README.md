@@ -1340,8 +1340,9 @@ existing full-dump behavior is preserved.
 
 Parameters:
 
-- *brief* (integer, optional): when nonzero, only AoRs are returned
-  without contact details.
+- *brief* - (positive number, optional): if higher than 0, a brief dump 
+  will be done (only AOR and contacts, with no other details); if 0 (or missing),
+  the full detailed listing of the registered contact is done.
 - *aor_prefix* (string, optional): only include AoRs beginning with this
   **case-sensitive** prefix. An empty prefix matches all AoRs.
 - *limit* (positive integer): maximum number of AoR records to return.

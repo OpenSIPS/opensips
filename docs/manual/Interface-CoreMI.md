@@ -348,6 +348,38 @@ Examples of usage:
 
 ```
 
+### which_aliases
+
+Lists all registered MI command aliases and the canonical command each alias
+resolves to.
+
+**Arguments**:
+* *alias* (optional) - an MI alias to resolve to its canonical command
+
+**Output**: without an argument, an array of objects containing `alias` and
+`command`; with an *alias*, the canonical command name as a string.
+
+Example of usage:
+```bash
+
+    $ opensips-mi which_aliases
+    [
+        {
+            "alias": "ul_dump",
+            "command": "usrloc:ul_dump"
+        }
+    ]
+
+```
+
+Resolve one alias:
+```bash
+
+    $ opensips-mi which_aliases ps
+    "core:ps"
+
+```
+
 ### xlog_level [level]
 Get or set the global xlogging level in OpenSIPS processes. If no argument is passed to the **xlog_level** command, it will print the current **xlog_level**. If a logging **level** is given, it will be globally set for all OpenSIPS processes.
 
@@ -954,7 +986,7 @@ Examples of usage:
 ## Memory
 
 ### mem:pkg_dump
-Triggers a pkg memory dump for a given process. The memory dump will written to OpenSIPS's log (syslog or stderr) using the 'memdump' logging level. The global 'memdump' log level may be overwritten by a custom value provided as argument to this command.  
+Triggers a pkg memory dump for a given process. The memory dump will be written to OpenSIPS's log (syslog or stderr) using the `memdump` logging level. The global `memdump` log level may be overridden by a custom value provided as an argument to this command.
 
 **Arguments**:
 * *pid* - the PID of the process to perform the pkg dump
@@ -986,7 +1018,7 @@ Examples of usage:
 ```
 
 ### mem:shm_dump
-Triggers a shm memory dump. The memory dump will written to OpenSIPS's log (syslog or stderr) using the 'memdump' logging level. The global 'memdump' log level may be overwritten by a custom value provided as argument to this command.  
+Triggers a shm memory dump. The memory dump will be written to OpenSIPS's log (syslog or stderr) using the `memdump` logging level. The global `memdump` log level may be overridden by a custom value provided as an argument to this command.
 
 **Arguments**:
 * *log_level* (optional) - a log level to be used for this dump

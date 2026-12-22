@@ -27,6 +27,7 @@
 #include "../../lib/cJSON.h"
 #include "../../data_lump.h"
 #include "../../data_lump_rpl.h"
+#include "../../sdp_ops.h"
 #include "../b2b_logic/b2b_load.h"
 #include "../../parser/parse_to.h"
 #include "../../route.h"
@@ -181,9 +182,9 @@ struct rtp_relay_ctx *rtp_relay_get_ctx(void)
 	t = t==T_UNDEFINED ? NULL : t;
 
 	if (ctx) {
-		/* if it is local, and we have transaction, move it in transaction */
-		if (t && RTP_RELAY_GET_MSG_CTX()) {
-			RTP_RELAY_CTX_REF(ctx);
+		/* if it is local, and we have transaction, move it in transaction,
+		 * together with the message context's reference */
+		if (t && RTP_RELAY_GET_MSG_CTX() == ctx) {
 			RTP_RELAY_PUT_TM_CTX(t, ctx);
 			RTP_RELAY_PUT_CTX(NULL);
 		}
@@ -193,8 +194,8 @@ struct rtp_relay_ctx *rtp_relay_get_ctx(void)
 	if (!ctx)
 		return NULL;
 
+	/* the initial reference belongs to the holder we store ctx in */
 	if (t) {
-		RTP_RELAY_CTX_REF(ctx);
 		RTP_RELAY_PUT_TM_CTX(t, ctx);
 	} else {
 		RTP_RELAY_PUT_CTX(ctx);
@@ -277,6 +278,8 @@ static void rtp_relay_ctx_free(struct rtp_relay_ctx *ctx)
 		shm_free(ctx->flags.s);
 	if (ctx->delete.s)
 		shm_free(ctx->delete.s);
+	if (ctx->node.s)
+		shm_free(ctx->node.s);
 
 	list_for_each_safe(it, safe, &ctx->sessions)
 		rtp_relay_ctx_free_sess(ctx, list_entry(it, struct rtp_relay_sess, list));
@@ -342,7 +345,10 @@ static void rtp_relay_b2b_end(void *param)
 		return;
 	RTP_RELAY_CTX_LOCK(ctx);
 	if (rtp_relay_ctx_established(ctx)) {
-		rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
+		/* the established session is gone if a re-INVITE that reused it
+		 * (a bridge) failed: its media was deleted along with it */
+		if (ctx->established)
+			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_start_write(rtp_relay_contexts_lock);
 		list_del(&ctx->list);
@@ -462,9 +468,13 @@ static void rtp_relay_reqin(struct cell* t, int type, struct tmcb_params *ps)
 		return;
 	}
 
-	RTP_RELAY_CTX_REF(ctx);
+	/* move the message context's reference in the transaction; any other
+	 * holder (dialog, B2B) keeps its own, so take a new one */
+	if (RTP_RELAY_GET_MSG_CTX() == ctx)
+		RTP_RELAY_PUT_CTX(NULL);
+	else
+		RTP_RELAY_CTX_REF(ctx);
 	RTP_RELAY_PUT_TM_CTX(t, ctx);
-	RTP_RELAY_PUT_CTX(NULL);
 }
 
 /* indicates if the new request branch id has been computed */
@@ -575,6 +585,10 @@ static struct rtp_relay_sess *rtp_relay_new_sess(struct rtp_relay_ctx *ctx,
 	sess->relay = relay;
 	if (set)
 		sess->server.set = *set;
+	if (ctx->node.len && shm_str_dup(&sess->server.node, &ctx->node) < 0) {
+		rtp_relay_ctx_free_sess(ctx, sess);
+		return NULL;
+	}
 	rtp_relay_fill_sess_leg(ctx, sess, RTP_RELAY_CALLER, tag, index);
 	rtp_relay_fill_sess_leg(ctx, sess, RTP_RELAY_CALLEE, NULL, index);
 	list_add(&sess->list, &ctx->sessions);
@@ -1157,6 +1171,9 @@ static int rtp_relay_replace_body(struct sip_msg *msg, str *body)
 	if (!oldbody)
 		return -1;
 
+	if (have_sdp_ops(msg))
+		return replace_custom_sdp(msg, body);
+
 	anchor = del_lump(msg, oldbody->s - msg->buf, oldbody->len, 0);
 	if (!anchor) {
 		LM_ERR("del_lump failed\n");
@@ -1228,6 +1245,10 @@ static int rtp_relay_offer(struct rtp_relay_session *info,
 			RTP_RELAY_FLAGS(leg, RTP_RELAY_FLAGS_SELF),
 			RTP_RELAY_FLAGS(RTP_RELAY_PEER(leg), RTP_RELAY_FLAGS_PEER)) < 0) {
 		LM_ERR("could not engage offer!\n");
+		return -1;
+	}
+	if (shm_str_sync(&ctx->node, &sess->server.node) < 0) {
+		LM_ERR("could not update the RTP relay context node\n");
 		return -1;
 	}
 	if (body && body == &ret_body) {
@@ -1485,24 +1506,54 @@ static void rtp_relay_delete_ctx(struct rtp_relay_ctx *ctx,
 	rtp_relay_delete(&info, ctx, sess, leg);
 }
 
+/* fetch the From tag of a request; a request cloned by tm in shared memory
+ * (e.g. the local BYE of a dialog ended by OpenSIPS, given by the dialog
+ * module to the DLGCB_TERMINATED callbacks) is not parsed directly: its
+ * parsed From would be allocated in this process' private memory, hooked
+ * into the shared clone and never released (same as tracer, see #3038) */
+static int rtp_relay_get_from_tag(struct sip_msg *msg, str *tag)
+{
+	struct to_body from_b;
+
+	if (!(msg->msg_flags & FL_SHM_CLONE)) {
+		if (parse_headers(msg, HDR_FROM_F, 0) < 0 || !msg->from ||
+				parse_from_header(msg) < 0)
+			return -1;
+		*tag = get_from(msg)->tag_value;
+		return 0;
+	}
+	/* the headers of a shm clone are already found - only parse the body */
+	if (!msg->from)
+		return -1;
+	if (get_from(msg)) {
+		*tag = get_from(msg)->tag_value;
+		return 0;
+	}
+	parse_to(msg->from->body.s, msg->from->body.s + msg->from->body.len + 1,
+			&from_b);
+	if (from_b.error == PARSE_ERROR)
+		return -1;
+	*tag = from_b.tag_value;
+	free_to_params(&from_b);
+	return 0;
+}
+
 static int rtp_relay_indlg_get_type(struct sip_msg *msg,
 		struct rtp_relay_ctx *ctx)
 {
 	int ltype;
 	struct rtp_relay_leg *leg;
+	str tag;
 	if (!ctx->established)
 		return -1;
-	if (parse_headers(msg, HDR_FROM_F, 0) < 0 || !msg->from ||
-			parse_from_header(msg) < 0 || !get_from(msg)->tag_value.len) {
+	if (rtp_relay_get_from_tag(msg, &tag) < 0 || !tag.len) {
 		LM_ERR("bad request or missing From header\n");
 		return -1;
 	}
-	leg = rtp_relay_get_leg(ctx, &get_from(msg)->tag_value,
-			RTP_RELAY_ALL_BRANCHES);
+	leg = rtp_relay_get_leg(ctx, &tag, RTP_RELAY_ALL_BRANCHES);
 	if (!leg)
 		return -1;
-	if (!leg->tag.s && shm_str_sync(&leg->tag,
-			&get_from(msg)->tag_value) < 0) {
+	if (!leg->tag.s && shm_str_sync(&leg->tag, &tag) < 0) {
 		LM_ERR("could not store From tag\n");
 		return -1;
 	}
@@ -1739,7 +1790,7 @@ static int rtp_relay_sess_success(struct rtp_relay_ctx *ctx,
 	rtp_sess_set_success(sess);
 	ctx->established = sess;
 
-	dlg = rtp_relay_dlg.get_dlg();
+	dlg = rtp_relay_dlg_ctx_idx != -1 ? rtp_relay_dlg.get_dlg() : NULL;
 	if (!dlg) {
 		LM_ERR("could not find dialog!\n");
 		return -1;
@@ -1875,6 +1926,26 @@ static int rtp_relay_ctx_leg_reply(struct rtp_relay_ctx *ctx, struct sip_msg *ms
 	return ret;
 }
 
+/* a session engaged for all the branches also covers the ones the failure
+ * route may still create (digest retry, failover), so a failed branch must
+ * not destroy it: release the media of the failed attempt and forget its
+ * callee, and the next branch that is forwarded makes a fresh offer */
+static void rtp_relay_sess_failed_branch(struct rtp_relay_ctx *ctx,
+		struct rtp_relay_sess *sess, struct sip_msg *rpl, struct sip_msg *req)
+{
+	struct rtp_relay_session info;
+
+	if (!rtp_sess_late(sess)) {
+		memset(&info, 0, sizeof info);
+		info.msg = (rpl == FAKED_REPLY ? req : rpl);
+		rtp_relay_delete(&info, ctx, sess, RTP_RELAY_CALLEE);
+		rtp_sess_reset_ongoing(sess);
+	}
+	/* the tag belongs to the branch that failed */
+	if (sess->legs[RTP_RELAY_CALLEE])
+		shm_str_clean(&sess->legs[RTP_RELAY_CALLEE]->tag);
+}
+
 static void rtp_relay_ctx_initial_cb(struct cell* t, int type, struct tmcb_params *p)
 {
 	struct rtp_relay_session info;
@@ -1901,6 +1972,11 @@ static void rtp_relay_ctx_initial_cb(struct cell* t, int type, struct tmcb_param
 				LM_DBG("disabled and/or pending session %d/%d\n",
 						rtp_sess_disabled(sess), rtp_sess_pending(sess));
 				goto end;
+			}
+			if (type == TMCB_ON_FAILURE &&
+					sess->index == RTP_RELAY_ALL_BRANCHES) {
+				rtp_relay_sess_failed_branch(ctx, sess, p->rpl, p->req);
+				break;
 			}
 			rtp_relay_fill_sess_leg(ctx, sess, RTP_RELAY_CALLEE,
 					NULL, rtp_relay_ctx_branch());
@@ -1982,11 +2058,15 @@ int rtp_relay_ctx_engage(struct sip_msg *msg,
 	if (route_type != LOCAL_ROUTE) {
 		if (!rtp_relay_ctx_engaged(ctx)) {
 
-			/* handles the replies to the original INVITE */
+			/* handles the replies to the original INVITE; the callback
+			 * owns its reference, as it may be released even if no
+			 * transaction is ever created (i.e. stateless reply) */
+			RTP_RELAY_CTX_REF_UNSAFE(ctx, 1);
 			if (rtp_relay_tmb.register_tmcb(msg, 0,
 					TMCB_RESPONSE_FWDED|TMCB_REQUEST_FWDED|TMCB_ON_FAILURE,
 					rtp_relay_ctx_initial_cb, ctx, rtp_relay_ctx_release)!=1) {
 				LM_ERR("failed to install TM reply callback\n");
+				RTP_RELAY_CTX_REF_UNSAFE(ctx, -1);
 				return -1;
 			}
 			if (rtp_relay_dlg_ctx_idx >= 0)
@@ -2160,7 +2240,35 @@ struct rtp_relay_tmp {
 	struct rtp_async_param *param;
 	struct dlg_cell *dlg;
 	struct list_head list;
+	/* protects refs, released and the release of the fields above */
+	gen_lock_t lock;
+	/* one reference for the owner + one per in-flight re-INVITE transaction:
+	 * a late or crossing reply may still reach the callback after the tmp
+	 * was released */
+	int refs;
+	int released;
 };
+
+static void rtp_relay_tmp_ref(struct rtp_relay_tmp *tmp)
+{
+	lock_get(&tmp->lock);
+	tmp->refs++;
+	lock_release(&tmp->lock);
+}
+
+static void rtp_relay_tmp_unref(void *param)
+{
+	struct rtp_relay_tmp *tmp = (struct rtp_relay_tmp *)param;
+	int refs;
+
+	lock_get(&tmp->lock);
+	refs = --tmp->refs;
+	lock_release(&tmp->lock);
+	if (refs == 0) {
+		lock_destroy(&tmp->lock);
+		shm_free(tmp);
+	}
+}
 
 static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 		int set, str *node)
@@ -2171,7 +2279,9 @@ static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 		LM_ERR("could not allocate temporary ctx\n");
 		return NULL;
 	}
-	tmp->state = 0;
+	memset(tmp, 0, sizeof *tmp);
+	lock_init(&tmp->lock);
+	tmp->refs = 1;
 	tmp->ctx = ctx;
 	/* create a new session, similar to the existing one */
 	tmp->sess = rtp_relay_dup_sess(ctx, ctx->established);
@@ -2192,6 +2302,7 @@ static struct rtp_relay_tmp *rtp_relay_new_tmp(struct rtp_relay_ctx *ctx,
 error:
 	if (tmp->sess)
 		rtp_relay_ctx_free_sess(ctx, tmp->sess);
+	lock_destroy(&tmp->lock);
 	shm_free(tmp);
 	return NULL;
 }
@@ -2201,6 +2312,14 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 	int ret;
 	struct rtp_async_param *p;
 	struct rtp_relay_sess *del_sess = NULL;
+
+	lock_get(&tmp->lock);
+	if (tmp->released) {
+		lock_release(&tmp->lock);
+		LM_DBG("re-INVITE context already released\n");
+		return 0;
+	}
+	tmp->released = 1;
 
 	RTP_RELAY_CTX_LOCK(tmp->ctx);
 	rtp_relay_ctx_reset_pending(tmp->ctx);
@@ -2258,7 +2377,12 @@ static int rtp_relay_release_tmp(struct rtp_relay_tmp *tmp, int success)
 	}
 	if (tmp->dlg)
 		rtp_relay_dlg.dlg_unref(tmp->dlg, 1);
-	shm_free(tmp);
+	tmp->dlg = NULL;
+	tmp->sess = NULL;
+	tmp->ctx = NULL;
+	tmp->param = NULL;
+	lock_release(&tmp->lock);
+	rtp_relay_tmp_unref(tmp);
 	return ret;
 }
 
@@ -2287,6 +2411,14 @@ static int rtp_relay_reinvite_reply(struct sip_msg *msg,
 	if (!param) {
 		LM_BUG("cannot get reinvite param!\n");
 		return -1;
+	}
+
+	lock_get(&tmp->lock);
+	if (tmp->released) {
+		lock_release(&tmp->lock);
+		/* already completed: a late or crossing reply */
+		LM_DBG("reply %d for an already released re-INVITE context\n", statuscode);
+		return 0;
 	}
 
 	callid = tmp->dlg->callid;
@@ -2319,6 +2451,7 @@ static int rtp_relay_reinvite_reply(struct sip_msg *msg,
 			}
 
 			tmp->state = RTP_RELAY_TMP_ANSWER;
+			lock_release(&tmp->lock);
 			return rtp_relay_reinvite(tmp, callee_idx(tmp->dlg), &body, 1);
 
 		case RTP_RELAY_TMP_FAIL_OFFER:
@@ -2329,6 +2462,7 @@ static int rtp_relay_reinvite_reply(struct sip_msg *msg,
 			}
 			body = tmp->dlg->legs[DLG_CALLER_LEG].in_sdp;
 			tmp->state = RTP_RELAY_TMP_ANSWER;
+			lock_release(&tmp->lock);
 			return rtp_relay_reinvite(tmp, callee_idx(tmp->dlg), &body, 0);
 
 		case RTP_RELAY_TMP_ANSWER:
@@ -2347,6 +2481,7 @@ static int rtp_relay_reinvite_reply(struct sip_msg *msg,
 			LM_BUG("%.*s: unknown tmp context state %d\n", callid.len, callid.s, tmp->state);
 			goto error;
 	}
+	lock_release(&tmp->lock);
 	return 0;
 error:
 	switch(tmp->state) {
@@ -2365,8 +2500,10 @@ error:
 			goto release;
 	}
 	body = tmp->dlg->legs[sdp_leg].in_sdp;
+	lock_release(&tmp->lock);
 	return rtp_relay_reinvite(tmp, dst_leg, &body, 0);
 release:
+	lock_release(&tmp->lock);
 	/* nothing to do, just release with error! */
 	if (success)
 		LM_DBG("%.*s: releasing context with success\n",
@@ -2402,9 +2539,15 @@ static int rtp_relay_reinvite(struct rtp_relay_tmp *tmp, int leg,
 	static str inv = str_init("INVITE");
 	static str content_type_sdp = str_init("application/sdp");
 
-	int ret = run_dlg_api(&rtp_relay_dlg, send_indialog_request, tmp->dlg,
+	int ret;
+
+	/* the transaction holds a reference until it is freed */
+	rtp_relay_tmp_ref(tmp);
+	ret = run_dlg_api(&rtp_relay_dlg, send_indialog_request, tmp->dlg,
 			&inv, leg, body, &content_type_sdp, NULL,
-			rtp_relay_reinvite_reply, tmp, NULL);
+			rtp_relay_reinvite_reply, tmp, rtp_relay_tmp_unref);
+	if (ret < 0)
+		rtp_relay_tmp_unref(tmp);
 	if (body && release_body)
 		pkg_free(body->s);
 	return ret;
@@ -2472,8 +2615,23 @@ static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 	struct dlg_cell *dlg;
 	int success = 0;
 
+	/* updating a session sends re-INVITEs through the dialog module */
+	if (rtp_relay_dlg_ctx_idx == -1) {
+		LM_ERR("cannot update sessions without the dialog module!\n");
+		list_for_each_safe(it, safe, &p->contexts) {
+			tmp = list_entry(it, struct rtp_relay_tmp, list);
+			tmp->param = p;
+			rtp_relay_release_tmp(tmp, 0);
+		}
+		shm_free(p);
+		return init_mi_error(501, MI_SSTR("RTP Relay update requires the "
+				"dialog module"));
+	}
+
 	list_for_each_safe(it, safe, &p->contexts) {
 		tmp = list_entry(it, struct rtp_relay_tmp, list);
+		/* rtp_relay_release_tmp() accounts the release in tmp->param */
+		tmp->param = p;
 		dlg = rtp_relay_dlg.get_dlg_by_ids(tmp->ctx->dlg_entry, tmp->ctx->dlg_id, 0);
 		if (!dlg) {
 			LM_BUG("could not find dialog!\n");
@@ -2485,7 +2643,6 @@ static mi_response_t *rtp_relay_update_async(struct rtp_async_param *p)
 			rtp_relay_release_tmp(tmp, 0);
 			continue;
 		}
-		tmp->param = p;
 		tmp->dlg = dlg;
 		if (rtp_relay_update_reinvites(tmp) < 0) {
 			rtp_relay_release_tmp(tmp, 0);
@@ -2953,7 +3110,12 @@ str *rtp_relay_get_sdp(struct rtp_relay_session *sess, int type)
 {
 	/* fetch the dialog */
 	int leg;
-	struct dlg_cell *dlg = rtp_relay_dlg.get_dlg();
+	struct dlg_cell *dlg;
+
+	if (rtp_relay_dlg_ctx_idx == -1)
+		return NULL;
+
+	dlg = rtp_relay_dlg.get_dlg();
 	if (!dlg)
 		dlg = rtp_relay_dlg.get_dlg_by_callid(sess->callid, 0);
 

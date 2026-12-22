@@ -40,6 +40,8 @@ jobs:
     env:
       COMPILER: ${{ matrix.compiler }}
       BUILD_OS: ubuntu:${{ matrix.os }}
+      # Focal's wolfSSL lacks the custom-OID APIs needed for TNAuthList.
+      STIR_SHAKEN_OPENSSL: ${{ matrix.os == '20.04' && '1' || '' }}
 
     strategy:
       fail-fast: false
@@ -125,6 +127,14 @@ jobs:
       - name: Install dependencies
         run: sh -x scripts/build/install_depends.sh
 
+      # The NATS modules (modules-contrib/) need libnats >= 3.14, which no
+      # Ubuntu release ships; without it they build nothing and their suites
+      # are skipped.  The cross legs build in another container: there the
+      # script skips itself and so do the suites.
+      - name: Install libnats
+        if: ${{ !endsWith(matrix.compiler, '-cross') }}
+        run: sh -x scripts/build/install_libnats.sh
+
       - name: Get libtap
         run: git clone https://github.com/zorgnax/libtap.git lib/libtap
 
@@ -147,12 +157,44 @@ jobs:
           MAKE_TGT: 'test'
         run: script -e unit_tests.log -c 'sh -x scripts/build/do_build.sh DEFS_EXTRA_OPTS="-DUNIT_TESTS -fPIE -fPIC"'
 
+      # -k reports every failing suite instead of stopping at the first one.
+      - name: Run module tests
+        id: module_tests
+        env:
+          MAKE_TGT: '-k test-modules'
+        run: script -e module_tests.log -c 'sh -x scripts/build/do_build.sh DEFS_EXTRA_OPTS="-DUNIT_TESTS -fPIE -fPIC"'
+
+      # -k names each failing target as it goes, but that line scrolls past in
+      # the middle of the remaining suites' output.  Restate the failures at
+      # the end of the log, where one looks first.
+      - name: Report failing module suites
+        if: ${{ failure() && steps.module_tests.conclusion == 'failure' }}
+        run: |
+          tr -d '\r' <module_tests.log | awk '
+            /^ *====   [^ ]+   ====$/ { suite = $2 }
+            /^not ok|^#   Failed test at/ { print suite ": " $0; bad[suite] = 1 }
+            # A suite that dies without reporting a single assertion (a crash
+            # while parsing its config, say) shows up only as a make failure.
+            /^make: \*\*\* \[.*test-/ {
+              t = $0; sub(/.*: test-/, "", t); sub(/\].*/, "", t); bad[t] = 1
+            }
+            END {
+              for (s in bad)
+                list = list " " s
+              if (list == "")
+                list = " (none reported - see the log above)"
+              print "::error title=Failing module suites::" substr(list, 2)
+            }'
+
       - name: Collect test logs
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: unit_tests-logs_${{ matrix.os }}_${{ matrix.compiler }}
+          if-no-files-found: ignore
           path: |
             unit_tests.log
+            module_tests.log
 
   all_done:
     needs: build_and_test

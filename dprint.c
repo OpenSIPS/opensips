@@ -69,6 +69,8 @@ static char *log_json_buf = NULL;
 int log_json_buf_size = 6144;
 static char *log_msg_buf = NULL;
 int log_msg_buf_size = 4096;
+/* seconds between two logs of the same LMR_* call site */
+int log_ratelimit_period = 1;
 
 str log_cee_hostname;
 
@@ -96,6 +98,7 @@ int log_consumers_no = 2;
 
 int log_event_enabled = 0;
 int log_event_level_filter = 0;
+int parse_err_log_level = L_ERR;
 static str evi_log_name = str_init("E_CORE_LOG");
 static event_id_t evi_log_id;
 

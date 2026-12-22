@@ -63,7 +63,8 @@ void tcp_conn_release(struct tcp_connection* c, int pending_data)
 		return;
 	}
 	if (!pending_data && c->async && c->async->pending &&
-			((c->state == S_CONN_OK && (c->flags & F_CONN_REMOVED_WRITE)) ||
+			((c->state == S_CONN_OK &&
+			  (c->main_flags & F_TCP_MAIN_REMOVED_WRITE)) ||
 			 c->fd == -1))
 		pending_data = 1;
 	if (pending_data) {
@@ -260,7 +261,9 @@ int tcp_worker_proc_reactor_init( int unix_sock)
 	}
 
 	/* add the unix socket */
-	if (reactor_add_reader( tcpmain_sock, F_TCPMAIN, RCT_PRIO_PROC, NULL)<0) {
+	if (tcp_dispatch_exclusive() ?
+	reactor_add_reader_excl( tcpmain_sock, F_TCPMAIN, RCT_PRIO_PROC, NULL)<0 :
+	reactor_add_reader( tcpmain_sock, F_TCPMAIN, RCT_PRIO_PROC, NULL)<0) {
 		LM_CRIT("failed to add socket to the fd list\n");
 		goto error;
 	}

@@ -609,6 +609,21 @@ Example of usage:
 
 ```
 
+### log_ratelimit_period
+
+The minimum interval, in seconds, between two log lines from the same rate-limited log statement within a process. Some messages that can repeat for every request (for example, running out of private memory while evaluating a script expression) are rate-limited: the first one is logged, the following ones are suppressed until the period has passed, and the next line logged is preceded by the number of suppressed ones.
+
+A value of `0` disables the rate limiting, so every such message is logged. The maximum is `3600`; a higher value is replaced by `3600` and a warning is logged.
+
+Default value is `1` second.
+
+Example of usage:
+```opensips
+
+    log_ratelimit_period = 10  # given in seconds
+
+```
+
 ### log_stdout
 
 Controls whether OpenSIPS preserves standard output. This may be useful when trying to extract logs from third-party libraries.
@@ -825,6 +840,20 @@ Example of usage:
 ```opensips
 
     open_files_limit = 2048
+
+```
+
+### parse_err_log_level
+
+The log level of the errors reported while parsing incoming SIP messages (bad headers, bad Via, CSeq, To or From bodies, unparsable messages). Set it above [log_level](#log_level) to keep scanners and broken clients from flooding the log; other errors are not affected. Takes the same values as [log_level](#log_level).
+
+Default value is `-1` (error level).
+
+Example of usage:
+```opensips
+
+    # log SIP parse errors only when running with log_level = 3 or higher
+    parse_err_log_level = 3
 
 ```
 
@@ -1061,6 +1090,9 @@ Sets the network addresses/sockets the OpenSIPS server should listen on. Its syn
 
 This parameter can be set multiple times in the same configuration file, with the server listening on all specified sockets.
 
+> [!NOTE]
+> You must define a socket for each protocol used to send traffic, even if OpenSIPS only originates traffic and does not receive incoming traffic.
+
 The `socket` definition may accept several optional parameters:
 * `as ip[:port]`: configure an advertised IP and port only for this interface. Example: `as 11.24.14.14:5060`.
 * `use_workers n`: set a different number of workers for this socket only, for UDP, SCTP and HEP_UDP interfaces. This overrides the global `udp_workers` parameter.
@@ -1071,8 +1103,8 @@ The `socket` definition may accept several optional parameters:
 * `reuse_port`: for TCP-based sockets only, allow outgoing TCP connections to reuse the listening port as the source port instead of using an ephemeral port.
 * `tos n`: optional TOS value to use when sending SIP traffic through this interface. This overrides the global [tos](#tos) core parameter.
 * `accept_subdomain`: also match subdomains of this SIP domain, when the socket is defined as an FQDN.
-* `allow_proxy_protocol`: allow receiving Proxy Protocol information.
-* `send_proxy_protocol`: provide Proxy Protocol information on outbound UDP messages/connections.
+* `allow_proxy_protocol`: accept Proxy Protocol information, which tells OpenSIPS the address of the original client when its traffic comes through a proxy or a load balancer. It is read from UDP messages and from TCP-based connections that others open towards OpenSIPS, never from connections OpenSIPS opens itself. Whoever sends this information decides which client address OpenSIPS sees, so enable it only on sockets that nothing but your own trusted proxies can reach.
+* `send_proxy_protocol`: add Proxy Protocol information to outgoing UDP messages and TCP-based connections, so the next server sees the address of the original client. On TCP-based protocols this information is sent once, at the start of a connection, and applies to everything sent over it. Because of that, each client gets its own connection to a given destination (plus one connection for traffic that does not come from a client); these count towards [tcp_max_connections](#tcp_max_connections). Replies are still sent back over the connection the request came in on.
 * `proxy_protocol`: both allow receiving Proxy Protocol information and provide it on outbound messages.
 
 These options only affect the sockets they are configured for; if they are not defined for a given socket, the global values are used instead.
@@ -1251,6 +1283,22 @@ Example of usage:
 ```opensips
 
     tcp_threads = 4
+
+```
+
+### tcp_dispatch_mode
+
+How TCP main hands a received message to the TCP workers. The default value is `auto`.
+
+* `shared` - all TCP workers wait on one shared dispatch socket. Every dispatched message wakes every idle worker (one of them wins the read, the others return empty-handed), and the kernel wakes the last-forked worker first, so the per-worker load forms a descending ladder from the last worker to the first. This was the only behaviour before this parameter existed.
+* `per_worker` - one dispatch socket per TCP worker; TCP main hands each message to the next idle active worker in round-robin order (or to the next active one when all are busy). One wakeup per message, even load across the workers.
+* `exclusive` - the shared socket, registered with `EPOLLEXCLUSIVE` so that only one waiting worker is woken per message. Allowed with the `epoll` reactor on Linux 6.0 and newer only, and OpenSIPS falls back to `shared` with a warning elsewhere. Before Linux 5.7 a woken but not yet running worker keeps absorbing the following messages, so bursts serialize on it; 5.7 removes a woken worker from the epoll wait queue at wake-up and 6.0 completes that, and kernels between the two were not tested.
+* `auto` - `per_worker`, on every platform (it only needs `AF_UNIX` datagram socket pairs, which the `shared` mode already uses).
+
+Example of usage:
+```opensips
+
+    tcp_dispatch_mode = "per_worker"
 
 ```
 
@@ -1487,6 +1535,25 @@ Example of usage:
 tos = IPTOS_LOWDELAY
 tos = 0x10
 ```
+
+### udp_rx_mode
+
+How the UDP workers of a listener receive their datagrams. The default value is `auto`.
+
+* `shared` - all workers of a listener poll the one listening socket. Every datagram wakes every idle worker (one wins `recvfrom()`, the others get `EAGAIN`), and the kernel wakes the last-forked worker first, so the per-worker load forms a descending ladder from the last worker to the first. This was the only behaviour before this parameter existed.
+* `reuseport` - one `SO_REUSEPORT` socket per worker, all created and bound before the workers are forked. A small classic BPF program attached to the group selects the socket uniformly at random for every datagram (the kernel's default 4-tuple hash would pin a whole SIP peer - one SBC, one PBX, one trunk - to a single worker). One wakeup per datagram, even load across the workers. Works with auto-scaling profiles: a socket is created for every possible worker, and the selector is rebuilt whenever a worker is created or terminated. Linux 4.5 or newer only; elsewhere it falls back to `shared` with a warning.
+* `exclusive` - the shared socket, registered with `EPOLLEXCLUSIVE` so that only one waiting worker is woken per datagram. Allowed with the `epoll` reactor on Linux 6.0 and newer only (see [tcp_dispatch_mode](#tcp_dispatch_mode) for why); otherwise OpenSIPS falls back to `shared` with a warning. The work goes to the first idle worker in a fixed order, so the load is not spread evenly.
+* `auto` - `reuseport` when the kernel supports it, otherwise `shared`. On non-Linux systems `auto` is always `shared`, i.e. the behaviour is unchanged there.
+
+Example of usage:
+```opensips
+
+    udp_rx_mode = "reuseport"
+
+```
+
+> [!NOTE]
+> With `reuseport` the per-worker queues are not work-conserving: a worker blocked in a slow synchronous operation (a database query, a blocking REST call) delays the datagrams already assigned to it, while with `shared` any idle worker would have taken them. Scripts with long synchronous steps and few workers may prefer `shared`, or `exclusive` on a 6.x kernel.
 
 ### udp_workers
 

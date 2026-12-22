@@ -37,6 +37,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <strings.h>
 #include <pthread.h>
 #include <stdint.h>
 
@@ -65,6 +66,7 @@
 #include "tcp_conn.h"
 #include "tcp_conn_profile.h"
 #include "trans.h"
+#include "proxy_protocol.h"
 #include "net_tcp_dbg.h"
 
 struct struct_hist_list *con_hist;
@@ -104,6 +106,125 @@ struct tcp_partition {
 /* array of TCP workers - to be used only by TCP MAIN */
 struct tcp_worker *tcp_workers=0;
 static int tcp_dispatch_sock[2] = { -1, -1 };
+
+int tcp_dispatch_mode = TCP_DISPATCH_AUTO;
+/* the mode actually in use, resolved once in tcp_init() */
+static int tcp_dispatch_eff = TCP_DISPATCH_SHARED;
+/* per_worker: one socketpair per worker slot, [r][0] read by worker r,
+ * [r][1] written by TCP main; created by the attendant before forking */
+static int (*tcp_worker_dispatch)[2] = NULL;
+/* per_worker: slot of the last worker TCP main dispatched to */
+static int tcp_dispatch_last = -1;
+
+int parse_tcp_dispatch_mode(const char *s)
+{
+	if (!strcasecmp(s, "auto")) tcp_dispatch_mode = TCP_DISPATCH_AUTO;
+	else if (!strcasecmp(s, "shared")) tcp_dispatch_mode = TCP_DISPATCH_SHARED;
+	else if (!strcasecmp(s, "exclusive"))
+		tcp_dispatch_mode = TCP_DISPATCH_EXCLUSIVE;
+	else if (!strcasecmp(s, "per_worker"))
+		tcp_dispatch_mode = TCP_DISPATCH_PER_WORKER;
+	else return -1;
+	return 0;
+}
+
+static void tcp_dispatch_mode_resolve(void)
+{
+	static const char *names[] = { "auto", "shared", "exclusive", "per_worker" };
+
+	switch (tcp_dispatch_mode) {
+	case TCP_DISPATCH_AUTO:
+	case TCP_DISPATCH_PER_WORKER:
+		tcp_dispatch_eff = TCP_DISPATCH_PER_WORKER;
+		break;
+	case TCP_DISPATCH_EXCLUSIVE:
+#if defined(HAVE_EPOLL) && defined(EPOLLEXCLUSIVE)
+		if (io_poll_method == POLL_EPOLL && os_kernel_at_least(6, 0)) {
+			tcp_dispatch_eff = TCP_DISPATCH_EXCLUSIVE;
+			break;
+		}
+#endif
+		LM_WARN("tcp_dispatch_mode=exclusive needs the epoll reactor on a "
+			"6.0+ Linux kernel, using 'shared'\n");
+		tcp_dispatch_eff = TCP_DISPATCH_SHARED;
+		break;
+	default:
+		tcp_dispatch_eff = TCP_DISPATCH_SHARED;
+	}
+	LM_INFO("TCP dispatch mode: %s (configured: %s)\n",
+		names[tcp_dispatch_eff], names[tcp_dispatch_mode]);
+}
+
+/* the fd worker slot r reads its dispatched jobs from */
+static inline int tcp_worker_dispatch_fd(int r)
+{
+	return tcp_worker_dispatch ? tcp_worker_dispatch[r][0] : tcp_dispatch_sock[0];
+}
+
+/* per_worker: the write end of the next worker to dispatch to - the next
+ * idle active worker after the last one used, else the next active one */
+static int tcp_dispatch_pick_fd(void)
+{
+	int i, r, first = -1;
+
+	for (i = 1; i <= tcp_workers_max_no; i++) {
+		r = (tcp_dispatch_last + i) % tcp_workers_max_no;
+		if (tcp_workers[r].state != STATE_ACTIVE ||
+		tcp_worker_dispatch[r][1] < 0)
+			continue;
+		if (first < 0)
+			first = r;
+		if (!pt[tcp_workers[r].pt_idx].load.is_busy) {
+			first = r;
+			break;
+		}
+	}
+	if (first < 0)
+		return tcp_dispatch_sock[1];
+	tcp_dispatch_last = first;
+	return tcp_worker_dispatch[first][1];
+}
+
+int tcp_dispatch_exclusive(void)
+{
+	return tcp_dispatch_eff == TCP_DISPATCH_EXCLUSIVE;
+}
+
+static int tcp_set_nonblocking(int fd)
+{
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags == -1 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+		LM_ERR("failed to set non-blocking on TCP dispatch socket: %s\n",
+			strerror(errno));
+		return -1;
+	}
+	return 0;
+}
+
+static int tcp_create_worker_dispatch(void)
+{
+	int r;
+
+	tcp_worker_dispatch = pkg_malloc(tcp_workers_max_no *
+		sizeof(*tcp_worker_dispatch));
+	if (!tcp_worker_dispatch) {
+		LM_ERR("no more pkg memory for %d dispatch sockets\n",
+			tcp_workers_max_no);
+		return -1;
+	}
+	for (r = 0; r < tcp_workers_max_no; r++) {
+		if (socketpair(AF_UNIX, SOCK_DGRAM, 0, tcp_worker_dispatch[r]) < 0) {
+			LM_ERR("socketpair failed for TCP worker %d dispatch: %s\n", r,
+				strerror(errno));
+			return -1;
+		}
+		if (tcp_set_nonblocking(tcp_worker_dispatch[r][0]) < 0 ||
+		tcp_set_nonblocking(tcp_worker_dispatch[r][1]) < 0)
+			return -1;
+	}
+	return 0;
+}
 
 /* unique for each connection, used for
  * quickly finding the corresponding connection for a reply */
@@ -168,6 +289,9 @@ int is_tcp_main = 0;
 /* the ID of the TCP conn used for the last send operation in the
  * current process - attention, this is a really ugly HACK here */
 unsigned int last_outgoing_tcp_id = 0;
+
+/* tcp_conn_get() PROXY endpoints matching any connection */
+const struct receive_info tcp_conn_pp_any;
 
 static struct scaling_profile *s_profile = NULL;
 
@@ -334,12 +458,13 @@ int tcp_dispatch_msg(char *msg, int len,
 
 	if (rcv->proto_reserved1 &&
 			tcp_conn_get(rcv->proto_reserved1, NULL, 0, PROTO_NONE,
-				NULL, &conn, NULL) > 0) {
+				NULL, NULL, &conn, NULL) > 0) {
 		payload->conn = conn;
 	}
 
 	payload_ptr = (uintptr_t)payload;
-	n = send(tcp_dispatch_sock[1], &payload_ptr, sizeof(payload_ptr), 0);
+	n = send(tcp_worker_dispatch ? tcp_dispatch_pick_fd() : tcp_dispatch_sock[1],
+		&payload_ptr, sizeof(payload_ptr), 0);
 	if (n != (int)sizeof(payload_ptr)) {
 		LM_ERR("failed to dispatch TCP message to worker socket: %s\n",
 			(n < 0) ? strerror(errno) : "short write");
@@ -573,9 +698,23 @@ int tcp_get_main_proc_no(void)
 }
 
 
-/*! \brief _tcpconn_find with locks and acquire a shared connection reference */
+static inline int tcp_conn_pp_match(const struct tcp_connection *c,
+		const struct receive_info *pp_ri)
+{
+	return pp_ri == TCP_CONN_PP_ANY || stream_proxy_protocol_match(c, pp_ri);
+}
+
+/*! \brief _tcpconn_find with locks and acquire a shared connection reference
+ * A lookup by id is for the connection a request was received on (replies
+ * are sent back on it, hop by hop), so it is not filtered. When looking up by
+ * destination (ip given), @pp_ri is the receive info of the message the
+ * connection is wanted for (NULL if none, TCP_CONN_PP_ANY for any
+ * connection) - outbound send_proxy_protocol connections advertising
+ * different original endpoints are skipped, see
+ * stream_proxy_protocol_match() */
 int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
 		enum sip_protos proto, void *proto_extra_id,
+		const struct receive_info *pp_ri,
 		struct tcp_connection** conn, const struct socket_info* send_sock)
 {
 	struct tcp_connection* c;
@@ -627,6 +766,7 @@ int tcp_conn_get(unsigned int id, struct ip_addr* ip, int port,
 				    port == a->port &&
 				    proto == c->type &&
 				    ip_addr_cmp(ip, &c->rcv.src_ip) &&
+				    tcp_conn_pp_match(c, pp_ri) &&
 				    (proto_extra_id == NULL ||
 				     ((c->flags & F_CONN_INIT) &&
 				      (protos[proto].net.stream.conn.match == NULL ||
@@ -842,6 +982,7 @@ static void __tcpconn_rm(struct tcp_connection* c, int no_event)
 	lock_destroy(&c->write_lock);
 
 	if (c->async) {
+		tcp_async_fail_chunks(c);
 		for (r = 0; r<c->async->pending; r++)
 			shm_free(c->async->chunks[r]);
 		shm_free(c->async);
@@ -1069,7 +1210,8 @@ static struct tcp_connection* tcpconn_new(int sock, const union sockaddr_union* 
 	c->lifetime = get_ticks() + prof->con_lifetime;
 	c->timeout = c->lifetime;
 	c->profile = *prof;
-	c->flags|=F_CONN_REMOVED|flags;
+	c->flags = flags;
+	c->main_flags = F_TCP_MAIN_REMOVED;
 #ifdef DBG_TCPCON
 	c->hist = sh_push(c, con_hist);
 #endif
@@ -1263,6 +1405,19 @@ static inline struct tcp_connection *tcp_pop_shared_write_conn_locked(void)
 	return conn;
 }
 
+/* tcp_write_queue->cond must be held and conn->write_queued must be set. */
+static inline void tcp_push_shared_write_conn_locked(
+		struct tcp_connection *conn)
+{
+	conn->wq_next = NULL;
+	if (tcp_write_queue->tail)
+		tcp_write_queue->tail->wq_next = conn;
+	else
+		tcp_write_queue->head = conn;
+	tcp_write_queue->tail = conn;
+	cond_signal(&tcp_write_queue->cond);
+}
+
 static void *tcp_thread_routine(void *arg)
 {
 	struct tcp_job *job;
@@ -1295,7 +1450,7 @@ static void *tcp_thread_routine(void *arg)
 			job = thread_malloc(sizeof(*job));
 			if (!job) {
 				LM_ERR("oom while building shared TCP write job\n");
-				conn->flags &= ~F_CONN_WRITE_QUEUED;
+				conn->write_queued = 0;
 				cond_unlock(&tcp_write_queue->cond);
 				tcpconn_put(conn);
 				continue;
@@ -1485,7 +1640,7 @@ static void tcp_pool_destroy(void)
 	}
 	tcp_pool.task_head = tcp_pool.task_tail = NULL;
 	while ((conn = tcp_pop_shared_write_conn_locked()) != NULL) {
-		conn->flags &= ~F_CONN_WRITE_QUEUED;
+		conn->write_queued = 0;
 		tcpconn_put(conn);
 	}
 	cond_unlock(&tcp_write_queue->cond);
@@ -1542,7 +1697,7 @@ int tcp_async_write_job(struct tcp_connection *tcpconn)
 		tcpconn_add(tcpconn);
 
 	cond_lock(&tcp_write_queue->cond);
-	if (tcpconn->flags & F_CONN_WRITE_QUEUED) {
+	if (tcpconn->write_queued) {
 		cond_unlock(&tcp_write_queue->cond);
 		/* a write job is already queued for this connection and it owns
 		 * exactly one reference, which it releases on completion; our
@@ -1553,14 +1708,8 @@ int tcp_async_write_job(struct tcp_connection *tcpconn)
 		return 0;
 	}
 
-	tcpconn->flags |= F_CONN_WRITE_QUEUED;
-	tcpconn->wq_next = NULL;
-	if (tcp_write_queue->tail)
-		tcp_write_queue->tail->wq_next = tcpconn;
-	else
-		tcp_write_queue->head = tcpconn;
-	tcp_write_queue->tail = tcpconn;
-	cond_signal(&tcp_write_queue->cond);
+	tcpconn->write_queued = 1;
+	tcp_push_shared_write_conn_locked(tcpconn);
 	cond_unlock(&tcp_write_queue->cond);
 	return 0;
 }
@@ -1605,10 +1754,11 @@ int tcp_run_task(tcp_thread_job_f run, void *data)
 
 static inline int tcp_queue_write_job(struct tcp_connection *tcpconn)
 {
-	if (!(tcpconn->flags & F_CONN_REMOVED_READ) && tcpconn->fd != -1) {
+	if (!(tcpconn->main_flags & F_TCP_MAIN_REMOVED_READ) &&
+			tcpconn->fd != -1) {
 		if (reactor_del_reader(tcpconn->fd, -1, 0) == -1)
 			return -1;
-		tcpconn->flags |= F_CONN_REMOVED_READ;
+		tcpconn->main_flags |= F_TCP_MAIN_REMOVED_READ;
 	}
 
 	if (tcp_async_write_job(tcpconn) < 0)
@@ -1620,10 +1770,11 @@ static inline int tcp_queue_write_job(struct tcp_connection *tcpconn)
 static inline void tcp_fail_conn(struct tcp_connection *tcpconn,
 		const char *reason, int report)
 {
-	if ((tcpconn->flags & F_CONN_REMOVED) != F_CONN_REMOVED &&
+	if ((tcpconn->main_flags & F_TCP_MAIN_REMOVED) !=
+			F_TCP_MAIN_REMOVED &&
 	    tcpconn->fd != -1) {
 		reactor_del_all(tcpconn->fd, -1, IO_FD_CLOSING);
-		tcpconn->flags |= F_CONN_REMOVED;
+		tcpconn->main_flags |= F_TCP_MAIN_REMOVED;
 	}
 
 	if (report)
@@ -1638,7 +1789,7 @@ static inline void tcp_complete_read(struct tcp_job *job)
 
 	tcpconn = job->conn;
 
-	tcpconn->flags &= ~F_CONN_READ_QUEUED;
+	tcpconn->main_flags &= ~F_TCP_MAIN_READ_QUEUED;
 
 	if (job->resp == -2) {
 		tcp_fail_conn(tcpconn, "Timeout waiting for a complete message", 1);
@@ -1655,13 +1806,13 @@ static inline void tcp_complete_read(struct tcp_job *job)
 		return;
 	}
 
-	if (tcpconn->flags & F_CONN_REMOVED_READ) {
+	if (tcpconn->main_flags & F_TCP_MAIN_REMOVED_READ) {
 		if (reactor_add_reader(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET, tcpconn) < 0) {
 			LM_ERR("failed to re-add TCP conn %p for read events\n", tcpconn);
 			tcp_fail_conn(tcpconn, "Failed to re-arm read", 0);
 			return;
 		}
-		tcpconn->flags &= ~F_CONN_REMOVED_READ;
+		tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
 	}
 
 	tcpconn_put(tcpconn);
@@ -1679,19 +1830,16 @@ static inline void tcp_complete_write(struct tcp_job *job)
 		return;
 	}
 
-	lock_get(&tcpconn->write_lock);
-	pending_chunks = (tcpconn->async && tcpconn->async->pending);
-	lock_release(&tcpconn->write_lock);
-
-	if ((tcpconn->flags & F_CONN_REMOVED_READ) &&
-			!(tcpconn->flags & F_CONN_READ_QUEUED) && tcpconn->fd != -1) {
+	if ((tcpconn->main_flags & F_TCP_MAIN_REMOVED_READ) &&
+			!(tcpconn->main_flags & F_TCP_MAIN_READ_QUEUED) &&
+			tcpconn->fd != -1) {
 		if (reactor_add_reader(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET,
 				tcpconn) < 0) {
 			LM_ERR("failed to add TCP conn %p for read events\n", tcpconn);
 			tcp_fail_conn(tcpconn, "Failed to arm read", 0);
 			return;
 		}
-		tcpconn->flags &= ~F_CONN_REMOVED_READ;
+		tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
 	}
 
 	if (job->resp == 1) {
@@ -1700,28 +1848,31 @@ static inline void tcp_complete_write(struct tcp_job *job)
 			tcp_fail_conn(tcpconn, "Failed to re-arm write", 0);
 			return;
 		}
-		tcpconn->flags &= ~F_CONN_REMOVED_WRITE;
-		tcpconn->flags &= ~F_CONN_WRITE_QUEUED;
+		tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_WRITE;
+		cond_lock(&tcp_write_queue->cond);
+		tcpconn->write_queued = 0;
+		cond_unlock(&tcp_write_queue->cond);
 		tcpconn_put(tcpconn);
 		return;
 	}
 
+	/* Serialize the pending-data check with producers deciding whether they
+	 * need to enqueue this connection.  Otherwise a producer may observe the
+	 * old queued state after we checked an empty async queue, leaving its new
+	 * chunk without either a queued job or a writer event. */
+	cond_lock(&tcp_write_queue->cond);
+	lock_get(&tcpconn->write_lock);
+	pending_chunks = (tcpconn->async && tcpconn->async->pending);
+	lock_release(&tcpconn->write_lock);
+
 	if (pending_chunks) {
-		tcpconn->flags &= ~F_CONN_WRITE_QUEUED;
-		if (tcp_async_write_job(tcpconn) < 0) {
-			LM_ERR("failed queuing follow-up TCP write job\n");
-			tcpconn->flags &= ~F_CONN_WRITE_QUEUED;
-			if (reactor_add_writer(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET, tcpconn) < 0) {
-				tcp_fail_conn(tcpconn, "Failed queueing follow-up write", 0);
-				return;
-			}
-			tcpconn->flags &= ~F_CONN_REMOVED_WRITE;
-			tcpconn_put(tcpconn);
-		}
+		tcp_push_shared_write_conn_locked(tcpconn);
+		cond_unlock(&tcp_write_queue->cond);
 		return;
 	}
 
-	tcpconn->flags &= ~F_CONN_WRITE_QUEUED;
+	tcpconn->write_queued = 0;
+	cond_unlock(&tcp_write_queue->cond);
 	tcpconn_put(tcpconn);
 }
 
@@ -1808,7 +1959,7 @@ static inline int handle_new_connect(const struct socket_info* si)
 			}
 			TCPCONN_UNLOCK(id);
 		} else {
-			tcpconn->flags &= ~F_CONN_REMOVED_READ;
+			tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
 			tcpconn_put(tcpconn);
 		}
 	} else {
@@ -1834,31 +1985,32 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 
 	if (event_type == IO_WATCH_READ) {
 		LM_DBG("data available on %p %d\n", tcpconn, tcpconn->fd);
-		if (tcpconn->flags & F_CONN_READ_QUEUED) {
+		if (tcpconn->main_flags & F_TCP_MAIN_READ_QUEUED) {
 			LM_BUG("read job already queued for TCP conn %p\n", tcpconn);
-			if (!(tcpconn->flags & F_CONN_REMOVED_READ) && tcpconn->fd != -1) {
+			if (!(tcpconn->main_flags & F_TCP_MAIN_REMOVED_READ) &&
+					tcpconn->fd != -1) {
 				if (reactor_del_reader(tcpconn->fd, fd_i, 0) == -1)
 					return -1;
-				tcpconn->flags |= F_CONN_REMOVED_READ;
+				tcpconn->main_flags |= F_TCP_MAIN_REMOVED_READ;
 			}
 			return 0;
 		}
 		if (reactor_del_reader(tcpconn->fd, fd_i, 0) == -1)
 			return -1;
-		tcpconn->flags |= F_CONN_REMOVED_READ;
-		tcpconn->flags |= F_CONN_READ_QUEUED;
+		tcpconn->main_flags |=
+				F_TCP_MAIN_REMOVED_READ|F_TCP_MAIN_READ_QUEUED;
 		tcpconn_ref(tcpconn); /* refcnt ++ */
 		sh_log(tcpconn->hist, TCP_REF, "tcp-main read queued, (%d)",
 			tcpconn->refcnt);
 		if (tcp_queue_job(tcpconn, TCP_READ_JOB) < 0) {
 			LM_ERR("failed queuing TCP read job\n");
-			tcpconn->flags &= ~F_CONN_READ_QUEUED;
+			tcpconn->main_flags &= ~F_TCP_MAIN_READ_QUEUED;
 			if (reactor_add_reader(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET,
 					tcpconn) < 0) {
 				tcp_fail_conn(tcpconn, "Failed queueing read", 0);
 				return 0;
 			}
-			tcpconn->flags &= ~F_CONN_REMOVED_READ;
+			tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
 			tcpconn_put(tcpconn);
 		}
 		return 0;
@@ -1875,7 +2027,7 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 				tcpconn_ref(tcpconn);
 				sh_log(tcpconn->hist, TCP_REF, "tcpconn connect, (%d)", tcpconn->refcnt);
 				reactor_del_all(tcpconn->fd, fd_i, IO_FD_CLOSING);
-				tcpconn->flags|=F_CONN_REMOVED;
+				tcpconn->main_flags |= F_TCP_MAIN_REMOVED;
 				tcp_trigger_report(tcpconn, TCP_REPORT_CLOSE,
 					"Async connect failed");
 				sh_log(tcpconn->hist, TCP_UNREF, "tcpconn connect, (%d)", tcpconn->refcnt);
@@ -1890,8 +2042,8 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 
 			/* now that we completed the async connection, we also need to
 			 * listen for READ events, otherwise these will get lost */
-			if ((tcpconn->flags & F_CONN_REMOVED_READ) &&
-					!(tcpconn->flags & F_CONN_READ_QUEUED)) {
+			if ((tcpconn->main_flags & F_TCP_MAIN_REMOVED_READ) &&
+					!(tcpconn->main_flags & F_TCP_MAIN_READ_QUEUED)) {
 				if (reactor_add_reader(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET,
 						tcpconn) < 0) {
 					LM_ERR("failed to re-arm TCP conn %p for read events\n",
@@ -1899,7 +2051,7 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 					tcp_fail_conn(tcpconn, "Failed to re-arm read", 0);
 					return 0;
 				}
-				tcpconn->flags &= ~F_CONN_REMOVED_READ;
+				tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
 			}
 
 			goto async_write;
@@ -1908,19 +2060,22 @@ async_write:
 			/* no more write events for now */
 				if (reactor_del_writer(tcpconn->fd, fd_i, 0) == -1)
 					return -1;
-			tcpconn->flags |= F_CONN_REMOVED_WRITE;
+			tcpconn->main_flags |= F_TCP_MAIN_REMOVED_WRITE;
 			tcpconn_ref(tcpconn); /* refcnt ++ */
 			sh_log(tcpconn->hist, TCP_REF, "tcpconn write, (%d)",
 				tcpconn->refcnt);
 			if (tcp_queue_write_job(tcpconn) < 0) {
-				LM_ERR("failed queuing TCP write job\n");
-				if (reactor_add_writer(tcpconn->fd, F_TCPCONN, RCT_PRIO_NET,
-						tcpconn) < 0) {
-					tcp_fail_conn(tcpconn, "Failed queueing write", 0);
-					return 0;
-				}
-				tcpconn->flags &= ~F_CONN_REMOVED_WRITE;
-				tcpconn_put(tcpconn);
+				/* a queueing failure is not a transient the writer can
+				 * wait out: the socket is still writable, so re-arming
+				 * the writer brings the same EPOLLOUT and the same failure
+				 * back on the next loop - a tight loop in the TCP main for
+				 * as long as the cause lasts (seen at ~27k iterations/s
+				 * when a lost reader flag made reactor_del_reader() fail
+				 * here, before 7ea8daf009).  Drop the connection instead,
+				 * as the branch already did when the re-arm itself failed. */
+				LM_ERR("failed queuing TCP write job - closing the connection\n");
+				tcp_fail_conn(tcpconn, "Failed queueing write", 0);
+				return 0;
 			}
 			return 0;
 		}
@@ -2039,9 +2194,10 @@ static inline void __tcpconn_lifetime(int shutdown)
 					if ((!shutdown)&&(fd>0)&&(c->refcnt==0)) {
 						/* if any of read or write are set, we need to remove
 						 * the fd from the reactor */
-						if ((c->flags & F_CONN_REMOVED) != F_CONN_REMOVED){
+						if ((c->main_flags & F_TCP_MAIN_REMOVED) !=
+								F_TCP_MAIN_REMOVED) {
 							reactor_del_all( fd, -1, IO_FD_CLOSING);
-							c->flags|=F_CONN_REMOVED;
+							c->main_flags |= F_TCP_MAIN_REMOVED;
 						}
 						close(fd);
 						c->fd = -1;
@@ -2170,6 +2326,7 @@ int tcp_init(void)
 		goto error;
 	}
 	memset( tcp_workers, 0, tcp_workers_max_no*sizeof(struct tcp_worker));
+	tcp_dispatch_mode_resolve();
 	/* init globals */
 	connection_id=(unsigned int*)shm_malloc(sizeof(unsigned int));
 	if (connection_id==0){
@@ -2397,7 +2554,7 @@ static int fork_dynamic_tcp_process(void *foo)
 		set_proc_attrs("TCP receiver");
 		tcp_workers[r].pid = getpid();
 
-		if (tcp_worker_proc_reactor_init(tcp_dispatch_sock[0]) < 0 ||
+		if (tcp_worker_proc_reactor_init(tcp_worker_dispatch_fd(r)) < 0 ||
 		init_child(20000) ||
 		self_update_routing_script() < 0)
 			goto error;
@@ -2460,7 +2617,7 @@ int tcp_count_processes(unsigned int *extra)
 }
 
 
-int tcp_start_processes(int *chd_rank, int *startup_done)
+int tcp_start_processes(int *chd_rank, atomic_t *startup_done)
 {
 	int r, p_id, flags;
 	const struct internal_fork_params ifp_sr_tcp = {
@@ -2501,6 +2658,10 @@ int tcp_start_processes(int *chd_rank, int *startup_done)
 		goto error;
 	}
 
+	if (tcp_dispatch_eff == TCP_DISPATCH_PER_WORKER &&
+	tcp_create_worker_dispatch() < 0)
+		goto error;
+
 	if (auto_scaling_enabled && s_profile &&
 	create_process_group(TYPE_TCP, NULL, s_profile,
 		fork_dynamic_tcp_process, tcp_process_graceful_terminate) != 0)
@@ -2517,6 +2678,15 @@ int tcp_start_processes(int *chd_rank, int *startup_done)
 			/* parent */
 			tcp_workers[r].state = STATE_ACTIVE;
 			tcp_workers[r].pt_idx = p_id;
+			/* Wait for the startup owner before forking more workers. */
+			if (*chd_rank == 1 && startup_done) {
+				while (atomic_load(startup_done) == 0) {
+					usleep(5);
+					handle_sigs();
+				}
+				if (atomic_load(startup_done) != 1)
+					goto error;
+			}
 			continue;
 		}
 
@@ -2528,25 +2698,26 @@ int tcp_start_processes(int *chd_rank, int *startup_done)
 		set_proc_attrs("TCP receiver");
 		tcp_workers[r].pid = getpid();
 
-		if (tcp_worker_proc_reactor_init(tcp_dispatch_sock[0]) < 0 ||
+		if (tcp_worker_proc_reactor_init(tcp_worker_dispatch_fd(r)) < 0 ||
 				init_child(*chd_rank) < 0) {
 			LM_ERR("init_child failed for TCP worker %d\n", r);
 			report_failure_status();
-			if (startup_done)
-				*startup_done = -1;
+			if (*chd_rank == 1 && startup_done)
+				atomic_store(startup_done, -1);
 			exit(-1);
 		}
 
-		/* first TCP worker runs startup_route if not already run */
-		if (startup_done && *startup_done == 0 && r == 0) {
+		/* Only the first SIP worker owns the startup flag.  In a mixed
+		 * setup the first UDP worker has already run the startup route. */
+		if (*chd_rank == 1 && startup_done) {
 			LM_DBG("running startup route for first TCP worker\n");
 			if (run_startup_route() < 0) {
 				LM_ERR("startup route processing failed in TCP worker\n");
 				report_failure_status();
-				*startup_done = -1;
+				atomic_store(startup_done, -1);
 				exit(-1);
 			}
-			*startup_done = 1;
+			atomic_store(startup_done, 1);
 		}
 
 		report_conditional_status((!no_daemon_mode), 0);
@@ -2559,12 +2730,6 @@ int tcp_start_processes(int *chd_rank, int *startup_done)
 		close(tcp_dispatch_sock[0]);
 		tcp_dispatch_sock[0] = -1;
 	}
-
-	if (startup_done && tcp_workers_no > 0)
-		while (!(*startup_done)) {
-			usleep(5);
-			handle_sigs();
-		}
 
 	return 0;
 error:
@@ -2691,9 +2856,11 @@ static int tcp_close_conn_run(void *data)
 	/* take the fd out of the reactor before it is closed, as every other
 	 * TCP main destroy path does - otherwise the stale entry captures the
 	 * next connection that reuses the fd number */
-	if ((conn->flags & F_CONN_REMOVED) != F_CONN_REMOVED && conn->fd != -1) {
+	if ((conn->main_flags & F_TCP_MAIN_REMOVED) !=
+			F_TCP_MAIN_REMOVED &&
+			conn->fd != -1) {
 		reactor_del_all(conn->fd, -1, IO_FD_CLOSING);
-		conn->flags |= F_CONN_REMOVED;
+		conn->main_flags |= F_TCP_MAIN_REMOVED;
 	}
 
 	tcp_conn_destroy(conn);
@@ -2727,7 +2894,7 @@ int tcp_close_connection(str *ipport)
 			return -1;
 		}
 
-		switch (tcp_conn_get(id, NULL, 0, PROTO_NONE, NULL, &conn, NULL)) {
+		switch (tcp_conn_get(id, NULL, 0, PROTO_NONE, NULL, NULL, &conn, NULL)) {
 		case 1:
 			goto found;
 		case -1:
@@ -2770,7 +2937,8 @@ int tcp_close_connection(str *ipport)
 		if (!is_tcp_based_proto(p))
 			continue;
 
-		switch (tcp_conn_get(0, ip, port, p, NULL, &conn, NULL)) {
+		switch (tcp_conn_get(0, ip, port, p, NULL, TCP_CONN_PP_ANY, &conn,
+				NULL)) {
 		case 1:
 			goto found;
 		case -1:
@@ -2802,6 +2970,34 @@ found:
 	}
 
 	return 1;
+}
+
+
+int tcp_conn_traverse(tcp_conn_traverse_f cb, void *arg)
+{
+	struct tcp_connection *conn;
+	unsigned int part, i;
+	int rc;
+
+	if (!cb || tcp_disabled)
+		return 0;
+
+	for (part = 0; part < TCP_PARTITION_SIZE; part++) {
+		TCPCONN_LOCK(part);
+		for (i = 0; i < TCP_ID_HASH_SIZE; i++) {
+			for (conn = TCP_PART(part).tcpconn_id_hash[i]; conn;
+					conn = conn->id_next) {
+				rc = cb(conn, arg);
+				if (rc) {
+					TCPCONN_UNLOCK(part);
+					return rc;
+				}
+			}
+		}
+		TCPCONN_UNLOCK(part);
+	}
+
+	return 0;
 }
 
 

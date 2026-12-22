@@ -247,10 +247,11 @@ modparam("auth_jwt", "load_credentials", "$avp(extra_jwt_info)=my_extra_column")
 ### Exported Functions
 
 
-#### jwt_db_authorize(jwt_token,out_decoded_token,out_sip_username)
+#### jwt_db_authorize(jwt_token,out_decoded_token,out_sip_username[,alg])
 
 
 The function will read the first param ( jwt_token ), extract the tag claim and then try to authenticate it against the DB secrets for the respective profile tag. In case of success, it populates the out_decoded_token pvar with the decoded JWT ( in plaintext format header_json.payload_json ) and the out_sip_username with the SIP username corresponding to that JWT profile.
+The algorithm the JWT was signed with must suit the DB secret: a PEM secret ( ie. a public key ) only validates asymmetric algorithms ( RS\*, PS\*, ES\* ), while any other secret only validates HMAC algorithms ( HS\* ). Empty secrets are ignored.
 
 
 Negative codes may be interpreted as follows:
@@ -266,6 +267,8 @@ Meaning of the parameters is as follows:
 The string may contain pseudo variables.
 - *out_decoded_token (pvar)* - PVAR used to store the decoded JWT upon successful auth
 - *out_sip_username (pvar)* - PVAR used to store the SIP username corresponding to the JWT profile, upon successful auth
+- *alg (string, optional)* - The exact algorithm the JWT must be signed with ( ie. "RS256" ). If missing, any algorithm suiting the DB secret is accepted.
+The string may contain pseudo variables.
 
 
 This function can be used from REQUEST_ROUTE.
@@ -287,10 +290,11 @@ if (!jwt_db_authorize("$avp(my_jwt_token)", $avp(decoded_token), $avp(sip_userna
 ```
 
 
-#### jwt_script_authorize(jwt_token,key, out_decoded_token)
+#### jwt_script_authorize(jwt_token,key, out_decoded_token[,alg])
 
 
 The function will read the first param ( jwt_token ), decode it and then try to validate it against the provided key. If the JWT decoding is successful, the out_decoded_token pvar will be populated.
+The algorithm the JWT was signed with must suit the provided key: a PEM key ( ie. a public key, as returned by extract_pub_key_from_cert ) only validates asymmetric algorithms ( RS\*, PS\*, ES\* ), while any other key is considered a shared secret and only validates HMAC algorithms ( HS\* ). JWTs using the *none* algorithm are never accepted.
 Return codes are :
 
 
@@ -306,6 +310,8 @@ Meaning of the parameters is as follows:
 The string may contain pseudo variables.
 - *key (string)* - The key to be used for validating the JWT.
 - *out_decoded_token (pvar)* - PVAR used to store the decoded JWT
+- *alg (string, optional)* - The exact algorithm the JWT must be signed with ( ie. "RS256" ). If missing, any algorithm suiting the provided key is accepted. A JWT signed with a different algorithm fails validation ( -1 ), while an unknown algorithm or "none" makes the function fail with -2.
+The string may contain pseudo variables.
 
 
 This function can be used from REQUEST_ROUTE.
@@ -318,6 +324,12 @@ if (!jwt_script_authorize("$avp(my_jwt_token)",$avp(pub_key), $avp(decoded_token
 	exit;
 } else {
 	xlog("Successful JWT auth - $avp(decoded_token) \n");
+}
+...
+# only accept JWTs signed with RS256
+if (!jwt_script_authorize("$avp(my_jwt_token)",$avp(pub_key), $avp(decoded_token), "RS256")) {
+	send_reply(401,"Unauthorized");
+	exit;
 }
 ...
 ```

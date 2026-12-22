@@ -76,6 +76,7 @@ trans_extra_t *tr_extra_list;
 
 static const trans_export_t core_trans[] = {
 	{str_const_init("s"), tr_parse_string, tr_eval_string},
+	{str_const_init("i"), tr_parse_integer, tr_eval_integer},
 	{str_const_init("uri"), tr_parse_uri, tr_eval_uri},
 	{str_const_init("via"), tr_parse_via, tr_eval_via},
 	{str_const_init("param"), tr_parse_paramlist, tr_eval_paramlist},
@@ -261,7 +262,7 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 {
 	int i, j;
 	char *p, *s, *_tr_buffer = get_tr_buffer();
-	str st;
+	str st = {0};
 	pv_value_t v;
 	pv_elem_p el=NULL;
 
@@ -324,19 +325,23 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 			unsigned char sha_buf[64];
 			int sha_hash_len = 0;
 
-			if (tp != 0) { // We have parameter (hmac function)
-				if(tp->type==TR_PARAM_STRING)
+			if (tp == 0 && (subtype == TR_S_SHA1_HMAC ||
+					subtype == TR_S_SHA224_HMAC || subtype == TR_S_SHA256_HMAC ||
+					subtype == TR_S_SHA384_HMAC || subtype == TR_S_SHA512_HMAC)) {
+				LM_ERR("sha hmac transformation requires a key parameter\n");
+				goto error;
+			}
+
+			if (tp != 0 && tp->type==TR_PARAM_STRING) {
+				st = tp->v.s;
+			} else if (tp != 0) {
+				if(pv_get_spec_value(msg, (pv_spec_p)tp->v.data, &v)!=0
+					|| (!(v.flags&PV_VAL_STR)) || v.rs.len<=0)
 				{
-					st = tp->v.s;
-				} else {
-					if(pv_get_spec_value(msg, (pv_spec_p)tp->v.data, &v)!=0
-						|| (!(v.flags&PV_VAL_STR)) || v.rs.len<=0)
-					{
-						LM_ERR("sha hmac transformation cannot get p1\n");
-						goto error;
-					}
-					st = v.rs;
+					LM_ERR("sha hmac transformation cannot get p1\n");
+					goto error;
 				}
+				st = v.rs;
 			}
 
 			if (subtype == TR_S_SHA1) {
@@ -464,6 +469,10 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 		case TR_S_DATE2UNIX:
 			if(!(val->flags&PV_VAL_STR))
 				goto error;
+			if(val->rs.len>TR_BUFFER_SIZE-1) {
+				LM_ERR("date2unix value larger than buffer\n");
+				goto error;
+			}
 
 			struct tm date_tm;
 
@@ -1089,6 +1098,12 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 				goto error;
 			}
 
+			if (st.len>TR_BUFFER_SIZE-1) {
+				LM_ERR("eval result larger than buffer\n");
+				pv_elem_free_all(el);
+				goto error;
+			}
+
 			memcpy(_tr_buffer,st.s,st.len);
 			_tr_buffer[st.len] = '\0';
 
@@ -1106,6 +1121,34 @@ int tr_eval_string(struct sip_msg *msg, tr_param_t *tp, int subtype,
 	}
 
 	return 0;
+error:
+	val->flags = PV_VAL_NULL;
+	return -1;
+}
+
+int tr_eval_integer(struct sip_msg *msg, tr_param_t *tp, int subtype,
+		pv_value_t *val)
+{
+	if (!val)
+		return -1;
+
+	if (val->flags & PV_VAL_NULL)
+		return 0;
+
+	if (subtype != TR_I_BOOL) {
+		LM_ERR("unknown subtype %d\n", subtype);
+		goto error;
+	}
+
+	if (!pvv_is_int(val)) {
+		LM_ERR("boolean transformation requires an integer value\n");
+		goto error;
+	}
+
+	*val = val->ri ? pv_true : pv_false;
+	val->flags |= PV_VAL_BOOL;
+	return 0;
+
 error:
 	val->flags = PV_VAL_NULL;
 	return -1;
@@ -3289,6 +3332,26 @@ unknown:
 error:
 	if(tp)
 		free_tr_param(tp);
+	return -1;
+}
+
+int tr_parse_integer(str *in, trans_t *t)
+{
+	str name;
+
+	if (!in || !t)
+		return -1;
+
+	name = *in;
+	trim(&name);
+
+	if (name.len == 4 && strncasecmp(name.s, "bool", 4) == 0) {
+		t->subtype = TR_I_BOOL;
+		return 0;
+	}
+
+	LM_ERR("unknown transformation: %.*s/%.*s/%d!\n", in->len, in->s,
+			name.len, name.s, name.len);
 	return -1;
 }
 

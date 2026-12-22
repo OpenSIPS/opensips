@@ -86,11 +86,17 @@ int forward_reply( struct sip_msg* msg);
  *       that generated them; use 0 if you don't want this)
  * \param buf - the buffer containing the message to be sent
  * \param len - the length of the message to be sent
+ * \param msg - the SIP message being processed (if any), handed to the
+ *       raw processing callbacks
+ * \param rcv - the receive info of the message (if any) this one is sent
+ *       on behalf of, handed to the transport layer (e.g. for advertising
+ *       its original endpoints via Proxy Protocol)
  * \return 0 if ok, -1 on error
  */
-static inline int msg_send( const struct socket_info* send_sock, int proto,
+static inline int msg_send_rcv( const struct socket_info* send_sock, int proto,
 							union sockaddr_union* to, unsigned int id,
-							char* buf, int len, struct sip_msg* msg)
+							char* buf, int len, struct sip_msg* msg,
+							const struct receive_info* rcv)
 {
 	str out_buff;
 	unsigned short port;
@@ -138,7 +144,7 @@ static inline int msg_send( const struct socket_info* send_sock, int proto,
 	}
 
 	if (protos[proto].tran.send(send_sock, out_buff.s, out_buff.len, to, id,
-			msg) < 0){
+			rcv) < 0){
 		get_su_info(to, ip, port);
 		LM_ERR("send() to %s:%hu for proto %s/%d failed\n",
 				ip, port, proto2a(proto),proto);
@@ -154,6 +160,17 @@ error:
 	if (out_buff.s != buf)
 		pkg_free(out_buff.s);
 	return -1;
+}
+
+
+/*! \brief same as msg_send_rcv(), with the receive info of the processed
+ * SIP message (if any) */
+static inline int msg_send( const struct socket_info* send_sock, int proto,
+							union sockaddr_union* to, unsigned int id,
+							char* buf, int len, struct sip_msg* msg)
+{
+	return msg_send_rcv(send_sock, proto, to, id, buf, len, msg,
+			msg ? &msg->rcv : NULL);
 }
 
 

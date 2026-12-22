@@ -21,7 +21,7 @@ SIP digest authentication responses and resolve ENS names to wallet addresses.
 The following modules must be loaded before this module:
 
 
-- *none* - No dependencies on other OpenSIPS modules
+- *auth* - Digest parsing, nonce validation and credential marking
 
 
 External libraries or applications:
@@ -117,6 +117,7 @@ Oasis Sapphire mainnet for authentication:
 
 
 ```opensips
+loadmodule "auth.so"
 loadmodule "auth_web3.so"
 
 # Oasis Sapphire Mainnet
@@ -141,6 +142,7 @@ Oasis Sapphire testnet for authentication:
 
 
 ```opensips
+loadmodule "auth.so"
 loadmodule "auth_web3.so"
 
 # Oasis Sapphire Testnet
@@ -224,23 +226,32 @@ Performs Web3-based authentication for WWW-Authenticate challenges.
 Verifies SIP digest authentication through blockchain contracts and ENS resolution.
 
 
-This function extracts digest parameters from the Authorization header,
-resolves ENS names to wallet addresses, and verifies the digest response
-on the blockchain.
+This function uses the auth module to find credentials for the requested realm
+in the Authorization header and validate the server-issued nonce before
+consulting the blockchain. Nonce expiry and reuse checks follow the auth
+module configuration; keep `disable_nonce_check` disabled for nonce reuse checks.
+It then resolves ENS names to wallet addresses and verifies the digest response.
+Credentials are available to subsequent identity checks through the auth framework.
+Authentication does not itself authorize a To/From identity: the routing script
+must apply the deployment's identity policy before accepting a registration or call.
 
 
 *Parameters:*
 
 
 - *realm* (string, mandatory) - Authentication realm (usually the domain name)
-- *method* (string, optional) - SIP method (REGISTER, INVITE, etc.). If not provided, uses the actual SIP method from the request
+- *method* (string, mandatory) - Retained for compatibility; the actual SIP method from the request is used
 
 
 *Return value:*
 
 
 - *1 (AUTHORIZED)* - Authentication successful
-- *-1 (ERROR)* - Authentication failed or error occurred
+- *-5 (AUTH_ERROR)* - Processing failed before sending a reply
+- *0 (ERROR)* - Processing failed and a reply has already been sent by the auth module; stop processing the request
+- *-2 (INVALID_PASSWORD)* - Digest verification failed
+- *-3 (STALE_NONCE)* - Nonce is invalid, expired or rejected by the auth module's reuse checks; issue a new challenge
+- *-4 (NO_CREDENTIALS)* - No supported credentials for the requested realm were found
 
 
 *Example:*
@@ -275,20 +286,25 @@ Similar to web3_www_authenticate but for proxy authentication scenarios.
 
 This function works identically to web3_www_authenticate but is designed
 for proxy authentication flows where Proxy-Authorization headers are used.
+The same auth module checks and script-level identity policy requirements apply.
 
 
 *Parameters:*
 
 
 - *realm* (string, mandatory) - Authentication realm (usually the domain name)
-- *method* (string, optional) - SIP method (REGISTER, INVITE, etc.). If not provided, uses the actual SIP method from the request
+- *method* (string, mandatory) - Retained for compatibility; the actual SIP method from the request is used
 
 
 *Return value:*
 
 
 - *1 (AUTHORIZED)* - Authentication successful
-- *-1 (ERROR)* - Authentication failed or error occurred
+- *-5 (AUTH_ERROR)* - Processing failed before sending a reply
+- *0 (ERROR)* - Processing failed and a reply has already been sent by the auth module; stop processing the request
+- *-2 (INVALID_PASSWORD)* - Digest verification failed
+- *-3 (STALE_NONCE)* - Nonce is invalid, expired or rejected by the auth module's reuse checks; issue a new challenge
+- *-4 (NO_CREDENTIALS)* - No supported credentials for the requested realm were found
 
 
 *Example:*
@@ -297,8 +313,8 @@ for proxy authentication flows where Proxy-Authorization headers are used.
 ```opensips
 # INVITE authentication with proxy auth
 if (is_method("INVITE")) {
-    if (!$hdr(Authorization)) {
-        www_challenge("$fd", "0");
+    if (!$hdr(Proxy-Authorization)) {
+        proxy_challenge("$fd", "0");
         exit;
     }
     if (web3_proxy_authenticate("$fd", "INVITE")) {

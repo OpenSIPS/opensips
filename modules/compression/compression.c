@@ -166,7 +166,7 @@ static const cmd_export_t cmds[]={
 		{CMD_PARAM_STR|CMD_PARAM_OPT|CMD_PARAM_FIX_NULL,
 			 fixup_mc_compact_flags, 0},
 		{0, 0, 0}},
-		REQUEST_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
+		REQUEST_ROUTE|BRANCH_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
 	{"mc_compress",	  (cmd_function)mc_compress, {
 		{CMD_PARAM_INT|CMD_PARAM_OPT, 0, 0},
 		{CMD_PARAM_STR, fixup_compression_flags,
@@ -174,7 +174,7 @@ static const cmd_export_t cmds[]={
 		{CMD_PARAM_STR|CMD_PARAM_OPT,
 			fixup_whitelist_compress, fixup_whitelist_free},
 		{0, 0, 0}},
-		REQUEST_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
+		REQUEST_ROUTE|BRANCH_ROUTE|ONREPLY_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
 	{"mc_decompress",	(cmd_function)mc_decompress, {
 		{0, 0, 0}},
 		REQUEST_ROUTE|LOCAL_ROUTE|FAILURE_ROUTE},
@@ -529,10 +529,11 @@ static int mc_is_in_whitelist(struct hdr_field* hf, mc_whitelist_p wh_list)
 {
 	if (!wh_list)
 		return 0;
-	if (hf->type != HDR_OTHER_T) {
-		return ((1 << (hf->type%MC_BYTE_SIZE))&
-			(wh_list->hdr_mask[hf->type/MC_BYTE_SIZE]));
-	} else {
+	/* The HDR_OTHER_T bit matches all custom headers for "*". */
+	if (wh_list->hdr_mask[hf->type/MC_BYTE_SIZE] &
+			(1 << (hf->type%MC_BYTE_SIZE)))
+		return 1;
+	if (hf->type == HDR_OTHER_T) {
 		mc_other_hdr_lst_p other_hdr = wh_list->other_hdr;
 
 		for ( ; other_hdr; other_hdr=other_hdr->next) {
@@ -566,8 +567,9 @@ static int append_hf2lst(struct hdr_field** lst, struct hdr_field* hf,
 		/* OTHER hdr type */
 		while (temp) {
 			/* Header already exists */
-			if (!strncasecmp(temp->name.s, hf->name.s,
-							temp->name.len)) {
+			if (temp->name.len == hf->name.len &&
+					!strncasecmp(temp->name.s, hf->name.s,
+						hf->name.len)) {
 				while (temp->sibling)
 					temp = temp->sibling;
 
@@ -1053,8 +1055,6 @@ static int mc_compress(struct sip_msg* msg, int *algo_p, int *flags_p,
 	if (wh_list)
 		wh_list = mc_dup_whitelist(wh_list);
 
-	/* Simulate a whitelist which will contain only the Content-Length
-		header in case BODY_COMP_FLG is set */
 	if (flags&HDR_COMP_FLG && wh_list) {
 		/* Remove mandatory headers if they have been set */
 		for (index=0; index < veclen(mnd_hdrs, int); index++) {
@@ -1066,15 +1066,18 @@ static int mc_compress(struct sip_msg* msg, int *algo_p, int *flags_p,
 		}
 	}
 
-
-	/* Content Length must be encoded if asked for body to be encoded*/
 	if (flags&BODY_COMP_FLG) {
+		/* Body compression replaces the original Content-Length on the wire. */
 		if (!wh_list && parse_whitelist(NULL, &wh_list, NULL) < 0) {
 			LM_ERR("could not allocate new list!\n");
 			goto end;
 		}
 		wh_list->hdr_mask[HDR_CONTENTLENGTH_T/MC_BYTE_SIZE] |=
 					1 << (HDR_CONTENTLENGTH_T%MC_BYTE_SIZE);
+	} else if (wh_list) {
+		/* Keep Content-Length alongside the uncompressed body. */
+		wh_list->hdr_mask[HDR_CONTENTLENGTH_T/MC_BYTE_SIZE] &=
+					~(1 << (HDR_CONTENTLENGTH_T%MC_BYTE_SIZE));
 	}
 
 	args=pkg_malloc(sizeof(struct mc_comp_args));
@@ -1209,7 +1212,6 @@ int mc_compress_cb(char** buf_p, void* param, int type, int* olen)
 			}
 			uncompress_len += hf->len;
 		}
-		hf = 0;
 	}
 
 	str buf2compress={NULL, 0};
@@ -1715,6 +1717,12 @@ static int mc_decompress(struct sip_msg* msg)
 							2 Headers-Algo
 							3 Content-Encoding*/
 
+	/* This module rewrites msg->buf in place and then frees the message. */
+	if (msg->pkg_buf) {
+		LM_ERR("cannot decompress a message with a rebuilt pkg buffer\n");
+		return -1;
+	}
+
 	memset(hdr_vec, 0, HDRS_TO_SKIP * sizeof(struct hdr_field*));
 
 	if (parse_headers(msg, HDR_EOH_F, 0) != 0) {
@@ -1985,17 +1993,38 @@ static int mc_decompress(struct sip_msg* msg)
 	}
 
 	/* new buffer because msg_final(out_buf) will
-	 * be overwritten at next iteration */
-	new_buf = msg->buf;
+	 * be overwritten at next iteration. The decompressed message can also be
+	 * larger than the one received off the wire, so it does not fit back
+	 * into msg->buf (the received network buffer has no spare capacity,
+	 * especially over TCP). Rebuild into a pkg buffer owned by the message
+	 * and let free_sip_msg() release it, the same way b2b_apply_lumps() does. */
+	new_buf = pkg_malloc(msg_final.len + 1);
+	if (!new_buf) {
+		LM_ERR("no more pkg mem\n");
+		return -1;
+	}
 
 	memcpy(new_buf, msg_final.s, msg_final.len);
 	new_buf[msg_final.len] = '\0';
 
 	struct sip_msg tmp;
+	struct sip_msg rebuilt;
+
+	/* parse the decompressed message before tearing the old one down, so a
+	 * parse error leaves msg usable */
+	memset(&rebuilt, 0, sizeof(rebuilt));
+	rebuilt.buf = rebuilt.pkg_buf = new_buf;
+	rebuilt.len = msg_final.len;
+	rebuilt.rcv = msg->rcv;
+	if (parse_msg_opt(rebuilt.buf, rebuilt.len, &rebuilt, 0) != 0) {
+		LM_ERR("failed to parse the decompressed message\n");
+		free_sip_msg(&rebuilt);
+		return -1;
+	}
 
 	memcpy(&tmp, msg, sizeof(struct sip_msg));
 
-	/*reset dst_uri and path_vec to avoid free*/
+	/* keep these pkg strings across the reparse */
 	if (msg->dst_uri.s != NULL) {
 		msg->dst_uri.s = NULL;
 		msg->dst_uri.len = 0;
@@ -2005,9 +2034,13 @@ static int mc_decompress(struct sip_msg* msg)
 		msg->path_vec.s = NULL;
 		msg->path_vec.len = 0;
 	}
+	msg->set_global_address.s = NULL;
+	msg->set_global_address.len = 0;
+	msg->set_global_port.s = NULL;
+	msg->set_global_port.len = 0;
 
 	free_sip_msg(msg);
-	memset(msg, 0, sizeof(struct sip_msg));
+	memcpy(msg, &rebuilt, sizeof(*msg));
 
 	/* restore msg fields */
 	msg->id					= tmp.id;
@@ -2020,13 +2053,6 @@ static int mc_decompress(struct sip_msg* msg)
 	msg->force_send_socket  = tmp.force_send_socket;
 	msg->dst_uri            = tmp.dst_uri;
 	msg->path_vec           = tmp.path_vec;
-	/* set the new ones */
-	msg->buf = new_buf;
-	msg->len = msg_final.len;
-
-	/* reparse the message */
-	if (parse_msg(msg->buf, msg->len, msg) != 0)
-		LM_ERR("parse_msg failed\n");
 
 	return 1;
 }

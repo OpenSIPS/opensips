@@ -41,7 +41,9 @@ extern int web3_contract_debug_mode;
 extern int web3_rpc_timeout;
 
 /*
- * Base auth module API - removed for OpenSIPS compatibility
+ * Base auth module API
  */
+
+extern auth_api_t web3_auth_api;
 
 #endif /* AUTH_WEB3_MOD_H */

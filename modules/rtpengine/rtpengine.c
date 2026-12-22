@@ -71,6 +71,7 @@
 #include "../../pvar.h"
 #include "../../db/db.h"
 #include "../../msg_translator.h"
+#include "../../sdp_ops.h"
 #include "../../usr_avp.h"
 #include "../../socket_info.h"
 #include "../../mod_fix.h"
@@ -147,28 +148,6 @@
 		} \
 	} while (0)
 
-enum rtpe_operation {
-	OP_OFFER = 1,
-	OP_ANSWER,
-	OP_DELETE,
-	OP_START_RECORDING,
-	OP_STOP_RECORDING,
-	OP_PAUSE_RECORDING,
-	OP_QUERY,
-	OP_START_MEDIA,
-	OP_STOP_MEDIA,
-	OP_BLOCK_MEDIA,
-	OP_UNBLOCK_MEDIA,
-	OP_BLOCK_DTMF,
-	OP_UNBLOCK_DTMF,
-	OP_START_FORWARD,
-	OP_STOP_FORWARD,
-	OP_PLAY_DTMF,
-	OP_SUBSCRIBE_REQUEST,
-	OP_SUBSCRIBE_ANSWER,
-	OP_UNSUBSCRIBE,
-};
-
 enum rtpe_stat {
 	STAT_MOS_AVERAGE,	STAT_JITTER_AVERAGE,	STAT_ROUNDTRIP_AVERAGE,		STAT_PACKETLOSS_AVERAGE,
 	STAT_MOS_MIN,		STAT_JITTER_MIN,		STAT_ROUNDTRIP_MIN,			STAT_PACKETLOSS_MIN,
@@ -204,13 +183,6 @@ struct rtpe_ctx {
 	struct rtpe_set *set;
 } rtpe_ctx_t;
 
-
-struct ng_flags_parse {
-	int via, to, packetize, transport, directional, no_from_tag;
-	bencode_item_t *dict, *flags, *direction, *replace, *rtcp_mux;
-	str call_id, from_tag, to_tag, received_from;
-	str viabranch;
-};
 
 enum rtpe_set_var {
 	RTPE_SET_NONE, RTPE_SET_FIXED
@@ -258,6 +230,8 @@ static const char *command_strings[] = {
 	[OP_SUBSCRIBE_REQUEST]= "subscribe request",
 	[OP_SUBSCRIBE_ANSWER] = "subscribe answer",
 	[OP_UNSUBSCRIBE]    = "unsubscribe",
+	[OP_ROLLBACK]       = "rollback",
+	[OP_PUBLISH]        = "publish",
 };
 
 static const str stat_maps[] = {
@@ -301,6 +275,8 @@ static int rtpengine_answer_f(struct sip_msg *msg, str *flags, pv_spec_t *spvar,
 static int rtpengine_manage_f(struct sip_msg *msg, str *flags, pv_spec_t *spvar,
 		pv_spec_t *bpvar, str *body);
 static int rtpengine_delete_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar);
+static int rtpengine_rollback_f(struct sip_msg* msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *rolled_back);
 static void free_rtpe_nodes(struct rtpe_set *list);
 static int rtpengine_playmedia_f(struct sip_msg* msg, str *flags,
 		pv_spec_t *duration, pv_spec_t *spvar);
@@ -313,6 +289,13 @@ static int rtpengine_unblockdtmf_f(struct sip_msg* msg, str *flags, pv_spec_t *s
 static int rtpengine_start_forward_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar);
 static int rtpengine_stop_forward_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar);
 static int rtpengine_play_dtmf_f(struct sip_msg* msg, str *code, str *flags, pv_spec_t *spvar);
+static int rtpengine_subscribe_request_f(struct sip_msg *msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *bpvar, pv_spec_t *tpvar);
+static int rtpengine_subscribe_answer_f(struct sip_msg *msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *bpvar);
+static int rtpengine_unsubscribe_f(struct sip_msg *msg, str *flags, pv_spec_t *spvar);
+static int rtpengine_publish_f(struct sip_msg *msg, str *flags, pv_spec_t *spvar,
+		pv_spec_t *bpvar);
 static void rtpengine_notify_process(int rank);
 
 static int rtpengine_api_offer(struct rtp_relay_session *sess,
@@ -508,6 +491,12 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_STR | CMD_PARAM_OPT, 0, 0},
 		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0}, {0,0,0}},
 		ALL_ROUTES},
+	{"rtpengine_rollback", (cmd_function)rtpengine_rollback_f, {
+		{CMD_PARAM_STR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{0,0,0}},
+		ALL_ROUTES},
 	{"rtpengine_play_media", (cmd_function)rtpengine_playmedia_f, {
 		{CMD_PARAM_STR, 0, 0},
 		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
@@ -553,6 +542,28 @@ static const cmd_export_t cmds[] = {
 	{"rtpengine_play_dtmf", (cmd_function)rtpengine_play_dtmf_f, {
 		{CMD_PARAM_STR, 0, 0},
 		{CMD_PARAM_STR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{0,0,0}},
+		ALL_ROUTES},
+	{"rtpengine_subscribe_request", (cmd_function)rtpengine_subscribe_request_f, {
+		{CMD_PARAM_STR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0}, {0,0,0}},
+		ALL_ROUTES},
+	{"rtpengine_subscribe_answer", (cmd_function)rtpengine_subscribe_answer_f, {
+		{CMD_PARAM_STR, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{0,0,0}},
+		ALL_ROUTES},
+	{"rtpengine_unsubscribe", (cmd_function)rtpengine_unsubscribe_f, {
+		{CMD_PARAM_STR, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0}, {0,0,0}},
+		ALL_ROUTES},
+	{"rtpengine_publish", (cmd_function)rtpengine_publish_f, {
+		{CMD_PARAM_STR | CMD_PARAM_OPT, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
 		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
 		{0,0,0}},
 		ALL_ROUTES},
@@ -2509,6 +2520,10 @@ static int parse_flags(struct ng_flags_parse *ng_flags, struct sip_msg *msg,
 		}
 
 		/* we got here if we didn't match something specific */
+		if ((!val.s && str_eq(&key, "all")) ||
+				(val.s && (str_eq(&key, "from-tags") || str_eq(&key, "label"))))
+			ng_flags->source_selector = 1;
+
 		if (!val.s) {
 			bitem = bencode_str(bencode_item_buffer(ng_flags->flags), &key);
 			if (!bitem) {
@@ -2688,20 +2703,20 @@ end:
 
 static void pkg_free_wrapper(void *p) { pkg_free(p); }
 
-static int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg *msg, enum rtpe_operation op,
+int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg *msg, enum rtpe_operation op,
          struct ng_flags_parse *ng_flags, str *flags_str, str *body_in, bencode_item_t *extra_dict, char **err)
 {
 	bencode_item_t *item;
 	str viabranch;
 	int ret, flags_exist = 0, callid_exist = 0, from_tag_exist = 0, to_tag_exist = 0;
+	int from_tag_given, to_tag_given;
 	str flags_nt = {0,0};
 
-	if (bencode_buffer_init(bencbuf)) {
-		LM_ERR("could not initialize bencode_buffer_t\n");
-		return -1;
-	}
-
 	if (!extra_dict) {
+		if (bencode_buffer_init(bencbuf)) {
+			LM_ERR("could not initialize bencode_buffer_t\n");
+			return -1;
+		}
 		ng_flags->dict = bencode_dictionary(bencbuf);
 	} else {
 		ng_flags->dict = extra_dict;
@@ -2727,7 +2742,7 @@ static int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg 
 		ng_flags->rtcp_mux = bencode_list(bencbuf);
 
 		bencode_dictionary_add_str(ng_flags->dict, "sdp", body_in);
-	} else if (op == OP_SUBSCRIBE_ANSWER) {
+	} else if (op == OP_SUBSCRIBE_ANSWER || op == OP_PUBLISH) {
 		bencode_dictionary_add_str(ng_flags->dict, "sdp", body_in);
 	}
 
@@ -2744,6 +2759,8 @@ static int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg 
 		*err = "could not parse flags";
 		goto error;
 	}
+	from_tag_given = ng_flags->from_tag.len > 0;
+	to_tag_given = ng_flags->to_tag.len > 0;
 
 	if (!ng_flags->call_id.len &&
 			(get_callid(msg, &ng_flags->call_id) == -1 || ng_flags->call_id.len == 0)) {
@@ -2824,7 +2841,41 @@ static int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg 
 		}
 	}
 
-	if (op == OP_START_MEDIA || op == OP_STOP_MEDIA ||
+	if (!extra_dict && (op == OP_SUBSCRIBE_REQUEST || op == OP_SUBSCRIBE_ANSWER
+			|| op == OP_UNSUBSCRIBE || op == OP_PUBLISH)) {
+		/* script call: to-tag names the subscription and from-tag the
+		 * source (subscribe) or the publisher, so they never follow the
+		 * message direction -- a call leg's own tag sent here would rewire
+		 * or unsubscribe that leg's media */
+		switch (op) {
+		case OP_SUBSCRIBE_REQUEST:
+			/* the source defaults to the From tag, unless all, from-tags=
+			 * or label= select it; without to-tag=, rtpengine generates
+			 * the subscription tag */
+			if (from_tag_given || (!ng_flags->no_from_tag &&
+					!ng_flags->source_selector))
+				bencode_dictionary_add_str(ng_flags->dict, "from-tag",
+					&ng_flags->from_tag);
+			break;
+		case OP_SUBSCRIBE_ANSWER:
+		case OP_UNSUBSCRIBE:
+			if (!to_tag_given) {
+				*err = "the to-tag= flag (the subscription tag) is required";
+				goto error;
+			}
+			if (from_tag_given)
+				bencode_dictionary_add_str(ng_flags->dict, "from-tag",
+					&ng_flags->from_tag);
+			break;
+		default: /* OP_PUBLISH: the publisher defaults to the From tag */
+			if (!ng_flags->no_from_tag)
+				bencode_dictionary_add_str(ng_flags->dict, "from-tag",
+					&ng_flags->from_tag);
+			break;
+		}
+		if (to_tag_given)
+			bencode_dictionary_add_str(ng_flags->dict, "to-tag", &ng_flags->to_tag);
+	} else if (op == OP_START_MEDIA || op == OP_STOP_MEDIA ||
 			op == OP_BLOCK_MEDIA || op == OP_UNBLOCK_MEDIA ||
 			op == OP_BLOCK_DTMF || op == OP_UNBLOCK_DTMF ||
 			op == OP_START_FORWARD || op == OP_STOP_FORWARD) {
@@ -2832,7 +2883,7 @@ static int rtpe_function_call_prepare(bencode_buffer_t *bencbuf, struct sip_msg 
 			bencode_dictionary_add_str(ng_flags->dict, "from-tag", &ng_flags->from_tag);
 	} else if (ng_flags->directional
 		|| (msg && ((msg->first_line.type == SIP_REQUEST && op != OP_ANSWER)
-		|| (msg->first_line.type == SIP_REPLY && op == OP_DELETE)
+		|| (msg->first_line.type == SIP_REPLY && (op == OP_DELETE || op == OP_ROLLBACK))
 		|| (msg->first_line.type == SIP_REPLY && op == OP_ANSWER))))
 	{
 		if (!from_tag_exist && !ng_flags->no_from_tag)
@@ -2973,7 +3024,11 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 						else
 							continue; /* one more loop */
 					} else {
-						break; /* break the loop and exit with error */
+						/* not a failover error - fail the call */
+						RTPE_STOP_READ();
+						if (!error.len)
+							err = "proxy returned an error";
+						goto error;
 					}
 				}
 			} else {
@@ -3289,6 +3344,9 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 					goto badproxy;
 				}
 				fds[0].fd = rtpe_socks[node->idx];
+				/* The drain block may have been skipped if the socket was -1. */
+				fds[0].events = POLLIN;
+				fds[0].revents = 0;
 			}
 			do {
 				len = writev(rtpe_socks[node->idx], v, vcnt);
@@ -3467,6 +3525,35 @@ rtpengine_delete_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar)
 	return rtpengine_delete(msg, flags, NULL, NULL, spvar);
 }
 
+static int
+rtpengine_rollback_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar,
+		pv_spec_t *rolled_back)
+{
+	bencode_buffer_t bencbuf;
+	bencode_item_t *dict;
+	pv_value_t val;
+
+	if (set_rtpengine_set_from_avp(msg) == -1)
+		return -1;
+
+	dict = rtpe_function_call_ok(&bencbuf, msg, OP_ROLLBACK, flags,
+			NULL, spvar, NULL, NULL, NULL);
+	if (!dict) {
+		LM_ERR("could not roll back media!\n");
+		return -1;
+	}
+
+	if (rolled_back) {
+		memset(&val, 0, sizeof(pv_value_t));
+		val.flags = PV_TYPE_INT|PV_VAL_INT;
+		val.ri = bencode_dictionary_get_integer(dict, "rolled-back", -1);
+		if (pv_set_value(msg, rolled_back, 0, &val) != 0)
+			LM_ERR("failed to set rolled-back after rolling back media!\n");
+	}
+	bencode_buffer_free(&bencbuf);
+	return 1;
+}
+
 static bencode_item_t *rtpe_function_call_process(bencode_buffer_t *bencbuf, char* cp, int ret)
 {
         bencode_item_t *resp;
@@ -3488,6 +3575,27 @@ static bencode_item_t *rtpe_function_call_process(bencode_buffer_t *bencbuf, cha
         return resp;
 }
 
+/* On success, the message takes ownership of the RTPengine SDP buffer. */
+static int replace_rtpengine_sdp(struct sip_msg *msg, const str *oldbody,
+		const str *newbody)
+{
+	struct lump *anchor;
+
+	if (have_sdp_ops(msg))
+		return replace_custom_sdp(msg, newbody);
+
+	anchor = del_lump(msg, oldbody->s - msg->buf, oldbody->len, 0);
+	if (!anchor)
+		return -1;
+	if (!insert_new_lump_after(anchor, newbody->s, newbody->len, 0)) {
+		/* Keep the original body if the insertion could not be allocated. */
+		anchor->op = LUMP_NOP;
+		anchor->len = 0;
+		return -1;
+	}
+	return 0;
+}
+
 enum async_ret_code resume_async_send_rtpe_command(int fd, struct sip_msg *msg, void *_param)
 {
 	int len = 0, cookielen = 0;
@@ -3496,7 +3604,6 @@ enum async_ret_code resume_async_send_rtpe_command(int fd, struct sip_msg *msg, 
 	bencode_item_t *dict;
 	str oldbody = { 0, 0 };
 	str newbody;
-	struct lump *anchor;
 	pv_value_t val;
 	struct rtpe_ctx *ctx;
 	rtpe_async_param *param = (rtpe_async_param *)_param;
@@ -3586,19 +3693,10 @@ enum async_ret_code resume_async_send_rtpe_command(int fd, struct sip_msg *msg, 
 			if(pv_set_value(msg, param->bpvar, (int)EQ_T, &val)<0)
 				LM_ERR("setting PV failed\n");
 			pkg_free(newbody.s);
-		} else if (extract_body(msg, &oldbody) > 0) {
-			/* otherwise directly set the body of the message */
-			anchor = del_lump(msg, oldbody.s - msg->buf, oldbody.len, 0);
-			if (!anchor) {
-				LM_ERR("del_lump failed\n");
-				goto error;
-			}
-			if (!insert_new_lump_after(anchor, newbody.s, newbody.len, 0)) {
-				LM_ERR("insert_new_lump_after failed\n");
-				goto error;
-			}
-		} else {
-			LM_ERR("cannot parse old body!\n");
+		} else if (extract_body(msg, &oldbody) < 0 ||
+				replace_rtpengine_sdp(msg, &oldbody, &newbody) < 0) {
+			LM_ERR("failed to replace SDP body\n");
+			pkg_free(newbody.s);
 			goto error;
 		}
 	}
@@ -4056,7 +4154,6 @@ rtpengine_offer_answer_body(struct sip_msg *msg, str *flags, str *node,
 	bencode_buffer_t bencbuf;
 	bencode_item_t *dict;
 	str oldbody, newbody;
-	struct lump *anchor;
 
 	if (!body) {
 		if (extract_body(msg, &oldbody) == -1) {
@@ -4078,27 +4175,16 @@ rtpengine_offer_answer_body(struct sip_msg *msg, str *flags, str *node,
 
 	if (outbody) {
 		*outbody = newbody;
-	} else if (!body || (extract_body(msg, &oldbody) > 0)) {
-		/* otherwise directly set the body of the message */
-		anchor = del_lump(msg, oldbody.s - msg->buf, oldbody.len, 0);
-		if (!anchor) {
-			LM_ERR("del_lump failed\n");
-			goto error_free;
-		}
-		if (!insert_new_lump_after(anchor, newbody.s, newbody.len, 0)) {
-			LM_ERR("insert_new_lump_after failed\n");
-			goto error_free;
-		}
-	} else {
-		LM_ERR("cannot change old body!\n");
-		goto error_free;
+	} else if ((body && extract_body(msg, &oldbody) < 0) ||
+			replace_rtpengine_sdp(msg, &oldbody, &newbody) < 0) {
+		LM_ERR("failed to replace SDP body\n");
+		pkg_free(newbody.s);
+		goto error;
 	}
 
 	bencode_buffer_free(&bencbuf);
 	return 1;
 
-error_free:
-	pkg_free(newbody.s);
 error:
 	bencode_buffer_free(&bencbuf);
 	return -1;
@@ -4235,10 +4321,33 @@ static inline void pv_get_rtpstat_line(bencode_item_t *dict, pv_value_t *res)
 		(_s)->len = (_be)->iov[1].iov_len; \
 	} while (0)
 
+static int bencode_ssrc_matches(bencode_item_t *item, str *ssrc)
+{
+	bencode_item_t *ss;
+	str i;
+
+	ss = bencode_dictionary_get_expect(item, "SSRC", BENCODE_INTEGER);
+	if (!ss)
+		return 0;
+	i.s = int2str(ss->value, &i.len);
+	return str_strcmp(&i, ssrc) == 0;
+}
+
+static int bencode_ssrc_list_matches(bencode_item_t *list, str *ssrc)
+{
+	bencode_item_t *e;
+
+	if (!list)
+		return 0;
+	for (e = list->child; e; e = e->sibling)
+		if (bencode_ssrc_matches(e, ssrc))
+			return 1;
+	return 0;
+}
+
 static int bencode_dictionary_tag_has_ssrc(bencode_item_t *dict, str *ssrc, str *tag)
 {
-	str i;
-	bencode_item_t *m, *s, *ss;
+	bencode_item_t *m, *s;
 	dict = bencode_dictionary_get_expect(dict, "medias", BENCODE_LIST);
 	if (!dict) {
 		LM_DBG("medias list not found!\n");
@@ -4251,11 +4360,12 @@ static int bencode_dictionary_tag_has_ssrc(bencode_item_t *dict, str *ssrc, str 
 			continue;
 		/* now go through each stream */
 		for (s = s->child; s; s = s->sibling) {
-			ss = bencode_dictionary_get_expect(s, "SSRC", BENCODE_INTEGER);
-			if (!ss)
-				continue;
-			i.s = int2str(ss->value, &i.len);
-			if (str_strcmp(&i, ssrc) == 0) {
+			/* rtpengine >= 12.x sends the SSRCs as lists */
+			if (bencode_ssrc_matches(s, ssrc) ||
+					bencode_ssrc_list_matches(bencode_dictionary_get_expect(s,
+							"ingress SSRCs", BENCODE_LIST), ssrc) ||
+					bencode_ssrc_list_matches(bencode_dictionary_get_expect(s,
+							"egress SSRCs", BENCODE_LIST), ssrc)) {
 				LM_DBG("SSRC %.*s belongs to tag %.*s\n", ssrc->len,
 						ssrc->s, tag->len, tag->s);
 				return 1;
@@ -4802,6 +4912,161 @@ static int rtpengine_stop_forward_f(struct sip_msg* msg, str *flags, pv_spec_t *
 	return rtpe_function_call_simple(msg, OP_STOP_FORWARD, flags, NULL, NULL, spvar);
 }
 
+static int rtpengine_unsubscribe_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar)
+{
+	return rtpe_function_call_simple(msg, OP_UNSUBSCRIBE, flags, NULL, NULL, spvar);
+}
+
+static int rtpengine_subscribe_request_f(struct sip_msg *msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *bpvar, pv_spec_t *tpvar)
+{
+	bencode_buffer_t bencbuf;
+	bencode_item_t *dict;
+	str sdp_body, to_tag;
+	pv_value_t val;
+
+	if (set_rtpengine_set_from_avp(msg) == -1)
+		return -1;
+
+	dict = rtpe_function_call_ok(&bencbuf, msg, OP_SUBSCRIBE_REQUEST,
+			flags, NULL, spvar, NULL, NULL, NULL);
+	if (!dict) {
+		LM_ERR("subscribe request failed\n");
+		return -1;
+	}
+
+	/* extract offer SDP from reply and store in body pvar */
+	if (bpvar) {
+		if (!bencode_dictionary_get_str(dict, "sdp", &sdp_body)) {
+			LM_ERR("subscribe request reply missing sdp\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+		memset(&val, 0, sizeof(pv_value_t));
+		val.flags = PV_VAL_STR;
+		val.rs = sdp_body;
+		if (pv_set_value(msg, bpvar, (int)EQ_T, &val) < 0) {
+			LM_ERR("subscribe request: failed to set the body variable\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+	}
+
+	/* extract to-tag (subscription identifier) from reply */
+	if (tpvar) {
+		if (!bencode_dictionary_get_str(dict, "to-tag", &to_tag)) {
+			LM_ERR("subscribe request reply missing to-tag\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+		memset(&val, 0, sizeof(pv_value_t));
+		val.flags = PV_VAL_STR;
+		val.rs = to_tag;
+		if (pv_set_value(msg, tpvar, (int)EQ_T, &val) < 0) {
+			LM_ERR("subscribe request: failed to set the tag variable\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+	}
+
+	bencode_buffer_free(&bencbuf);
+	return 1;
+}
+
+static int rtpengine_subscribe_answer_f(struct sip_msg *msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *bpvar)
+{
+	bencode_buffer_t bencbuf;
+	bencode_item_t *dict;
+	str oldbody;
+
+	if (set_rtpengine_set_from_avp(msg) == -1)
+		return -1;
+
+	/* get the answer SDP: from the pvar if provided, otherwise from message body */
+	if (bpvar) {
+		pv_value_t pval;
+		memset(&pval, 0, sizeof(pv_value_t));
+		if (pv_get_spec_value(msg, bpvar, &pval) < 0 ||
+				!(pval.flags & PV_VAL_STR) || !pval.rs.len) {
+			LM_ERR("subscribe answer: body pvar is empty or not a string\n");
+			return -1;
+		}
+		oldbody = pval.rs;
+	} else {
+		if (extract_body(msg, &oldbody) == -1) {
+			LM_ERR("subscribe answer: can't extract body from message\n");
+			return -1;
+		}
+	}
+
+	dict = rtpe_function_call_ok(&bencbuf, msg, OP_SUBSCRIBE_ANSWER,
+			flags, &oldbody, spvar, NULL, NULL, NULL);
+	if (!dict) {
+		LM_ERR("subscribe answer failed\n");
+		return -1;
+	}
+
+	bencode_buffer_free(&bencbuf);
+	return 1;
+}
+
+static int rtpengine_publish_f(struct sip_msg *msg, str *flags,
+		pv_spec_t *spvar, pv_spec_t *bpvar)
+{
+	bencode_buffer_t bencbuf;
+	bencode_item_t *dict;
+	str oldbody, newbody;
+	pv_value_t val;
+
+	if (set_rtpengine_set_from_avp(msg) == -1)
+		return -1;
+
+	/* get the sendonly SDP to publish: from pvar or message body */
+	if (bpvar) {
+		pv_value_t pval;
+		memset(&pval, 0, sizeof(pv_value_t));
+		if (pv_get_spec_value(msg, bpvar, &pval) < 0 ||
+				!(pval.flags & PV_VAL_STR) || !pval.rs.len) {
+			LM_ERR("publish: body pvar is empty or not a string\n");
+			return -1;
+		}
+		oldbody = pval.rs;
+	} else {
+		if (extract_body(msg, &oldbody) == -1) {
+			LM_ERR("publish: can't extract body from the message\n");
+			return -1;
+		}
+	}
+
+	dict = rtpe_function_call_ok(&bencbuf, msg, OP_PUBLISH,
+			flags, &oldbody, spvar, NULL, NULL, NULL);
+	if (!dict) {
+		LM_ERR("publish failed\n");
+		return -1;
+	}
+
+	/* extract the recvonly answer SDP from reply and store back in body pvar */
+	if (bpvar) {
+		if (!bencode_dictionary_get_str(dict, "sdp", &newbody)) {
+			LM_ERR("publish reply missing sdp\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+		memset(&val, 0, sizeof(pv_value_t));
+		val.flags = PV_VAL_STR;
+		val.rs = newbody;
+		if (pv_set_value(msg, bpvar, (int)EQ_T, &val) < 0) {
+			LM_ERR("publish: failed to set the body variable\n");
+			bencode_buffer_free(&bencbuf);
+			return -1;
+		}
+	}
+
+	bencode_buffer_free(&bencbuf);
+	return 1;
+}
+
 static int rtpengine_play_dtmf_f(struct sip_msg* msg, str *code, str *flags, pv_spec_t *spvar)
 {
 	bencode_buffer_t bencbuf;
@@ -5015,9 +5280,16 @@ end:
 static int fill_rtpengine_node(struct rtp_relay_server *server,
 		str *s)
 {
+	str node = {0, 0};
+
+	if (server->node.s && !str_strcmp(&server->node, s))
+		return 0;
+	if (shm_nt_str_dup(&node, s) < 0)
+		return -1;
 	if (server->node.s)
 		shm_free(server->node.s);
-	return shm_nt_str_dup(&server->node, s);
+	server->node = node;
+	return 0;
 }
 
 #define RTPE_APPEND_STR(_v) \

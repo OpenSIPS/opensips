@@ -105,7 +105,10 @@ change. For more information, please check the
 The following modules must be loaded before this module:
 
 
-- *Dialog* module - used to keep track of in-dialog requests.
+- *Dialog* module or *B2B Logic* module - used to keep track of
+in-dialog requests. If only *B2B Logic* is loaded, the features that
+rely on the dialog module, such as [rtp_relay:update](#rtp_relayupdate),
+are not available.
 - *RTP Relay* module(s) - such *rtpproxy*, or
 *rtpengine*, or any module that implements the
 *rtp_relay* interface.
@@ -601,6 +604,14 @@ the updated SDP.
 > session, even though it might not work.
 
 
+> [!NOTE]
+> This command relies on the *Dialog* module. If the
+> module is not loaded (for example when only
+> *B2B Logic* is used), the command is not supported and
+> fails with a *501* error ("RTP Relay update requires the
+> dialog module"); no session is changed.
+
+
 Parameters:
 
 
@@ -645,6 +656,14 @@ used to update a specific callid. In addition, one can
 also update the *engine* and
 *flags* used for the particular
 session.
+
+
+> [!NOTE]
+> This command, like [rtp_relay:update](#rtp_relayupdate), relies on the *Dialog* module. If the
+> module is not loaded (for example when only
+> *B2B Logic* is used), the command is not supported and
+> fails with a *501* error ("RTP Relay update requires the
+> dialog module"); no session is changed.
 
 
 Parameters:
@@ -803,6 +822,18 @@ If not specified, it is taken from the message/dialog.
 to be sent to all offer/answer requests.
 - *delete* - flags sent
 when the relay session is terminated.
+- *node* - the RTP relay node to use for the initial offer. If set
+before `rtp_relay_engage()`, it is used as the node preference for
+the new session. After an offer succeeds, this value is updated with
+the node actually selected by the relay and can be retrieved at any
+time.
+
+For example:
+
+```opensips
+$rtp_relay_ctx(node) = "udp:127.0.0.1:22222";
+rtp_relay_engage("rtpengine");
+```
 <!-- CONTRIBUTORS -->
 
 ### License

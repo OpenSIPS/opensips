@@ -8,6 +8,10 @@
 #   exclude_modules, skip_modules, include_modules
 #   extra_defs
 #
+# Source directories containing loadable modules.  New module collections only
+# need to be added here; discovery, clean and statistics rules consume this.
+MODULE_DIRS ?= modules modules-contrib
+
 # History:
 # --------
 #              created by andrei
@@ -521,17 +525,35 @@ else
   THISREVISION = unknown
 endif
 
-ifeq (,$(findstring F_MALLOC, $(DEFS)))
-ifeq (,$(findstring Q_MALLOC, $(DEFS)))
-ifeq (,$(findstring HP_MALLOC, $(DEFS)))
-	DEFS+= -DQ_MALLOC
+# Preferred allocator used when no allocator is explicitly selected at
+# runtime.  Keep this separate from the list of compiled allocators: a
+# preferred allocator may not be available in a custom build, in which case
+# the first available allocator below is used instead.
+PREFERRED_MALLOC?=Q_MALLOC
+
+ifneq (,$(findstring $(PREFERRED_MALLOC), $(DEFS)))
+DEFAULT_MALLOC=$(PREFERRED_MALLOC)
+else ifneq (,$(findstring F_MALLOC, $(DEFS)))
+DEFAULT_MALLOC=F_MALLOC
+else ifneq (,$(findstring Q_MALLOC, $(DEFS)))
+DEFAULT_MALLOC=Q_MALLOC
+else ifneq (,$(findstring HP_MALLOC, $(DEFS)))
+DEFAULT_MALLOC=HP_MALLOC
+else ifneq (,$(findstring F_PARALLEL_MALLOC, $(DEFS)))
+DEFAULT_MALLOC=F_PARALLEL_MALLOC
+else
+# Keep the historical default when no allocator was selected at all.
+DEFS+= -DQ_MALLOC
+DEFAULT_MALLOC=Q_MALLOC
 endif
-endif
-endif
+
+DEFS+= -DPREFERRED_MALLOC_$(DEFAULT_MALLOC)
 
 ifneq (,$(MEM_STATS_HDR))
 EXPECTED_MD5=$(shell [ -f $(MEM_STATS_HDR) ] && tail -n 1 $(MEM_STATS_HDR) | awk '{print $$4}')
-MODULES_MD5=$(shell find $(dir $(MEM_STATS_HDR))/../modules -maxdepth 2 -name "[Mm]akefile" | \
+MODULES_MD5=$(shell find $(addprefix $(dir $(MEM_STATS_HDR))/../,$(MODULE_DIRS)) \
+			-maxdepth 2 \
+			-name "[Mm]akefile" | \
 			awk -F/ '{print $$(NF - 1)}' | sort -u | $(md5sum_cmd) | awk '{print $$1}')
 ifneq ($(EXPECTED_MD5),$(MODULES_MD5))
 REGENERATE_MEM_STATS=remove-mem-stats
@@ -1639,7 +1661,7 @@ TWEAK_LIBS=
 ifneq (,$(findstring UNIT_TESTS, $(DEFS)))
 DEFS := $(DEFS) -DUNIT_TESTS
 LIBS := $(LIBS) -ltap
-test_src := $(shell find . -wholename "*/test/*\.c" | grep -vE "^./(modules|test/fuzz)/")
+test_src := $(shell find . -wholename "*/test/*\.c" | grep -vE "^./(modules|modules-contrib|test/fuzz)/")
 test_objs := $(test_src:.c=.o)
 objs := $(objs) $(test_objs)
 endif

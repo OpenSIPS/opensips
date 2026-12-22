@@ -27,6 +27,7 @@
 #define _NET_TCP_H_
 
 #include "../mi/mi.h"
+#include "../atomic.h"
 #include "tcp_conn_defs.h"
 #include "tcp_conn_profile.h"
 
@@ -52,7 +53,7 @@ int tcp_has_async_write(void);
 int tcp_count_processes(unsigned int *extra);
 
 /* starts all TCP worker processes */
-int tcp_start_processes(int *chd_rank, int *startup_done);
+int tcp_start_processes(int *chd_rank, atomic_t *startup_done);
 
 /* starts the TCP listening process */
 int tcp_start_listener(void);
@@ -85,9 +86,17 @@ int tcp_init_sock_opt(int s, const struct tcp_conn_profile *prof, enum si_flags 
 
 /********************** TCP conn management functions ************************/
 
-/* returns the shared connection identified by either the id or destination */
+/* tcp_conn_get() PROXY endpoints matching any connection */
+extern const struct receive_info tcp_conn_pp_any;
+#define TCP_CONN_PP_ANY (&tcp_conn_pp_any)
+
+/* returns the shared connection identified by either the id or destination;
+ * when searched by destination, outbound send_proxy_protocol connections
+ * only match if they advertise the original endpoints of @pp_ri (the receive
+ * info of the message to be sent, NULL if none), unless TCP_CONN_PP_ANY */
 int tcp_conn_get(int unsigned id, struct ip_addr* ip, int port,
 		enum sip_protos proto, void *proto_extra_id,
+		const struct receive_info *pp_ri,
 		struct tcp_connection** conn, const struct socket_info* send_sock);
 
 /* creates a new tcp conn around a newly connected socket */
@@ -116,10 +125,19 @@ int tcp_get_rcv(unsigned int id, struct receive_info *ri);
 /* returns the process-table slot of TCP main */
 int tcp_get_main_proc_no(void);
 
+/* Traverse all shared TCP connections while holding one partition lock at a time.
+ * The callback must not perform operations which acquire TCP connection locks.
+ * Returning a non-zero value stops the traversal and that value is propagated. */
+typedef int (*tcp_conn_traverse_f)(struct tcp_connection *conn, void *arg);
+int tcp_conn_traverse(tcp_conn_traverse_f cb, void *arg);
+
 int tcp_run_task(tcp_thread_job_f run, void *data);
 int tcp_async_write_job(struct tcp_connection *tcpconn);
 
 /* either process locally or dispatch to an OpenSIPS worker via IPC */
+/* 1 if the TCP workers watch the shared dispatch socket with EPOLLEXCLUSIVE */
+int tcp_dispatch_exclusive(void);
+
 int tcp_dispatch_msg(char *msg, int len,
 		struct receive_info *rcv, const void *data, int data_len);
 

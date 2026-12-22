@@ -62,7 +62,7 @@ static int smpp_init(struct proto_info *pi);
 static int smpp_init_listener(struct socket_info *si);
 static int smpp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int smpp_read_req(struct tcp_connection* conn, int* bytes_read);
 static int smpp_write_async_req(struct tcp_connection* con,int fd);
 static int smpp_dispatch_msg(char *buf, int len, struct receive_info *rcv,
@@ -165,7 +165,7 @@ static int mod_init(void)
 	init_db_url(db_url, 0 /* cannot be null */);
 
 	if (!smpp_outbound_uri.s) {
-		LM_ERR("missing modparam: 'smpp_outbound_uri'\n");
+		LM_ERR("missing modparam: 'outbound_uri'\n");
 		return -1;
 	}
 
@@ -236,7 +236,7 @@ static int smpp_init_listener(struct socket_info *si)
 
 static int smpp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	LM_INFO("smpp_send called\n");
 

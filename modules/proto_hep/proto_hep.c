@@ -63,16 +63,16 @@ static int hep_tcp_or_tls_read_req(struct tcp_connection* con, int* bytes_read,
 static int hep_udp_read_req(const struct socket_info* si, int* bytes_read);
 static int hep_udp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_tcp_or_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, unsigned int is_tls, struct sip_msg *msg);
+		unsigned int id, unsigned int is_tls, const struct receive_info *ri);
 static int hep_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int hep_receive_msg(char *buf, int len, struct receive_info *ri,
 		void *data, int data_len);
 static void update_recv_info(struct receive_info* ri, struct hep_desc* h);
@@ -237,7 +237,7 @@ static int mod_init(void)
 		}
 	}
 
-	hep_ctx_idx = context_register_ptr(CONTEXT_GLOBAL, 0);
+	hep_ctx_idx = context_register_ptr(CONTEXT_GLOBAL, free_hep_context);
 	homer5_delim.len = strlen(homer5_delim.s);
 
 	local_su.sin.sin_addr.s_addr = TRACE_INADDR_LOOPBACK;
@@ -379,7 +379,7 @@ static int proto_hep_bind_udp_listener(struct socket_info* si)
 
 static int hep_udp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	int n, tolen;
 
@@ -402,21 +402,21 @@ again:
 
 static int hep_tcp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
-	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 0, msg);
+	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 0, ri);
 }
 
 static int hep_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
-	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 1, msg);
+	return hep_tcp_or_tls_send(send_sock, buf, len, to, id, 1, ri);
 }
 
 static int hep_tcp_or_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, unsigned int is_tls, struct sip_msg *msg)
+		unsigned int id, unsigned int is_tls, const struct receive_info *ri)
 {
 	struct tcp_connection* c;
 	int port = 0;
@@ -428,10 +428,10 @@ static int hep_tcp_or_tls_send(const struct socket_info* send_sock,
 		port=su_getport(to);
 		fd = -1;
 		n = tcp_conn_get(id, &ip, port,
-			is_tls ? PROTO_HEP_TLS : PROTO_HEP_TCP, NULL, &c, send_sock);
+			is_tls ? PROTO_HEP_TLS : PROTO_HEP_TCP, NULL, NULL, &c, send_sock);
 	} else if (id) {
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	} else {
 		LM_CRIT("tcp_send called with null id & to\n");
 		return -1;
@@ -697,16 +697,17 @@ static int hep_receive_msg(char *buf, int len, struct receive_info *ri,
 		if (receive_msg(msg.s, msg.len, &local_rcv, ctx, 0) < 0)
 			LM_ERR("receive_msg failed \n");
 	} else {
+		context_destroy(CONTEXT_GLOBAL, ctx);
 		context_free(ctx);
 	}
-
-	free_hep_context(hep_ctx);
 	return 0;
 
 error_free_ctx:
+	context_destroy(CONTEXT_GLOBAL, ctx);
 	context_free(ctx);
 error_free_hep:
-	free_hep_context(hep_ctx);
+	if (!ctx)
+		free_hep_context(hep_ctx);
 	return -1;
 }
 
@@ -1027,37 +1028,55 @@ static int hep_udp_read_req(const struct socket_info* si, int* bytes_read)
 
 	if (hep_ctx->h.version == 3) {
 		/* HEPv3 */
+		if (hep_ctx->h.u.hepv3.payload_chunk.chunk.length <
+					sizeof(hep_chunk_t)) {
+			LM_ERR("invalid HEPv3 payload chunk length\n");
+			goto error_free_ctx;
+		}
 		msg.len =
 			hep_ctx->h.u.hepv3.payload_chunk.chunk.length - sizeof(hep_chunk_t);
 		msg.s = hep_ctx->h.u.hepv3.payload_chunk.data;
 	} else {
 		/* HEPv12 */
+		if (hep_ctx->h.u.hepv12.hdr.hp_l > len) {
+			LM_ERR("invalid HEPv12 header length\n");
+			goto error_free_ctx;
+		}
 		msg.len = len - hep_ctx->h.u.hepv12.hdr.hp_l;
 		msg.s = buf + hep_ctx->h.u.hepv12.hdr.hp_l;
 
 		if (hep_ctx->h.u.hepv12.hdr.hp_v == 2) {
+			if (msg.len < (int)sizeof(struct hep_timehdr)) {
+				LM_ERR("invalid HEPv12 time header length\n");
+				goto error_free_ctx;
+			}
 			msg.s += sizeof(struct hep_timehdr);
 			msg.len -= sizeof(struct hep_timehdr);
 		}
 	}
 
 	if (ret != HEP_SCRIPT_SKIP) {
+		if (msg.len < 0) {
+			LM_ERR("invalid HEP payload bounds\n");
+			goto error_free_ctx;
+		}
 		/* receive_msg must free buf too!*/
 		receive_msg( msg.s, msg.len, &ri, ctx, 0);
 	} else {
 		if (ctx) {
+			context_destroy(CONTEXT_GLOBAL, ctx);
 			context_free(ctx);
 		}
 	}
 
-	free_hep_context(hep_ctx);
-
 	return 0;
 
 error_free_ctx:
+	context_destroy(CONTEXT_GLOBAL, ctx);
 	context_free(ctx);
 error_free_hep:
-	free_hep_context(hep_ctx);
+	if (!ctx)
+		free_hep_context(hep_ctx);
 	return -1;
 
 }

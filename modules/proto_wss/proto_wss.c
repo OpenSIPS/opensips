@@ -61,6 +61,8 @@ static int wss_hs_read_tout = 100;
 static int wss_hs_tls_tout = 100;
 static int wss_send_tout = 100;
 static int wss_require_origin = 1;
+/* comma-separated list of accepted Origin values; empty = any */
+static str wss_allowed_origins = {NULL, 0};
 
 /* check the SSL certificate when comes to TCP conn reusage */
 static int cert_check_on_conn_reusage = 0;
@@ -108,7 +110,7 @@ static int proto_wss_init(struct proto_info *pi);
 static int proto_wss_init_listener(struct socket_info *si);
 static int proto_wss_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int wss_read_req(struct tcp_connection* con, int* bytes_read);
 static int wss_conn_init(struct tcp_connection* c);
 static int wss_conn_connect(struct tcp_connection* c);
@@ -137,6 +139,7 @@ static const param_export_t params[] = {
 	{ "wss_resource",       STR_PARAM, &wss_resource.s     },
 	{ "wss_send_timeout",   INT_PARAM, &wss_send_tout      },
 	{ "require_origin",     INT_PARAM, &wss_require_origin },
+	{ "allowed_origins",    STR_PARAM, &wss_allowed_origins.s },
 	{ "wss_handshake_timeout", INT_PARAM, &wss_hs_read_tout},
 	{ "trace_destination",     STR_PARAM,         &trace_destination_name.s  },
 	{ "wss_tls_handshake_timeout",  INT_PARAM, &wss_hs_tls_tout           },
@@ -223,6 +226,8 @@ static int mod_init(void)
 	LM_INFO("initializing Secure WebSocket protocol\n");
 
 	wss_resource.len = strlen(wss_resource.s);
+	if (ws_parse_allowed_origins(&wss_allowed_origins) < 0)
+		return -1;
 
 	if(load_tls_mgm_api(&tls_mgm_api) != 0){
 		LM_DBG("failed to find tls API - is tls_mgm module loaded?\n");
@@ -325,7 +330,7 @@ static int wss_conn_connect(struct tcp_connection* c)
 		return 0;
 
 	if (send_stream_proxy_protocol_v1(c, c->fd, _ws_common_proxy_send_tout, 0,
-			NULL, _ws_common_module) < 0) {
+			_ws_common_module) < 0) {
 		LM_ERR("failed to send outbound PROXY header\n");
 		return -1;
 	}
@@ -412,7 +417,7 @@ static void wss_report(int type, unsigned long long conn_id, int conn_flags,
 /*! \brief Finds a tcpconn & sends on it */
 static int proto_wss_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tcp_conn_profile prof;
@@ -431,11 +436,12 @@ static int proto_wss_send(const struct socket_info* send_sock,
 		port=su_getport(to);
 		dom = (cert_check_on_conn_reusage==0)?
 			NULL : tls_mgm_api.find_client_domain( &ip, port);
-		n = tcp_conn_get(id, &ip, port, PROTO_WSS, dom, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_WSS, dom,
+				ri, &c, send_sock);
 		if (dom)
 			tls_mgm_api.release_domain(dom);
 	}else if (id){
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("prot_tls_send called with null id & to\n");
 		get_time_difference(get,prof.send_threshold,tcp_timeout_con_get);
@@ -460,7 +466,7 @@ static int proto_wss_send(const struct socket_info* send_sock,
 		}
 		LM_DBG("no open tcp connection found, opening new one\n");
 		/* create tcp connection */
-		if ((c=ws_connect(send_sock, to, &prof, msg))==0) {
+		if ((c=ws_connect(send_sock, to, &prof, ri))==0) {
 			LM_ERR("connect failed\n");
 			return -1;
 		}
@@ -595,50 +601,54 @@ error:
 static int wss_raw_writev(struct tcp_connection *c, int fd,
 		const struct iovec *iov, int iovcnt, int tout)
 {
-	int i, n, ret = 0;
-#ifdef TLS_DONT_WRITE_FRAGMENTS
-	static char *buf = NULL;
-#endif
+	char *buf = NULL, *data, *p;
+	size_t len;
+	int i, n, ret;
 
 	if (fd < 0) {
+		ret = 0;
 		for (i = 0; i < iovcnt; i++)
 			ret += iov[i].iov_len;
 		n = tcp_async_add_chunks(c, iov, iovcnt, 1);
 		return (n == 0) ? ret : n;
 	}
 
-#ifndef TLS_DONT_WRITE_FRAGMENTS
-	for (i = 0; i < iovcnt; i++) {
-		n = tls_mgm_api.tls_blocking_write(c, fd, iov[i].iov_base, iov[i].iov_len,
-				wss_hs_tls_tout, wss_send_tout, t_dst);
-		if (n < 0) {
-			ret = -1;
-			goto end;
+	/* Hand all the elements to a single TLS write, so they leave in one
+	 * TLS record: the reader consumes one record per read attempt and gives
+	 * up after wss_max_msg_chunks attempts, so a handshake written element
+	 * by element (16 elements for the client's upgrade request) cannot be
+	 * read by a peer with the default limit, and every data frame would
+	 * cost two records (header + payload). The buffer is per call: TCP
+	 * main's I/O threads reach this function through the handshake. */
+	if (iovcnt == 1) {
+		data = iov[0].iov_base;
+		len = iov[0].iov_len;
+	} else {
+		len = 0;
+		for (i = 0; i < iovcnt; i++)
+			len += iov[i].iov_len;
+		buf = thread_malloc(len);
+		if (!buf) {
+			LM_ERR("no more pkg memory for a %zu bytes WSS write\n", len);
+			return -1;
 		}
-		ret += n;
+		for (p = buf, i = 0; i < iovcnt; i++) {
+			memcpy(p, iov[i].iov_base, iov[i].iov_len);
+			p += iov[i].iov_len;
+		}
+		data = buf;
 	}
-#else
-	n = 0;
-	for (i = 0; i < iovcnt; i++)
-		n += iov[i].iov_len;
-	buf = pkg_realloc(buf, n);
-	if (!buf) {
-		ret = -2;
-		goto end;
-	}
-	n = 0;
-	for (i = 0; i < iovcnt; i++) {
-		memcpy(buf + n, iov[i].iov_base, iov[i].iov_len);
-		n += iov[i].iov_len;
-	}
-	n = tls_mgm_api.tls_blocking_write(c, fd, buf, n,
-				wss_hs_tls_tout, wss_send_tout, t_dst);
-#endif /* TLS_DONT_WRITE_FRAGMENTS */
 
-end:
-	if (ret > 0)
+	n = tls_mgm_api.tls_blocking_write(c, fd, data, len,
+			wss_hs_tls_tout, wss_send_tout, t_dst);
+	if (buf)
+		thread_free(buf);
+	if (n < 0)
+		return -1;
+
+	if (n > 0)
 		tcp_conn_reset_lifetime(c);
-	return ret;
+	return n;
 }
 
 static int wss_async_write(struct tcp_connection* con, int fd)

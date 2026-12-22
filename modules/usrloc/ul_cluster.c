@@ -516,11 +516,24 @@ out_err:
 	return -1;
 }
 
+static inline int bin_pop_fixed_field(bin_packet_t *packet, void *dst, int size)
+{
+	str field;
+
+	if (bin_pop_str(packet, &field) != 0 || !field.s || field.len != size) {
+		LM_ERR("invalid replication field, expected %d bytes\n", size);
+		return -1;
+	}
+
+	memcpy(dst, field.s, size);
+	return 0;
+}
+
 static int receive_ucontact_insert(bin_packet_t *packet)
 {
 	static ucontact_info_t ci;
 	static str d, aor, contact_str, callid,
-		user_agent, path, attr, st, sock, kv_str, cflags_str;
+		user_agent, path, attr, sock, kv_str, cflags_str;
 	udomain_t *domain;
 	urecord_t *record;
 	ucontact_t *contact;
@@ -546,8 +559,8 @@ static int receive_ucontact_insert(bin_packet_t *packet)
 
 	bin_pop_str(packet, &contact_str);
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.contact_id, st.s, sizeof ci.contact_id);
+	if (bin_pop_fixed_field(packet, &ci.contact_id, sizeof ci.contact_id) < 0)
+		goto error;
 
 	bin_pop_str(packet, &callid);
 	ci.callid = &callid;
@@ -564,11 +577,11 @@ static int receive_ucontact_insert(bin_packet_t *packet)
 	bin_pop_str(packet, &ci.received);
 	bin_pop_str(packet, &ci.instance);
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.expires, st.s, sizeof ci.expires);
+	if (bin_pop_fixed_field(packet, &ci.expires, sizeof ci.expires) < 0)
+		goto error;
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.q, st.s, sizeof ci.q);
+	if (bin_pop_fixed_field(packet, &ci.q, sizeof ci.q) < 0)
+		goto error;
 
 	bin_pop_str(packet, &sock);
 
@@ -591,8 +604,8 @@ static int receive_ucontact_insert(bin_packet_t *packet)
 	}
 	bin_pop_int(packet, &ci.methods);
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.last_modified, st.s, sizeof ci.last_modified);
+	if (bin_pop_fixed_field(packet, &ci.last_modified, sizeof ci.last_modified) < 0)
+		goto error;
 
 	bin_pop_str(packet, &kv_str);
 	ci.packed_kv_storage = &kv_str;
@@ -682,7 +695,7 @@ static int receive_ucontact_update(bin_packet_t *packet)
 {
 	static ucontact_info_t ci;
 	static str d, aor, contact_str, callid,
-		user_agent, path, attr, st, kv_str, sock, cflags_str;
+		user_agent, path, attr, kv_str, sock, cflags_str;
 	udomain_t *domain;
 	urecord_t *record;
 	ucontact_t *contact;
@@ -723,11 +736,11 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	bin_pop_str(packet, &ci.received);
 	bin_pop_str(packet, &ci.instance);
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.expires, st.s, sizeof ci.expires);
+	if (bin_pop_fixed_field(packet, &ci.expires, sizeof ci.expires) < 0)
+		goto error;
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.q, st.s, sizeof ci.q);
+	if (bin_pop_fixed_field(packet, &ci.q, sizeof ci.q) < 0)
+		goto error;
 
 	bin_pop_str(packet, &sock);
 
@@ -750,8 +763,8 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	}
 	bin_pop_int(packet, &ci.methods);
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.last_modified, st.s, sizeof ci.last_modified);
+	if (bin_pop_fixed_field(packet, &ci.last_modified, sizeof ci.last_modified) < 0)
+		goto error;
 
 	bin_pop_str(packet, &kv_str);
 	ci.packed_kv_storage = &kv_str;
@@ -759,8 +772,8 @@ static int receive_ucontact_update(bin_packet_t *packet)
 	if (skip_replicated_db_ops)
 		ci.flags |= FL_MEM;
 
-	bin_pop_str(packet, &st);
-	memcpy(&ci.contact_id, st.s, sizeof ci.contact_id);
+	if (bin_pop_fixed_field(packet, &ci.contact_id, sizeof ci.contact_id) < 0)
+		goto error;
 
 	unpack_indexes(ci.contact_id, &_, &rlabel, &clabel);
 

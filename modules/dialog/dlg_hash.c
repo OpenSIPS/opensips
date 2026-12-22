@@ -410,6 +410,7 @@ static inline int translate_contact_ipport( str *ct, const struct socket_info *s
 	if ((p=q_memchr(ct->s, ':', ct->len))==NULL) {
 		LM_ERR("failed find hdr body in "
 			"advertised contact <%.*s>\n", ct->len, ct->s);
+		return -1;
 	}
 
 	memset( &ct_hdr, 0, sizeof(ct_hdr));
@@ -550,7 +551,8 @@ int dlg_update_leg_info(int leg_idx, struct dlg_cell *dlg, str* tag, str *rr,
 			}
 			rrp = head;
 			leg->nr_uris = 0;
-			while (rrp) {
+			while (rrp && leg->nr_uris <
+					(int)(sizeof(leg->route_uris) / sizeof(leg->route_uris[0]))) {
 				leg->route_uris[leg->nr_uris++] = rrp->nameaddr.uri;
 				rrp = rrp->next;
 			}
@@ -757,7 +759,9 @@ int dlg_update_routing(struct dlg_cell *dlg, unsigned int leg,
 		}
 		rrp = head;
 		dlg->legs[leg].nr_uris = 0;
-		while (rrp) {
+		while (rrp && dlg->legs[leg].nr_uris <
+				(int)(sizeof(dlg->legs[leg].route_uris) /
+					 sizeof(dlg->legs[leg].route_uris[0]))) {
 			dlg->legs[leg].route_uris[dlg->legs[leg].nr_uris++] = rrp->nameaddr.uri;
 			rrp = rrp->next;
 		}
@@ -1119,6 +1123,13 @@ static void raise_state_changed_event(struct dlg_cell *dlg,
 	str db_id;
 
 	if (!evi_probe_event(ei_st_ch_id))
+		return;
+
+	/* raise_events_as_backup=0: a replicated dialog whose sharing tag is
+	 * BACKUP here belongs to the active peer, which raises the event itself;
+	 * skip it here (dialogs without a sharing tag are raised as before) */
+	if (!raise_events_as_backup && dialog_repl_cluster &&
+			get_shtag_state(dlg) == SHTAG_STATE_BACKUP)
 		return;
 
 	if (evi_param_set_str(id_p, did) < 0) {
@@ -1547,13 +1558,28 @@ static inline int internal_mi_print_dlg(mi_item_t *dialog_obj,
 						goto error;
 					}
 
+				} else if (dv->type == DLG_VAL_TYPE_BOOL) {
+					values_item = add_mi_object(values_arr, NULL, 0);
+					if (!values_item) {
+						lock_stop_read(dlg->vals_lock);
+						goto error;
+					}
+					if (add_mi_bool(values_item,dv->name.s,dv->name.len,
+						dv->val.n) < 0) {
+						lock_stop_read(dlg->vals_lock);
+						goto error;
+					}
 				} else {
 					values_item = add_mi_object(values_arr, NULL, 0);
-					if (!values_item)
+					if (!values_item) {
+						lock_stop_read(dlg->vals_lock);
 						goto error;
+					}
 					if (add_mi_number(values_item,dv->name.s,dv->name.len,
-						dv->val.n) < 0)
+						dv->val.n) < 0) {
+						lock_stop_read(dlg->vals_lock);
 						goto error;
+					}
 				}
 			}
 		}
@@ -1703,8 +1729,10 @@ static mi_response_t *mi_match_print_dlg(int with_context,
 	}
 
 	resp = init_mi_result_object(&resp_obj);
-	if (!resp)
+	if (!resp) {
+		dlg_unlock(d_table, d_entry);
 		return NULL;
+	}
 
 	dialog_obj = add_mi_object(resp_obj, MI_SSTR("Dialog"));
 	if (!dialog_obj)

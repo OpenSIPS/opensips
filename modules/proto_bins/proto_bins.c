@@ -48,7 +48,7 @@ static int proto_bins_init(struct proto_info *pi);
 static int proto_bins_init_listener(struct socket_info *si);
 static int proto_bins_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static int bins_read_req(struct tcp_connection* con, int* bytes_read);
 static int bins_async_write(struct tcp_connection* con,int fd);
 static int proto_bins_conn_init(struct tcp_connection* c);
@@ -90,7 +90,7 @@ static const mi_export_t mi_cmds[] = {
 	{ "trace", 0, 0, 0, {
 		{tls_trace_mi, {0}},
 		{tls_trace_mi_1, {"trace_mode", 0}},
-		{EMPTY_MI_RECIPE}}, {"tls_trace", 0}},
+		{EMPTY_MI_RECIPE}}, {"bins_trace", 0}},
 	{EMPTY_MI_EXPORT}
 };
 
@@ -341,7 +341,7 @@ release:
 
 static int proto_bins_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct ip_addr ip;
@@ -354,10 +354,10 @@ static int proto_bins_send(const struct socket_info* send_sock,
 		su2ip_addr(&ip, to);
 		port=su_getport(to);
 		fd = -1;
-		n = tcp_conn_get(id, &ip, port, PROTO_BINS, NULL, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_BINS, NULL, NULL, &c, send_sock);
 	}else if (id){
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("send called with null id & to\n");
 		return -1;

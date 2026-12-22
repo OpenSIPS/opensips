@@ -1178,6 +1178,28 @@ modparam("dialog", "cluster_auto_sync", 0)
 ```
 
 
+#### raise_events_as_backup (integer)
+
+
+Specifies whether the *E_DLG_STATE_CHANGED* event is raised for a
+replicated dialog whose sharing tag is in backup state on this node. A
+value of *1* means the event is raised for every dialog, as for an
+active one (a script or an external consumer can still test the sharing
+tag state); *0* means it is not raised for such a dialog. Dialogs without
+a sharing tag are not affected. It applies to all dialogs and all sharing
+tags.
+
+
+*Default value is 1 (raise).*
+
+
+```opensips title="Set raise_events_as_backup parameter"
+...
+modparam("dialog", "raise_events_as_backup", 0)
+...
+```
+
+
 #### auto_prack_hangup_on_failure (int)
 
 
@@ -1807,6 +1829,45 @@ xlog("inboundCalls: $var(size)\n");
 ...
 get_profile_size("caller", $fu, $var(size));
 xlog("currently, the user $fu has $var(size) active outgoing calls\n");
+...
+```
+
+
+#### dlg_update_contact(profile, [value], [leg], contact)
+
+
+Updates the contact URI stored for a dialog leg on all active dialogs that
+belong to the specified profile. If the profile supports values, the lookup
+can be restricted to dialogs having the specified profile value. For profiles
+without values, a supplied value is ignored.
+
+
+Parameters:
+
+
+- *profile (string)* - name of the dialog profile used for the lookup.
+- *value (string, optional)* - profile value used to restrict the lookup.
+- *leg (string, optional)* - dialog leg whose contact is updated. Possible
+  values are `caller` and `callee`. The default is `caller`.
+- *contact (string)* - new contact URI to store for the selected dialog leg.
+
+
+The function returns *1* if at least one matching dialog contact was updated,
+*2* if no matching contact was found, or *-1* if matching contacts were found
+but all contact updates failed. If at least one contact update succeeds, the
+function returns *1* even when other matching updates fail. Such failures are
+published through the `dialog/update_contact_script` Status/Report
+identifier. The corresponding MI command uses the
+`dialog/update_contact_mi` identifier.
+The function can be used from any type of route.
+
+
+```opensips title="dlg_update_contact usage"
+...
+dlg_update_contact("caller", $fu, "callee", $ru);
+
+# Update the caller leg for all dialogs in a profile without values
+dlg_update_contact("inboundCalls", , , $var(contact));
 ...
 ```
 
@@ -2596,6 +2657,43 @@ MI FIFO Command Format:
 
 ```bash
 opensips-cli -x mi dialog:profile_end_dlgs inboundCalls
+```
+
+
+#### dialog:update_contact
+
+
+Updates the contact URI for the selected leg on all active dialogs belonging
+to a profile. The response contains separate `successful` and `failed` arrays
+with the matching dialog Call-IDs.
+
+
+Parameters:
+
+
+- *profile* - name of the dialog profile.
+- *value* (optional) - profile value used to restrict the lookup.
+- *leg* - `caller` or `callee`.
+- *contact* - new contact URI.
+
+
+MI response example:
+
+
+```json
+{
+  "successful": ["call-id-1"],
+  "failed": ["call-id-2"]
+}
+```
+
+
+MI FIFO Command Format:
+
+
+```bash
+opensips-cli -x mi dialog:update_contact \
+    profile=inboundCalls leg=callee contact=sip:new-contact@example.com
 ```
 
 

@@ -26,9 +26,8 @@
 #ifndef _WS_HANDSHAKE_H_
 #define _WS_HANDSHAKE_H_
 
-#include <pthread.h>
-
 #include "../../ip_addr.h"
+#include "../../lib/csv.h"
 
 #define HTTP_SEP			"\r\n"
 #define HTTP_SEP_LEN		(sizeof(HTTP_SEP) - 1)
@@ -119,9 +118,62 @@ static int trace_ws( struct tcp_connection* conn, trans_trace_event event, str* 
 static int complete_ws_trace( struct tcp_connection* conn, trans_trace_status status, str* rpl, str* message);
 
 #define WS_TRACE_MAX 1024
-static char ws_trace_buf[WS_TRACE_MAX];
 
-static pthread_mutex_t ws_http_parse_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline int ws_parse_headers(struct sip_msg *msg)
+{
+	struct hdr_field *hf;
+	char *tmp, *rest, *end;
+
+	tmp = msg->unparsed;
+	end = msg->buf + msg->len;
+
+	while (tmp < end) {
+		hf = thread_malloc(sizeof *hf);
+		if (!hf) {
+			LM_ERR("thread memory allocation failed\n");
+			return -1;
+		}
+
+		memset(hf, 0, sizeof *hf);
+		hf->type = HDR_ERROR_T;
+		rest = get_hdr_field_aux(tmp, end, hf, 0);
+
+		if (hf->type == HDR_ERROR_T) {
+			LM_INFO("bad header field\n");
+			thread_free(hf);
+			return -1;
+		}
+
+		if (hf->type == HDR_EOH_T) {
+			msg->eoh = tmp;
+			msg->unparsed = tmp;
+			thread_free(hf);
+			return 0;
+		}
+
+		if (!msg->headers)
+			msg->headers = hf;
+		else
+			msg->last_header->next = hf;
+		msg->last_header = hf;
+		tmp = rest;
+	}
+
+	msg->unparsed = tmp;
+	return 0;
+}
+
+static inline void ws_free_parsed_headers(struct sip_msg *msg)
+{
+	struct hdr_field *hf, *next;
+
+	for (hf = msg->headers; hf; hf = next) {
+		next = hf->next;
+		thread_free(hf);
+	}
+	msg->headers = NULL;
+	msg->last_header = NULL;
+}
 
 /* safety checks */
 #ifndef _ws_common_module
@@ -145,6 +197,47 @@ static pthread_mutex_t ws_http_parse_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifndef _ws_common_require_origin
 #error "_ws_common_require_origin not defined!"
 #endif
+/* the "allowed_origins" list, parsed once in mod_init; NULL = any Origin */
+static csv_record *ws_allowed_origins_list;
+
+/* Parse the comma-separated "allowed_origins" parameter into a list (spaces
+ * around the entries are ignored). Called once, from mod_init. */
+static int ws_parse_allowed_origins(str *param)
+{
+	str origins;
+
+	if (!param->s)
+		return 0;
+	param->len = strlen(param->s);
+	origins = *param;
+	trim(&origins);
+	if (origins.len == 0)
+		return 0;
+
+	ws_allowed_origins_list = parse_csv_record(&origins);
+	if (!ws_allowed_origins_list) {
+		LM_ERR("failed to parse allowed_origins <%.*s>\n",
+				param->len, param->s);
+		return -1;
+	}
+	return 0;
+}
+
+/* Is <origin> in the "allowed_origins" list (exact, case-insensitive match)?
+ * An empty or unset list allows any Origin, which is the behaviour without
+ * the "allowed_origins" parameter. */
+static int ws_origin_allowed(const str *origin)
+{
+	csv_record *it;
+
+	if (!ws_allowed_origins_list)
+		return 1;
+	for (it = ws_allowed_origins_list; it; it = it->next)
+		if (it->s.len && it->s.len == origin->len &&
+				strncasecmp(it->s.s, origin->s, origin->len) == 0)
+			return 1;
+	return 0;
+}
 
 /* all flags for req */
 #define WS_ALL_REQ_F (WS_HOST_F | \
@@ -162,27 +255,26 @@ static pthread_mutex_t ws_http_parse_lock = PTHREAD_MUTEX_INITIALIZER;
 					WS_PROTO_F)
 
 
-#define WS_KEY_LEN 24
-static char ws_key[WS_KEY_LEN];
 static const char base64alphabet[] =
 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 #define BASE64ALPHABET_LEN (sizeof(base64alphabet)-1)
 
 
 /* we're using a completely random key - no reason yet for something else */
-static str ws_rand_key(void)
+static void ws_rand_key(struct tcp_connection *con)
 {
-	static str key = { ws_key, WS_KEY_LEN };
+	char *key = ((struct ws_data *)con->proto_data)->key_buf;
 	int i;
 
 	/* randomly selected 16-byte base64 encoded value requires
 	 * 22 characters and 2 paddings at the end */
 	for (i = 0; i < WS_KEY_LEN - 2; i++)
-		ws_key[i] = base64alphabet[rand() % BASE64ALPHABET_LEN];
-	ws_key[i++] = '=';
-	ws_key[i++] = '=';
+		key[i] = base64alphabet[rand() % BASE64ALPHABET_LEN];
+	key[i++] = '=';
+	key[i++] = '=';
 
-	return key;
+	WS_KEY(con).s = key;
+	WS_KEY(con).len = WS_KEY_LEN;
 }
 
 static inline int ws_client_handshake(struct tcp_connection *con)
@@ -208,7 +300,7 @@ static inline int ws_client_handshake(struct tcp_connection *con)
 #endif
 
 	WS_STATE(con) = WS_CON_HANDSHAKE;
-	WS_KEY(con) = ws_rand_key();
+	ws_rand_key(con);
 	if (ws_start_handshake(con) < 0) {
 		LM_ERR("cannot start handshake\n");
 		return -1;
@@ -795,13 +887,10 @@ static int ws_parse_req_handshake(struct tcp_connection *c, char *msg, int len)
 	memset(&tmp_msg, 0, sizeof(struct sip_msg));
 	tmp_msg.len = len;
 	tmp_msg.buf = tmp_msg.unparsed = msg;
-	pthread_mutex_lock(&ws_http_parse_lock);
-	if (parse_headers_aux(&tmp_msg, HDR_EOH_F, 0,0) < 0) {
-		pthread_mutex_unlock(&ws_http_parse_lock);
+	if (ws_parse_headers(&tmp_msg) < 0) {
 		LM_ERR("cannot parse headers\n%.*s\n", len, msg);
 		goto ws_error;
 	}
-	pthread_mutex_unlock(&ws_http_parse_lock);
 	/* verify headers according to RFC6455 */
 	for (hf = tmp_msg.headers; hf; hf = hf->next) {
 		if (hf->type != HDR_OTHER_T)
@@ -856,6 +945,12 @@ static int ws_parse_req_handshake(struct tcp_connection *c, char *msg, int len)
 					GET_LOWER(hf->name.s + 5) != 'n')
 				break;
 
+			str_trim_spaces_lr(hf->body);
+			if (!ws_origin_allowed(&hf->body)) {
+				LM_ERR("Origin <%.*s> not in allowed_origins\n",
+						hf->body.len, hf->body.s);
+				goto ws_error;
+			}
 			if (_ws_common_require_origin)
 				flags |= WS_ORIGIN_F;
 			break;
@@ -952,56 +1047,59 @@ static int ws_parse_req_handshake(struct tcp_connection *c, char *msg, int len)
 	}
 
 	/* parsing done, free headers */
-	free_hdr_field_lst(tmp_msg.headers);
+	ws_free_parsed_headers(&tmp_msg);
 
 	return 0;
 ws_error:
-	free_hdr_field_lst(tmp_msg.headers);
+	ws_free_parsed_headers(&tmp_msg);
 error:
 	WS_STATE(c) = WS_CON_BAD_REQ;
 	return -1;
 }
 
-/*
- * The Polar library needs this to be 64 bytes, to avoid overflow
- * when computing the SHA1 hash
- */
-unsigned char ws_key_buf[64] = "xxxxxxxxxxxxxxxxxxxxxxxx" /* the key len: 24 */
-		WS_GUID_KEY /* the GUID */;
-unsigned char ws_sha1_buf[WS_SHA1_KEY_LEN];
-unsigned char ws_accept_buf[WS_ACCEPT_KEY_LEN];
-
-static void ws_compute_key(str *key)
+static void ws_compute_key(str *key, unsigned char *accept)
 {
-	memcpy(ws_key_buf, key->s, key->len);
-	sha1(ws_key_buf, key->len + WS_GUID_KEY_LEN, ws_sha1_buf);
-	base64encode(ws_accept_buf, ws_sha1_buf, WS_SHA1_KEY_LEN);
+	/* The Polar library needs this to be 64 bytes, to avoid overflow
+	 * when computing the SHA1 hash */
+	unsigned char key_buf[64];
+	unsigned char sha1_buf[WS_SHA1_KEY_LEN];
+
+	memcpy(key_buf, key->s, key->len);
+	memcpy(key_buf + key->len, WS_GUID_KEY, WS_GUID_KEY_LEN);
+	sha1(key_buf, key->len + WS_GUID_KEY_LEN, sha1_buf);
+	base64encode(accept, sha1_buf, WS_SHA1_KEY_LEN);
 }
 
 static int ws_is_valid_key(str *key, str *accept)
 {
-	ws_compute_key(key);
-	return strncasecmp((char *)ws_accept_buf, accept->s, accept->len) == 0;
+	unsigned char accept_buf[WS_ACCEPT_KEY_LEN];
+
+	if (accept->len != WS_ACCEPT_KEY_LEN)
+		return 0;
+	ws_compute_key(key, accept_buf);
+	return memcmp(accept_buf, accept->s, WS_ACCEPT_KEY_LEN) == 0;
 }
 
 static int ws_complete_handshake(struct tcp_connection *c)
 {
 	int n;
 	struct timeval get;
-	static struct iovec iov[] = {
+	unsigned char accept_buf[WS_ACCEPT_KEY_LEN];
+	char trace_buf[WS_TRACE_MAX];
+	struct iovec iov[] = {
 		{ (void*)WS_HTTP_ACCEPT, WS_HTTP_ACCEPT_LEN }, /* all mandatory headers */
-		{ (void *)ws_accept_buf, WS_ACCEPT_KEY_LEN }, /* the cookie */
+		{ (void *)accept_buf, WS_ACCEPT_KEY_LEN }, /* the cookie */
 		{ (void *)HTTP_END, HTTP_END_LEN }/* message end */
 	};
 
-	str trace_str = { ws_trace_buf, 0 };
+	str trace_str = { trace_buf, 0 };
 	int iov_len = sizeof(iov) / sizeof(struct iovec), i;
 
 	reset_tcp_vars(c->profile.send_threshold);
 	start_expire_timer(get, c->profile.send_threshold);
 
-	/* compute the ws_key in ws_accept_buf */
-	ws_compute_key(&WS_KEY(c));
+	/* compute the ws_key in accept_buf */
+	ws_compute_key(&WS_KEY(c), accept_buf);
 
 	n = _ws_common_writev(c, c->fd, iov, 3, _ws_common_write_tout);
 	stop_expire_timer(get, c->profile.send_threshold,
@@ -1076,13 +1174,10 @@ static int ws_parse_rpl_handshake(struct tcp_connection *c, char *msg, int len)
 	memset(&tmp_msg, 0, sizeof(struct sip_msg));
 	tmp_msg.len = len;
 	tmp_msg.buf = tmp_msg.unparsed = msg;
-	pthread_mutex_lock(&ws_http_parse_lock);
-	if (parse_headers_aux(&tmp_msg, HDR_EOH_F, 0, 0) < 0) {
-		pthread_mutex_unlock(&ws_http_parse_lock);
+	if (ws_parse_headers(&tmp_msg) < 0) {
 		LM_ERR("cannot parse headers\n%.*s\n", len, msg);
 		goto ws_error;
 	}
-	pthread_mutex_unlock(&ws_http_parse_lock);
 	/* verify headers according to RFC6455 */
 	for (hf = tmp_msg.headers; hf; hf = hf->next) {
 		if (hf->type != HDR_OTHER_T)
@@ -1210,11 +1305,11 @@ static int ws_parse_rpl_handshake(struct tcp_connection *c, char *msg, int len)
 	}
 
 	/* parsing done, free headers */
-	free_hdr_field_lst(tmp_msg.headers);
+	ws_free_parsed_headers(&tmp_msg);
 
 	return 0;
 ws_error:
-	free_hdr_field_lst(tmp_msg.headers);
+	ws_free_parsed_headers(&tmp_msg);
 error:
 	WS_STATE(c) = WS_CON_BAD_REQ;
 	return -1;
@@ -1229,12 +1324,13 @@ static int ws_start_handshake(struct tcp_connection *c)
 	char *ip;
 	char *port;
 	int port_len;
-	static char host_orig_buf[MAX_HOST_LEN];
+	char host_orig_buf[MAX_HOST_LEN];
 	char *h;
 
-	str trace_str = { ws_trace_buf, 0 };
+	char trace_buf[WS_TRACE_MAX];
+	str trace_str = { trace_buf, 0 };
 
-	static struct iovec iov[] = {
+	struct iovec iov[] = {
 		{ (void*)HTTP_GET_METHOD, HTTP_GET_METHOD_LEN },	/* GET method */
 		{ (void*)" ", 1 },
 		{ (void*)NULL, 0 },									/* the resource */
@@ -1450,11 +1546,7 @@ static int ws_read_http(struct tcp_connection *c, struct tcp_req *r)
 				break;
 
 			case H_STARTWS:
-				switch (*p){
-					content_len_beg_case;
-					crlf_default_skip_case;
-				}
-				p++;
+				r->state=H_SKIP;
 				break;
 			case H_SKIP_EMPTY:
 				switch (*p){
@@ -1516,7 +1608,11 @@ static int ws_read_http(struct tcp_connection *c, struct tcp_req *r)
 			change_state_case(H_CONT_LEN4,  'E', 'e', H_CONT_LEN5);
 			change_state_case(H_CONT_LEN5,  'N', 'n', H_CONT_LEN6);
 			change_state_case(H_CONT_LEN6,  'T', 't', H_CONT_LEN7);
-			change_state_case(H_CONT_LEN7,  '-', '_', H_CONT_LEN8);
+			case H_CONT_LEN7:
+				if (*p == '-') r->state=H_CONT_LEN8;
+				else r->state=H_SKIP;
+				p++;
+				break;
 			change_state_case(H_CONT_LEN8,  'L', 'l', H_CONT_LEN9);
 			change_state_case(H_CONT_LEN9,  'E', 'e', H_CONT_LEN10);
 			change_state_case(H_CONT_LEN10, 'N', 'n', H_CONT_LEN11);

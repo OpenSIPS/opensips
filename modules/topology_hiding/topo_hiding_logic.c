@@ -248,7 +248,7 @@ static int topo_dlg_replace_contact(struct sip_msg* msg, struct dlg_cell* dlg,
 	p = prefix;
 	memcpy( p, "<sip:", 5);
 	p += 5;
-	if (dlg_api.is_mod_flag_set(dlg,TOPOH_KEEP_USER) && ct_username_len > 0) {
+	if (ct_username_len > 0) {
 		memcpy( p, ct_username, ct_username_len);
 		p += ct_username_len;
 	}
@@ -368,12 +368,16 @@ static struct th_params *th_params_dup(struct th_params *params)
 		LM_ERR("oom for username dup\n");
 		return NULL;
 	}
+	/* one block: the caller username, then the callee one; either may
+	 * be unset (NULL, 0) */
 	ret->ct_caller_user.s = (char *)(ret + 1);
-	memcpy(ret->ct_caller_user.s, params->ct_caller_user.s, params->ct_caller_user.len);
 	ret->ct_caller_user.len = params->ct_caller_user.len;
-	ret->ct_callee_user.s = ret->ct_caller_user.s;
-	memcpy(ret->ct_callee_user.s, params->ct_callee_user.s, params->ct_callee_user.len);
+	if (ret->ct_caller_user.len)
+		memcpy(ret->ct_caller_user.s, params->ct_caller_user.s, ret->ct_caller_user.len);
+	ret->ct_callee_user.s = ret->ct_caller_user.s + ret->ct_caller_user.len;
 	ret->ct_callee_user.len = params->ct_callee_user.len;
+	if (ret->ct_callee_user.len)
+		memcpy(ret->ct_callee_user.s, params->ct_callee_user.s, ret->ct_callee_user.len);
 	return ret;
 }
 
@@ -533,7 +537,8 @@ static void topo_dlg_onroute (struct dlg_cell* dlg, int type,
 	int dir = params->direction;
 	struct sip_msg *req = params->msg;
 	int adv_leg = -1, leg;
-	str *ct_user = (str *)(*params->param);
+	struct th_params *ct_users = (struct th_params *)(*params->param);
+	str *ct_user = NULL;
 
 	if (!req) {
 		LM_ERR("Called with NULL SIP message \n");
@@ -574,6 +579,11 @@ static void topo_dlg_onroute (struct dlg_cell* dlg, int type,
 
 	leg = (params->dst_leg < 0?DLG_CALLER_LEG:params->dst_leg);
 	req->force_send_socket = dlg->legs[leg].bind_addr;
+	/* advertise the username meant for the side the request goes to:
+	 * the caller (upstream) or the callee (downstream) */
+	if (ct_users)
+		ct_user = (dir == DLG_DIR_UPSTREAM) ?
+			&ct_users->ct_caller_user : &ct_users->ct_callee_user;
 	switch (dir) {
 	case DLG_DIR_UPSTREAM:
 		if (dlg_api.is_mod_flag_set(dlg, TOPOH_KEEP_ADV_A))
@@ -899,8 +909,17 @@ static inline char *dlg_th_rebuild_req(struct sip_msg *msg,int *len)
 
 static inline char *dlg_th_rebuild_rpl(struct sip_msg *msg,int *len)
 {
-	return build_res_buf_from_sip_res(msg,(unsigned int*)len,
+	char *buf;
+	int bk_disable_503_translation = disable_503_translation;
+
+	/* we only rewrite the Call-ID of a raw reply here, this is not a
+	 * relayed reply, so its status code must not be changed (503 -> 500) */
+	disable_503_translation = 1;
+	buf = build_res_buf_from_sip_res(msg,(unsigned int*)len,
 			NULL,MSG_TRANS_NOVIA_FLAG);
+	disable_503_translation = bk_disable_503_translation;
+
+	return buf;
 }
 
 #define MSG_SKIP_BITMASK	(METHOD_REGISTER|METHOD_PUBLISH|METHOD_SUBSCRIBE)
@@ -1022,6 +1041,16 @@ int topo_callid_post_raw(str *data, struct sip_msg* foo)
 	msg.len=data->len;
 	if (dlg_th_callid_pre_parse(&msg,1) < 0) {
 		LM_ERR("could not parse resulted sip message: %.*s\n", data->len, data->s);
+		goto done;
+	}
+
+	/* only mask messages that belong to the dialog itself; requests generated
+	 * by other modules while processing this dialog (e.g. the SIPREC INVITE
+	 * towards the SRS) carry their own Call-ID and must be left untouched */
+	if (msg.callid == NULL || msg.callid->body.len != dlg->callid.len ||
+	memcmp(msg.callid->body.s, dlg->callid.s, dlg->callid.len) != 0) {
+		LM_DBG("message does not belong to dialog [%.*s] - not masking callid\n",
+			dlg->callid.len, dlg->callid.s);
 		goto done;
 	}
 

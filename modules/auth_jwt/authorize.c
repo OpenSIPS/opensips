@@ -23,6 +23,7 @@
  */
 
 #include <string.h>
+#include <ctype.h>
 #include <time.h>
 #include "../../ut.h"
 #include "../../str.h"
@@ -41,6 +42,119 @@
 #include <jwt.h>
 
 #define RAW_QUERY_BUF_LEN	1024
+
+#define PEM_MARKER		"-----BEGIN"
+#define PEM_MARKER_LEN	(sizeof(PEM_MARKER) - 1)
+
+/*
+ * libjwt 1.x verifies a token with the algorithm named in the token's own
+ * header, whatever the key is. Without further checks, a HS256 token whose
+ * HMAC secret is the PEM text of a (public) RSA/EC key verifies just fine
+ * against that public key. So make sure the algorithm the token was verified
+ * with suits the kind of key used: a PEM key may only verify asymmetric
+ * algorithms, anything else is a shared secret and may only verify HMAC ones.
+ * libjwt only loads asymmetric keys in PEM format, so no valid setup is
+ * affected. "none" is never accepted.
+ *
+ * Returns 1 if the algorithm is acceptable for the key, 0 otherwise.
+ */
+static int jwt_alg_matches_key(jwt_t *jwt, const char *key, int key_len)
+{
+	jwt_alg_t alg = jwt_get_alg(jwt);
+	int is_pem;
+
+	is_pem = (key_len >= (int)PEM_MARKER_LEN &&
+		l_memmem(key, PEM_MARKER, key_len, PEM_MARKER_LEN) != NULL);
+
+	switch (alg) {
+		case JWT_ALG_HS256:
+		case JWT_ALG_HS384:
+		case JWT_ALG_HS512:
+			if (!is_pem)
+				return 1;
+			break;
+		case JWT_ALG_RS256:
+		case JWT_ALG_RS384:
+		case JWT_ALG_RS512:
+		case JWT_ALG_ES256:
+		case JWT_ALG_ES384:
+		case JWT_ALG_ES512:
+#ifdef HAVE_JWT_ALG_PS256
+		case JWT_ALG_PS256:
+		case JWT_ALG_PS384:
+		case JWT_ALG_PS512:
+#endif
+			if (is_pem)
+				return 1;
+			break;
+		default:
+			break;
+	}
+
+	LM_NOTICE("JWT signed with %s not accepted for a %s key\n",
+		jwt_alg_str(alg) ? jwt_alg_str(alg) : "unknown",
+		is_pem ? "PEM (public)" : "shared secret");
+	return 0;
+}
+
+/*
+ * Parses the optional algorithm a script requires the JWT to be signed with.
+ * Returns 0 if no algorithm was given (*out untouched), 1 if a valid one was
+ * given (stored in *out), -1 if the algorithm is unknown or "none".
+ *
+ * Note: do not rely on JWT_ALG_INVAL to detect unknown names: depending on
+ * how libjwt 1.x was built, its jwt_alg_t enum (and JWT_ALG_TERM) does not
+ * have the same values in the library as in its own header, so make sure
+ * the name converts back to itself instead.
+ */
+static int jwt_parse_req_alg(str *alg, jwt_alg_t *out)
+{
+	char buf[16];
+	const char *name;
+	int i;
+
+	if (!alg || !alg->s || alg->len == 0)
+		return 0;
+
+	if (alg->len >= (int)sizeof(buf))
+		goto error;
+
+	for (i = 0; i < alg->len; i++)
+		buf[i] = toupper((unsigned char)alg->s[i]);
+	buf[i] = 0;
+
+	*out = jwt_str_alg(buf);
+	name = jwt_alg_str(*out);
+	if (*out == JWT_ALG_NONE || !name || strcmp(name, buf) != 0)
+		goto error;
+
+	return 1;
+error:
+	LM_ERR("unsupported JWT algorithm [%.*s]\n", alg->len, alg->s);
+	return -1;
+}
+
+/*
+ * Returns 1 if the JWT was verified with the algorithm required by the
+ * script (if any), 0 otherwise.
+ */
+static int jwt_alg_matches_req(jwt_t *jwt, int has_req, jwt_alg_t req_alg)
+{
+	jwt_alg_t alg;
+
+	if (!has_req)
+		return 1;
+
+	alg = jwt_get_alg(jwt);
+	if (alg == req_alg)
+		return 1;
+
+	LM_NOTICE("JWT signed with %s, but %s is required\n",
+		jwt_alg_str(alg) ? jwt_alg_str(alg) : "unknown",
+		jwt_alg_str(req_alg));
+	return 0;
+}
+
 #define DEC_AND_CHECK_LEN(_curr,_size)				\
 	 do {							\
 		if (_size < 0) {				\
@@ -55,7 +169,7 @@
 	} while(0)						\
 
 int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token, 
-		pv_spec_t* decoded_jwt, pv_spec_t* auth_user)
+		pv_spec_t* decoded_jwt, pv_spec_t* auth_user, str *alg)
 {
 	char raw_query_s[RAW_QUERY_BUF_LEN], *p;
 	char *escaped_tag_buf = NULL;
@@ -70,11 +184,16 @@ int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token,
 	pv_value_t pv_val;
 	int_str ivalue;
 	time_t unix_ts;
+	jwt_alg_t req_alg = JWT_ALG_NONE;
+	int has_req;
 
 	if (jwt_db_mode == 0) {
 		LM_ERR("No DB support - needed for this function \n");
 		return -1;
 	}
+
+	if ((has_req = jwt_parse_req_alg(alg, &req_alg)) < 0)
+		return -1;
 
 	jwt_token_buf = pkg_malloc(jwt_token->len + 1);
 	if (!jwt_token_buf) {
@@ -162,8 +281,14 @@ int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token,
 	LM_DBG("Found %d record for tag %.*s\n",RES_ROW_N(res),tag.len,tag.s);
 	for (i = 0; i < RES_ROW_N(res); i++) {
 		row = RES_ROWS(res) + i;
-		secret.s = (char *)VAL_STRING(ROW_VALUES(row) + 1);
-		secret.len = strlen(secret.s);
+		if (VAL_NULL(ROW_VALUES(row) + 1) ||
+		(secret.s = (char *)VAL_STRING(ROW_VALUES(row) + 1)) == NULL ||
+		(secret.len = strlen(secret.s)) == 0) {
+			/* an empty key would make libjwt skip signature checks */
+			LM_WARN("empty JWT secret for tag %.*s, skipping it\n",
+				tag.len, tag.s);
+			continue;
+		}
 
 		if (jwt_dec) {
 			jwt_free(jwt_dec);
@@ -175,6 +300,10 @@ int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token,
 			LM_DBG("Failed to decode jwt with DB secret \n");
 			continue;
 		}
+
+		if (!jwt_alg_matches_key(jwt_dec, secret.s, secret.len) ||
+		!jwt_alg_matches_req(jwt_dec, has_req, req_alg))
+			continue;
 
 		pv_val.flags = PV_VAL_STR;
 		pv_val.rs.s =  jwt_dump_str(jwt_dec,0);
@@ -271,12 +400,17 @@ err_out:
 }
 
 int jwt_script_authorize(struct sip_msg* _msg, str* jwt_token, str* key, 
-		pv_spec_t* decoded_jwt)
+		pv_spec_t* decoded_jwt, str *alg)
 {
 	char *jwt_token_buf = NULL;
 	jwt_t *jwt = NULL,*jwt_dec=NULL;
 	pv_value_t pv_val;
 	int ret_code=-2;
+	jwt_alg_t req_alg = JWT_ALG_NONE;
+	int has_req;
+
+	if ((has_req = jwt_parse_req_alg(alg, &req_alg)) < 0)
+		return -2;
 
 	jwt_token_buf = pkg_malloc(jwt_token->len + 1);
 	if (!jwt_token_buf) {
@@ -313,6 +447,10 @@ int jwt_script_authorize(struct sip_msg* _msg, str* jwt_token, str* key,
 		LM_DBG("Failed to decode jwt with script key \n");
 		goto err_out;
 	}
+
+	if (!jwt_alg_matches_key(jwt_dec, key->s, key->len) ||
+	!jwt_alg_matches_req(jwt_dec, has_req, req_alg))
+		goto err_out;
 	
 	if (jwt_token_buf)
 		pkg_free(jwt_token_buf);

@@ -106,8 +106,9 @@ int send_pr_buffer( struct retr_buf *rb, void *buf, int len, void* ctx);
 
 
 #define UNREF_UNSAFE(_T_cell) do { \
+	LM_DBG("UNREF_UNSAFE: [%p] ref_count before decrement: %u\n", \
+		_T_cell, (_T_cell)->ref_count); \
 	((_T_cell)->ref_count--);\
-	LM_DBG("UNREF_UNSAFE: [%p] after is %d\n",_T_cell, (_T_cell)->ref_count);\
 	}while(0)
 
 #define REF(_T_cell) do{ \

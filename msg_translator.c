@@ -1265,14 +1265,16 @@ static inline char *body_part_next_start(const struct body_part *part)
 
 /* Prepares a body to be re-assembled. This consists of the following ops:
  *   - run the functions to build the parts (if the case)
- *   - add SIP header lumps to change CT header 
+ *   - add SIP header lumps to change CT header (only if hdr_changes)
  *   - estimating the new len of the body (after applying all the changes)
  * IMPORTANT: keep this function in sync with the reassemble_body_parts()
  *    to be 100% that estimating and building the body leads to the same
  *    result (as len).
+ * A caller that only reads the re-assembled body (get_updated_body_part())
+ * passes hdr_changes 0, so the SIP message headers are left untouched.
  */
-unsigned int prep_reassemble_body_parts( struct sip_msg* msg,
-												const struct socket_info* send_sock)
+unsigned int prep_reassemble_body_parts_ex( struct sip_msg* msg,
+							const struct socket_info* send_sock, int hdr_changes)
 {
 	struct body_part *part;
 	struct lump* lump;
@@ -1294,7 +1296,7 @@ unsigned int prep_reassemble_body_parts( struct sip_msg* msg,
 		LM_DBG("no part to be added\n");
 
 		/* Remove Content-Type hdr if present */
-		if (msg->content_type && msg->content_type->name.s
+		if (hdr_changes && msg->content_type && msg->content_type->name.s
 		&& msg->content_type->name.len
 		&& del_lump(msg, msg->content_type->name.s- msg->buf,
 		msg->content_type->len, HDR_CONTENTTYPE_T)==0) {
@@ -1356,14 +1358,17 @@ unsigned int prep_reassemble_body_parts( struct sip_msg* msg,
 		if ( (part->flags & SIP_BODY_PART_FLAG_NEW)
 		|| msg->body->part_count>1 ) {
 			/* replace the Content-Type hdr */
-			if (msg->content_type)
+			if (!hdr_changes)
+				ct = NULL;
+			else if (msg->content_type)
 				ct = del_lump(msg, msg->content_type->name.s-msg->buf,
 					msg->content_type->len, HDR_CONTENTTYPE_T);
 			else
 				ct = anchor_lump(msg, msg->unparsed - msg->buf,
 					HDR_CONTENTTYPE_T);
 			if (ct==NULL) {
-				LM_ERR("failed to remove old CT / create anchor\n");
+				if (hdr_changes)
+					LM_ERR("failed to remove old CT / create anchor\n");
 			} else {
 				/* if a new part, we need to build the CT header; if a 
 				 * received part, simply copied from the part */
@@ -1491,14 +1496,17 @@ unsigned int prep_reassemble_body_parts( struct sip_msg* msg,
 		len += 2 /* "--" */ + sizeof(OSS_BOUNDARY)-1 + 2 /* "--" */ + CRLF_LEN;
 
 		/* replace the Content-Type hdr */
-		if (msg->content_type)
+		if (!hdr_changes)
+			ct = NULL;
+		else if (msg->content_type)
 			ct = del_lump(msg, msg->content_type->name.s-msg->buf,
 				msg->content_type->len, HDR_CONTENTTYPE_T);
 		else
 			ct = anchor_lump(msg, msg->unparsed - msg->buf,
 				HDR_CONTENTTYPE_T);
 		if (ct==NULL) {
-			LM_ERR("failed to remove old CT / create anchor\n");
+			if (hdr_changes)
+				LM_ERR("failed to remove old CT / create anchor\n");
 		} else {
 			/* "Content-Type: multipart/mixed;boundary=OSS_BOUNDARY CRLF" */
 			hdr = (char*)pkg_malloc( 39 + sizeof(OSS_BOUNDARY)-1 + CRLF_LEN );
@@ -1906,17 +1914,12 @@ static inline int calculate_body_diff(struct sip_msg *msg,
 													const struct socket_info *sock )
 {
 	str body, rcv_body = STR_NULL;
-	struct sdp_body_part_ops *ops;
 
 	if (have_sdp_ops(msg)) {
-		if (get_body(msg, &body) != 0 || body.len==0)
+		if (get_body(msg, &body) != 0)
 			return 0;
 
-		ops = msg->sdp_ops;
-		msg->sdp_ops = NULL;
-		get_body(msg, &rcv_body);
-		msg->sdp_ops = ops;
-
+		get_received_body(msg, &rcv_body);
 		return body.len - rcv_body.len;
 	}
 
@@ -1940,25 +1943,28 @@ static inline void apply_msg_changes(struct sip_msg *msg,
 							unsigned int max_offset)
 {
 	unsigned int size;
-	str body;
+	str body, rcv_body;
 
 	/* apply changes over the SIP headers */
 	process_lumps(msg, msg->add_rm, new_buf, new_offs, orig_offs, sock, -1);
 
 	/* real-time SDP changes */
 	if (have_sdp_ops(msg)) {
-		if (get_body(msg, &body) != 0 || body.len==0)
+		if (get_body(msg, &body) != 0)
 			return;
 
-		size = msg->body->body.s ?
-			((msg->body->body.s - msg->buf) - *orig_offs)  /* msg had body */
-			: (msg->len - *orig_offs);                     /* no body at all */
+		/* The body offset must come from the original message buffer. */
+		size = max_offset - *orig_offs;
+		if (get_received_body(msg, &rcv_body) == 0)
+			size -= rcv_body.len;
 		memcpy(new_buf+*new_offs, msg->buf+*orig_offs, size );
 		*new_offs += size;
 		*orig_offs += size;
 
-		memcpy(new_buf+*new_offs, body.s, body.len);
-		*new_offs += body.len;
+		if (body.len) {
+			memcpy(new_buf+*new_offs, body.s, body.len);
+			*new_offs += body.len;
+		}
 		return;
 	}
 
@@ -1974,7 +1980,7 @@ static inline void apply_msg_changes(struct sip_msg *msg,
 		/* copy whatever is left in the original buffer (up to the body) */
 		size = msg->body->body.s ?
 			((msg->body->body.s - msg->buf) - *orig_offs)  /* msg had body */
-			: (msg->len - *orig_offs);                     /* no body at all */
+			: (max_offset - *orig_offs);                   /* no body at all */
 		memcpy(new_buf+*new_offs, msg->buf+*orig_offs, size );
 		*new_offs += size;
 		*orig_offs += size;
@@ -2352,9 +2358,9 @@ char * build_req_buf_from_sip_req( struct sip_msg* msg,
 	}
 
 build_msg:
-	/* adjust len to the useful part of the message */
-	if (!have_sdp_ops(msg) && get_body(msg, &body) == 0 && body.len)
-		len -= (msg->buf + msg->len - body.s - body.len);
+	/* Honor the received body boundary even for Content-Length: 0. */
+	if (get_received_body(msg, &body) == 0 && body.s)
+		len = body.s - msg->buf + body.len;
 
 	/* compute new msg len and fix overlapping zones*/
 	new_len=len+body_delta+lumps_len(msg, msg->add_rm, send_sock,-1);
@@ -2458,9 +2464,9 @@ char * build_res_buf_from_sip_res( struct sip_msg* msg,
 		}
 	}
 
-	/* adjust len to the useful part of the message */
-	if (get_body(msg, &body) == 0 && body.len)
-		len -= (msg->buf + msg->len - body.s - body.len);
+	/* Honor the received body boundary even for Content-Length: 0. */
+	if (get_received_body(msg, &body) == 0 && body.s)
+		len = body.s - msg->buf + body.len;
 	new_len=len+body_delta+lumps_len(msg, msg->add_rm, sock, -1);
 
 	LM_DBG(" old size: %d, new size: %d\n", len, new_len);
