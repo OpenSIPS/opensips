@@ -1343,9 +1343,9 @@ Dumps the entire content of the USRLOC in memory cache
 Parameters:
 
 
-- *brief* - (optional, may not be present); if
-equals to string "brief", a brief dump will be
-done (only AOR and contacts, with no other details)
+- *brief* - (optional, may not be present); if higher than 0, a brief dump 
+will be done (only AOR and contacts, with no other details); if 0 (or missing),
+the full detailed listing of the registered contact is done.
 
 
 #### usrloc:flush
