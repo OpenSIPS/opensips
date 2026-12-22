@@ -49,6 +49,7 @@ void nats_ut_redact_url(void);
 void nats_ut_rl(void);
 void nats_ut_server_info_redact(void);
 void nats_ut_shared_params(void);
+void nats_ut_shm_align(void);
 void nats_ut_srv_order(void);
 void nats_ut_unsafe_log_clamp(void);
 void nats_ut_url_scheme(void);

@@ -54,6 +54,7 @@ void mod_tests(void)
 	nats_ut_rl();
 	nats_ut_server_info_redact();
 	nats_ut_shared_params();
+	nats_ut_shm_align();
 	nats_ut_srv_order();
 	nats_ut_unsafe_log_clamp();
 	nats_ut_url_scheme();

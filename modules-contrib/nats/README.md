@@ -369,6 +369,7 @@ connection itself uses the real URL. The credential parameters
 | `nats_rank.c` | `nats_pool_should_init()`: which process ranks connect |
 | `nats_redact.c/.h` | Credential redaction for logged URLs |
 | `nats_rl.h` | Once-per-interval log gate used by the outage logging policy |
+| `nats_shm_align.h` | Shared memory aligned to a cache line, for the per-process statistics tables |
 | `nats_url_scheme.h` | Classifies the configured server URLs: TLS (`tls://`, `tls+srv://`) and DNS SRV (`nats+srv://`, `tls+srv://`) |
 | `nats_str.h` | `str` → bounded NUL-terminated buffer for the libnats C-string edge (keys, subjects); rejects embedded NUL |
 | `nats_validate.c/.h` | Subject and KV-key validator used by every publish and KV path |
