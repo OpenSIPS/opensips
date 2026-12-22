@@ -1210,7 +1210,7 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 			(tcpconn->flags & F_CONN_ASYNC_WANT_READ)) {
 		if (reactor_del_reader(tcpconn->s, fd_i, 0)==-1)
 			return -1;
-		tcpconn->flags|=F_CONN_REMOVED_READ;
+		tcpconn->flags |= F_CONN_REMOVED_READ | F_CONN_DEFERRED_READ;
 		tcpconn_ref(tcpconn);
 		sh_log(tcpconn->hist, TCP_REF, "tcpconn async write/read, (%d)",
 			tcpconn->refcnt);
@@ -1284,9 +1284,12 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 			tcpconn->state = S_CONN_OK;
 			LM_DBG("Successfully completed previous async connect\n");
 
-			/* now that we completed the async connection, we also need to
-			 * listen for READ events, otherwise these will get lost */
-			if (tcpconn->flags & F_CONN_REMOVED_READ) {
+			/* The first TLS write polls the handshake socket itself. Watching
+			 * it here would dispatch a second writer on the peer's reply. */
+			if (tcpconn->type == PROTO_TLS || tcpconn->type == PROTO_BINS ||
+					tcpconn->type == PROTO_HEP_TLS)
+				tcpconn->flags |= F_CONN_DEFERRED_READ;
+			else if (tcpconn->flags & F_CONN_REMOVED_READ) {
 				reactor_add_reader( tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
 				tcpconn->flags&=~F_CONN_REMOVED_READ;
 			}
@@ -1330,7 +1333,8 @@ static inline void tcpconn_rearm_async_write(struct tcp_connection *tcpconn)
 {
 	if (tcpconn->async && tcpconn->async->pending &&
 			(tcpconn->flags & F_CONN_ASYNC_WANT_READ)) {
-		if (tcpconn->flags & F_CONN_REMOVED_READ) {
+		if ((tcpconn->flags & F_CONN_REMOVED_READ) &&
+				!(tcpconn->flags & F_CONN_DEFERRED_READ)) {
 			reactor_add_reader(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
 			tcpconn->flags&=~F_CONN_REMOVED_READ;
 		}
@@ -1424,6 +1428,7 @@ inline static int handle_tcp_worker(struct tcp_worker* tcp_c, int fd_i)
 			tcpconn->flags&=~F_CONN_REMOVED_READ;
 			break;
 		case CONN_RELEASE_WRITE:
+		case ASYNC_WRITE_TCPW:
 			if (tcpconn->state==S_CONN_BAD){
 				sh_log(tcpconn->hist, TCP_UNREF, "tcpworker release write bad, (%d)", tcpconn->refcnt);
 				tcpconn_destroy(tcpconn);
@@ -1431,17 +1436,14 @@ inline static int handle_tcp_worker(struct tcp_worker* tcp_c, int fd_i)
 			}
 			sh_log(tcpconn->hist, TCP_UNREF, "tcpworker release write, (%d)", tcpconn->refcnt);
 			tcpconn_put(tcpconn);
-			break;
-		case ASYNC_WRITE_TCPW:
-			if (tcpconn->state==S_CONN_BAD){
-				sh_log(tcpconn->hist, TCP_UNREF, "tcpworker async write bad, (%d)", tcpconn->refcnt);
-				tcpconn_destroy(tcpconn);
-				break;
+			/* Restore reads even if some application data is still queued.
+			 * REMOVED_READ alone may also mean a reader owns the socket. */
+			if (tcpconn->flags & F_CONN_DEFERRED_READ) {
+				reactor_add_reader(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
+				tcpconn->flags &= ~(F_CONN_DEFERRED_READ|F_CONN_REMOVED_READ);
 			}
-			sh_log(tcpconn->hist, TCP_UNREF, "tcpworker async write, (%d)", tcpconn->refcnt);
-			tcpconn_put(tcpconn);
-			/* must be after the de-ref*/
-			tcpconn_rearm_async_write(tcpconn);
+			if (cmd == ASYNC_WRITE_TCPW)
+				tcpconn_rearm_async_write(tcpconn);
 			break;
 		case CONN_ERROR_TCPW:
 			LM_ERR("TCP_DBG - main: received conn %p / %u as faulty "
