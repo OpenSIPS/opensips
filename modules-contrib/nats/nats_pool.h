@@ -306,6 +306,23 @@ int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns);
 int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps);
 #endif
 
+/* What nats_pool_bucket_flags() says of a KV bucket. */
+/* a message may carry a TTL of its own and replace the ones before it */
+#define NATS_KV_MSG_TTL  (1 << 0)
+/* one revision per key (history 1) */
+#define NATS_KV_ONE_REV  (1 << 1)
+
+/*
+ * What the bucket allows: NATS_KV_*.  Asked from the broker at the first
+ * call, or when refresh is set, and then answered from the cache of
+ * nats_pool_get_kv() until a reconnect.  0 when this process has not opened
+ * the bucket or the broker does not tell; that is kept, too, so that no
+ * caller waits for the answer twice.
+ */
+#ifndef NATS_POOL_NO_PROTOTYPES
+int nats_pool_bucket_flags(const char *bucket, int refresh);
+#endif
+
 /*
  * Returns non-zero once any module has registered the pool
  * (nats_pool_register).  Lets a module choose to contribute a default URL

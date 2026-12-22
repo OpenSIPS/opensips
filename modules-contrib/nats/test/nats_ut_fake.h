@@ -43,7 +43,11 @@ struct nats_ut_fake {
 	natsStatus kv_bind_status;     /* of js_KeyValue */
 	const char *kv_silent;         /* js_KeyValue: NATS_TIMEOUT for this
 	                                * bucket, whatever kv_bind_status is */
-	natsStatus kv_create_status;   /* of js_CreateKeyValue */
+	natsStatus kv_create_status;   /* of js_AddStream */
+	jsErrCode kv_create_jerr;
+	natsStatus info_status;          /* of js_GetStreamInfo, and its answer */
+	int si_msg_ttl, si_rollup, si_history, si_mirror;
+	int n_si_calls, n_si_live;     /* ... asked, not destroyed */
 	const char *err_stack;         /* of nats_GetLastErrorStack */
 	natsStatus connurl_status;     /* of natsConnection_GetConnectedUrl;
 	                                * on an error the buffer is left alone */
@@ -75,6 +79,9 @@ struct nats_ut_fake {
 	int n_open, n_close, n_connect, n_sleep;
 	long long slept_ms;
 	int n_conn_destroy, n_js_destroy, n_kv_destroy, n_drain, n_flush;
+	/* the stream created for a bucket */
+	char mk_name[160], mk_subject[160];
+	jsStreamConfig mk;
 	int n_kv_bind, n_kv_create;             /* handles handed out */
 	int n_kv_bind_calls, n_kv_create_calls; /* requests to the broker */
 	/* order of the teardown calls: each takes the next number, 0 = never */

@@ -222,6 +222,7 @@ void nats_pool_bind_tls(const char *modname)
 typedef struct {
 	char     bucket[128];
 	kvStore *kv;
+	int      flags;     /* NATS_KV_*; -1: not asked yet */
 } kv_cache_entry;
 
 static kv_cache_entry _kv_cache[NATS_POOL_MAX_KV_BUCKETS];
@@ -1810,13 +1811,94 @@ int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps)
 	return 0;
 }
 
+int nats_pool_bucket_flags(const char *bucket, int refresh)
+{
+	char stream[sizeof(_kv_cache[0].bucket) + 4];
+	kv_cache_entry *e = NULL;
+	jsStreamInfo *si = NULL;
+	jsErrCode jerr = 0;
+	natsStatus s;
+	int i;
+
+	for (i = 0; bucket && i < _kv_cache_cnt; i++)
+		if (strcmp(_kv_cache[i].bucket, bucket) == 0)
+			e = &_kv_cache[i];
+	if (!e || !_js)
+		return 0;
+	if (e->flags >= 0 && !refresh)
+		return e->flags;
+
+	e->flags = 0;
+	snprintf(stream, sizeof(stream), "KV_%s", e->bucket);
+	s = nats_dl.js_GetStreamInfo(&si, _js, stream, NULL, &jerr);
+	if (s != NATS_OK || !si || !si->Config) {
+		LM_WARN("NATS pool: cannot read the settings of KV bucket '%s' "
+			"(%s, jerr=%d)\n", bucket, NATS_ERR_TEXT(s), jerr);
+	} else {
+		/* a mirror is written to through its origin, whose settings
+		 * are not known here */
+		if (si->Config->AllowMsgTTL && si->Config->AllowRollup &&
+		    !si->Config->Mirror)
+			e->flags |= NATS_KV_MSG_TTL;
+		if (si->Config->MaxMsgsPerSubject == 1)
+			e->flags |= NATS_KV_ONE_REV;
+	}
+	if (si)
+		nats_dl.jsStreamInfo_Destroy(si);
+	return e->flags;
+}
+
+/* Create the bucket and bind it.  The stream is the one that
+ * js_CreateKeyValue() makes, and it allows a TTL per message: libnats only
+ * sets that together with server-side delete markers (LimitMarkerTTL), and
+ * a delete marker that expires would then be followed by one more marker,
+ * a second delete event for every watcher.  nats-server before 2.11
+ * ignores the setting. */
+static natsStatus pool_kv_create(kvStore **kv, const char *bucket,
+	int replicas, int history, int64_t ttl_secs)
+{
+	char stream[sizeof(_kv_cache[0].bucket) + 4];
+	char subject[sizeof(_kv_cache[0].bucket) + 8];
+	const char *subjects[1] = { subject };
+	jsStreamConfig cfg;
+	jsErrCode jerr = 0;
+	natsStatus s;
+
+	if (history > 64) {     /* the limit of a KV bucket in every client */
+		LM_ERR("NATS pool: KV bucket '%s': history %d is over 64\n",
+			bucket, history);
+		return NATS_INVALID_ARG;
+	}
+	snprintf(stream, sizeof(stream), "KV_%s", bucket);
+	snprintf(subject, sizeof(subject), "$KV.%s.>", bucket);
+
+	nats_dl.jsStreamConfig_Init(&cfg);
+	cfg.Name = stream;
+	cfg.Subjects = subjects;
+	cfg.SubjectsLen = 1;
+	cfg.MaxMsgsPerSubject = history;
+	cfg.MaxAge = ttl_secs > 0 ? ttl_secs * 1000000000LL : 0;
+	cfg.Storage = js_FileStorage;
+	cfg.Replicas = replicas;
+	cfg.Discard = js_DiscardNew;
+	cfg.AllowRollup = true;
+	cfg.DenyDelete = true;
+	cfg.AllowDirect = true;
+	cfg.AllowMsgTTL = true;
+
+	s = nats_dl.js_AddStream(NULL, _js, &cfg, NULL, &jerr);
+	/* another process may have created it meanwhile, differently */
+	if (s != NATS_OK && jerr != JSStreamNameExistErr)
+		return s;
+	return nats_dl.js_KeyValue(kv, _js, bucket);
+}
+
 kvStore *nats_pool_get_kv(const char *bucket, int replicas,
                           int history, int64_t ttl_secs)
 {
 	int i, epoch;
 	natsStatus s;
 	kvStore *kv = NULL;
-	kvConfig kvCfg;
 
 	if (!bucket || !*bucket) {
 		LM_ERR("NATS pool: empty KV bucket name\n");
@@ -1905,19 +1987,20 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 			nats_pool_kv_retry_ms);
 		return NULL;
 	}
+	if (s == NATS_INVALID_ARG) {
+		/* the name is not one of a bucket, or the stream is not one */
+		LM_ERR("NATS pool: '%s' is not a KV bucket: %s\n", bucket,
+			NATS_ERR_TEXT(s));
+		return NULL;
+	}
 	if (s != NATS_OK) {
 		/* Bucket does not exist on server — create it */
 		LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
 			bucket);
 
-		memset(&kvCfg, 0, sizeof(kvCfg));
-		kvCfg.Bucket = bucket;
-		kvCfg.Replicas = replicas > 0 ? replicas : 1;
-		kvCfg.History = history > 0 ? history : 1;
-		if (ttl_secs > 0)
-			kvCfg.TTL = ttl_secs * 1000000000LL; /* seconds to nanos */
-
-		s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
+		replicas = replicas > 0 ? replicas : 1;
+		history = history > 0 ? history : 1;
+		s = pool_kv_create(&kv, bucket, replicas, history, ttl_secs);
 		if (s != NATS_OK) {
 			if (s == NATS_TIMEOUT)
 				pool_kv_pause(bucket);
@@ -1927,7 +2010,7 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 		}
 		LM_INFO("NATS pool: KV bucket '%s' created "
 			"(replicas=%d, history=%d, ttl=%llds)\n",
-			bucket, kvCfg.Replicas, kvCfg.History,
+			bucket, replicas, history,
 			(long long)ttl_secs);
 	} else {
 		LM_DBG("NATS pool: bound to existing KV bucket '%s'\n", bucket);
@@ -1937,6 +2020,7 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 	snprintf(_kv_cache[_kv_cache_cnt].bucket,
 		sizeof(_kv_cache[_kv_cache_cnt].bucket), "%s", bucket);
 	_kv_cache[_kv_cache_cnt].kv = kv;
+	_kv_cache[_kv_cache_cnt].flags = -1;
 	_kv_cache_cnt++;
 
 	return kv;

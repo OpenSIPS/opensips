@@ -215,15 +215,58 @@ static natsStatus f_KeyValue(kvStore **kv, jsCtx *js, const char *bucket)
 	*kv = (kvStore *)&kv_handles[nf.n_kv_bind++ % (int)sizeof(kv_handles)];
 	return NATS_OK;
 }
-static natsStatus f_CreateKeyValue(kvStore **kv, jsCtx *js, kvConfig *cfg)
+static natsStatus f_StreamCfgInit(jsStreamConfig *c)
 {
-	(void)js; (void)cfg;
-	nf.n_kv_create_calls++;
-	if (nf.kv_create_status != NATS_OK)
-		return nf.kv_create_status;
-	*kv = (kvStore *)&kv_handles[nf.n_kv_create++ % (int)sizeof(kv_handles)];
+	memset(c, 0, sizeof *c);
+	c->MaxConsumers = c->MaxMsgs = c->MaxBytes = c->MaxMsgSize = -1;
+	c->Replicas = 1;
 	return NATS_OK;
 }
+/* a stream created for a bucket: the bucket can be bound from then on */
+static natsStatus f_AddStream(jsStreamInfo **si, jsCtx *js,
+	jsStreamConfig *cfg, jsOptions *o, jsErrCode *je)
+{
+	(void)js; (void)o;
+	nf.n_kv_create_calls++;
+	if (si)
+		*si = NULL;
+	if (je)
+		*je = nf.kv_create_jerr;
+	nf.mk = *cfg;
+	snprintf(nf.mk_name, sizeof nf.mk_name, "%s", cfg->Name);
+	snprintf(nf.mk_subject, sizeof nf.mk_subject, "%s",
+		cfg->SubjectsLen == 1 ? cfg->Subjects[0] : "?");
+	if (nf.kv_create_status == NATS_OK) {
+		nf.n_kv_create++;
+		nf.kv_bind_status = NATS_OK;
+	} else if (nf.kv_create_jerr == JSStreamNameExistErr) {
+		nf.kv_bind_status = NATS_OK;    /* another process was faster */
+	}
+	return nf.kv_create_status;
+}
+static natsStatus f_GetStreamInfo(jsStreamInfo **out, jsCtx *js,
+	const char *stream, jsOptions *o, jsErrCode *je)
+{
+	static jsStreamInfo si;
+	static jsStreamConfig cfg;
+	static jsStreamSource mirror;
+
+	(void)js; (void)o; (void)je; (void)stream;
+	nf.n_si_calls++;
+	if (nf.info_status != NATS_OK)
+		return nf.info_status;
+	memset(&si, 0, sizeof si);
+	memset(&cfg, 0, sizeof cfg);
+	cfg.AllowMsgTTL = nf.si_msg_ttl;
+	cfg.AllowRollup = nf.si_rollup;
+	cfg.MaxMsgsPerSubject = nf.si_history;
+	cfg.Mirror = nf.si_mirror ? &mirror : NULL;
+	si.Config = &cfg;
+	nf.n_si_live++;
+	*out = &si;
+	return NATS_OK;
+}
+static void f_SIDestroy(jsStreamInfo *si) { (void)si; nf.n_si_live--; }
 static void f_kvDestroy(kvStore *kv)
 { (void)kv; nf.n_kv_destroy++; nf.seq_kv_destroy = ++nf.seq; }
 
@@ -270,7 +313,10 @@ static void fill_table(void)
 	nats_dl.natsMsg_Destroy = f_MsgDestroy;
 	nats_dl.js_PublishMsgAsync = f_PubMsgAsync;
 	nats_dl.js_KeyValue = f_KeyValue;
-	nats_dl.js_CreateKeyValue = f_CreateKeyValue;
+	nats_dl.jsStreamConfig_Init = f_StreamCfgInit;
+	nats_dl.js_AddStream = f_AddStream;
+	nats_dl.js_GetStreamInfo = f_GetStreamInfo;
+	nats_dl.jsStreamInfo_Destroy = f_SIDestroy;
 	nats_dl.kvStore_Destroy = f_kvDestroy;
 }
 
@@ -283,6 +329,8 @@ static void reset_recorders(void)
 	nf.resend_status = NATS_OK;
 	nf.kv_bind_status = NATS_OK;
 	nf.kv_create_status = NATS_OK;
+	nf.info_status = NATS_OK;
+	nf.si_msg_ttl = nf.si_rollup = nf.si_history = 1;
 	nf.connurl_status = NATS_OK;
 	nf.last_no_randomize = -1;
 	nf.last_reconnect_buf = -1;

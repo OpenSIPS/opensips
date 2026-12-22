@@ -492,6 +492,10 @@ These apply to all the NATS modules. Each module's README lists its own.
   without asking the broker for it); at most 4096 pending
   asynchronous JetStream publishes per process (a publish then waits up
   to 50 ms and fails).
+- **A KV bucket that does not exist is created** the way `nats kv add`
+  does it, with *allow_msg_ttl* turned on: the server can then expire a
+  single message (nats-server 2.11 or later; an older one ignores the
+  setting). An existing bucket is used as it is, never changed.
 - **Dead-broker detection takes about 20 seconds.** Operations issued in
   that window wait for their own timeouts.
 - **The attendant and TCP main processes have no NATS connection.**

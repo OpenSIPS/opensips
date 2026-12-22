@@ -74,6 +74,101 @@ static int s_missing_bucket_created(void)
 		&& nf.n_kv_create == 1;
 }
 
+/* what js_CreateKeyValue() of libnats makes of a bucket, and per-message
+ * TTL allowed: a delete marker can only expire in a bucket created so */
+static int s_created_as_a_bucket(void)
+{
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	return open_js() && nats_pool_get_kv("users", 3, 5, 60) != NULL
+		&& strcmp(nf.mk_name, "KV_users") == 0
+		&& strcmp(nf.mk_subject, "$KV.users.>") == 0
+		&& nf.mk.MaxMsgsPerSubject == 5 && nf.mk.Replicas == 3
+		&& nf.mk.MaxAge == 60 * 1000000000LL
+		&& nf.mk.MaxBytes == -1 && nf.mk.MaxMsgSize == -1
+		&& nf.mk.MaxMsgs == -1 && nf.mk.MaxConsumers == -1
+		&& nf.mk.Storage == js_FileStorage
+		&& nf.mk.Discard == js_DiscardNew
+		&& nf.mk.AllowRollup && nf.mk.DenyDelete && nf.mk.AllowDirect;
+}
+static int s_created_with_msg_ttl(void)
+{
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	/* no markers of the server's own: an expired delete marker would be
+	 * followed by one, a second delete event */
+	return open_js() && nats_pool_get_kv("users", 1, 1, 0) != NULL
+		&& nf.mk.AllowMsgTTL && nf.mk.SubjectDeleteMarkerTTL == 0;
+}
+
+/* two processes find the bucket missing; the other one creates it, with
+ * other settings (another version, another configuration) */
+static int s_created_by_another(void)
+{
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	nf.kv_create_status = NATS_ERR;
+	nf.kv_create_jerr = JSStreamNameExistErr;
+	return open_js() && nats_pool_get_kv("users", 1, 1, 0) != NULL
+		&& nf.n_kv_create_calls == 1;
+}
+
+/* a name libnats refuses must not become a stream */
+static int s_refused_name_not_created(void)
+{
+	nf.kv_bind_status = NATS_INVALID_ARG;
+	return open_js() && nats_pool_get_kv("a.b", 1, 1, 0) == NULL
+		&& nf.n_kv_create_calls == 0;
+}
+static int s_history_over_64_refused(void)
+{
+	nf.kv_bind_status = NATS_NOT_FOUND;
+	return open_js() && nats_pool_get_kv("users", 1, 65, 0) == NULL
+		&& nf.n_kv_create_calls == 0;
+}
+
+static int s_flags(void)
+{
+	const int all = NATS_KV_MSG_TTL | NATS_KV_ONE_REV;
+
+	/* a bucket this process has not opened: not asked for */
+	if (!open_js() || nats_pool_bucket_flags("bucket_1", 0) != 0
+	    || nats_pool_bucket_flags(NULL, 0) != 0 || nf.n_si_calls != 0)
+		return 0;
+	if (!bucket(1) || nats_pool_bucket_flags("bucket_1", 0) != all
+	    || nats_pool_bucket_flags("bucket_1", 0) != all || nf.n_si_calls != 1)
+		return 0;
+	nf.si_history = 5;
+	if (nats_pool_bucket_flags("bucket_1", 1) != NATS_KV_MSG_TTL
+	    || nf.n_si_calls != 2)
+		return 0;
+	nf.si_history = 1;
+	nf.si_msg_ttl = 0;       /* nats-server < 2.11, or an old bucket */
+	if (nats_pool_bucket_flags("bucket_1", 1) != NATS_KV_ONE_REV)
+		return 0;
+	nf.si_msg_ttl = 1;
+	nf.si_rollup = 0;
+	if (nats_pool_bucket_flags("bucket_1", 1) != NATS_KV_ONE_REV)
+		return 0;
+	nf.si_rollup = 1;
+	nf.si_mirror = 1;        /* written to through its origin */
+	return nats_pool_bucket_flags("bucket_1", 1) == NATS_KV_ONE_REV
+		&& nf.n_si_live == 0;
+}
+
+static int s_flags_no_answer(void)
+{
+	/* a delete must not wait for this again and again */
+	nf.info_status = NATS_TIMEOUT;
+	if (!open_js() || !bucket(1) || nats_pool_bucket_flags("bucket_1", 0) != 0
+	    || nats_pool_bucket_flags("bucket_1", 0) != 0 || nf.n_si_calls != 1)
+		return 0;
+	/* until a reconnect */
+	nf.info_status = NATS_OK;
+	nf.reconnected_cb(nats_pool_get(), NULL);
+	return nats_pool_bucket_flags("bucket_1", 0) == 0 && nf.n_si_calls == 1
+		&& bucket(1) != NULL
+		&& nats_pool_bucket_flags("bucket_1", 0) != 0
+		&& nf.n_si_calls == 2;
+}
+
 static int s_cache_full_refused_not_leaked(void)
 {
 	int i;
@@ -327,6 +422,20 @@ void nats_ut_pool_kv_cache(void)
 		s_bound_once);
 	nats_ut_run("a bucket that does not exist is created, then cached",
 		s_missing_bucket_created);
+	nats_ut_run("a created bucket has the settings libnats gives one",
+		s_created_as_a_bucket);
+	nats_ut_run("a created bucket lets a delete marker expire",
+		s_created_with_msg_ttl);
+	nats_ut_run("a bucket another process has just created is bound",
+		s_created_by_another);
+	nats_ut_run("a name libnats refuses does not become a stream",
+		s_refused_name_not_created);
+	nats_ut_run("history over 64: refused, as by libnats",
+		s_history_over_64_refused);
+	nats_ut_run("bucket flags: asked once, again on request",
+		s_flags);
+	nats_ut_run("bucket flags: no answer means none, until a reconnect",
+		s_flags_no_answer);
 	nats_ut_run("17th bucket: refused without a broker call",
 		s_cache_full_refused_not_leaked);
 	nats_ut_run("no answer to the bind: the bucket is not created",
