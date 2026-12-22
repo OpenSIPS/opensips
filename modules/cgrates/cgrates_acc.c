@@ -598,8 +598,9 @@ static json_object *cgr_get_stop_acc_msg(struct sip_msg *msg,
 		goto error;
 	}
 
-	/* SetupTime */
-	if (ctx->answer_time != si->start_time) {
+	/* SetupTime - always send it when known, even if it equals AnswerTime
+	 * (calls answered within the same second they were set up) */
+	if (si->start_time) {
 		tmp.s = int2str(si->start_time, &tmp.len);
 		if (cgr_obj_push_str(cmsg->params, "SetupTime", &tmp) < 0) {
 			LM_ERR("cannot push SetupTime info!\n");
@@ -672,7 +673,11 @@ static json_object *cgr_get_cdr_acc_msg(struct sip_msg *msg,
 		}
 	}
 
-	if (si->start_time && si->start_time != ctx->answer_time) {
+	/* SetupTime - always send it when known, even if it equals AnswerTime;
+	 * if the CDR reaches CGRateS after its session was dropped from the
+	 * *closed_sessions cache (i.e. the BYE transaction timed out), this
+	 * event is all CGRateS has, so omitting it results in a zero setup_time */
+	if (si->start_time) {
 		tmp.s = int2str(si->start_time, &tmp.len);
 		if (cgr_obj_push_str(cmsg->params, "SetupTime", &tmp) < 0) {
 			LM_ERR("cannot add SetupTime node\n");
