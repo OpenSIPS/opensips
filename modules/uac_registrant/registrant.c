@@ -124,6 +124,7 @@ unsigned int failure_retry_interval = 0;
 unsigned int reregister_exp_percentage=100;
 
 reg_table_t reg_htable = NULL;
+rw_lock_t *reg_reload_lock;
 unsigned int reg_hsize = 1;
 
 static str db_url = {NULL, 0};
@@ -286,6 +287,13 @@ static int mod_init(void)
 		return -1;
 	}
 
+	reg_reload_lock = lock_init_rw();
+	if (!reg_reload_lock) {
+		LM_ERR("failed to initialize reload lock\n");
+		destroy_reg_htable();
+		return -1;
+	}
+
 	uac_reg_srg = sr_register_group(CHAR_INT("uac_registrant"),
 		0 /*not public*/);
 	if (uac_reg_srg==NULL) {
@@ -349,6 +357,7 @@ static int mod_init(void)
 static void mod_destroy(void)
 {
 	destroy_reg_htable();
+	lock_destroy_rw(reg_reload_lock);
 
 	LM_DBG("done\n");
 	return;
@@ -803,10 +812,10 @@ void reg_tm_cback(struct cell *t, int type, struct tmcb_params *ps)
 	tm_cback_data.cb_param = cb_param;
 	tm_cback_data.now = now;
 
-	lock_get(&reg_htable[cb_param->hash_index].lock);
+	reg_lock_bucket(cb_param->hash_index);
 	ret = slinkedl_traverse(reg_htable[cb_param->hash_index].p_list,
 						&run_reg_tm_cback, (void*)&tm_cback_data, NULL);
-	lock_release(&reg_htable[cb_param->hash_index].lock);
+	reg_unlock_bucket(cb_param->hash_index);
 
 	if (ret==0) {
 		LM_ERR("record [%p] not found on hash index [%d]\n",
@@ -1059,11 +1068,11 @@ void timer_check(unsigned int ticks, void* hash_counter)
 	t_check_data.hash_counter = i;
 
 	LM_DBG("checking ... [%d] on htable[%d]\n", (unsigned int)now, i);
-	lock_get(&reg_htable[i].lock);
+	reg_lock_bucket(i);
 	ret = slinkedl_traverse(reg_htable[i].p_list, &run_timer_check,
 							(void*)&t_check_data, NULL);
 	if (ret<0) LM_CRIT("Unexpected return code %d\n", ret);
-	lock_release(&reg_htable[i].lock);
+	reg_unlock_bucket(i);
 
 	if (str_now.s) {pkg_free(str_now.s);}
 
@@ -1113,6 +1122,7 @@ void handle_shtag_change(str *tag_name, int state, int c_id, void *param)
 	LM_DBG("checking for shtag [%.*s] in cluster [%d]\n",
 		shtag_data.tag->len, shtag_data.tag->s, shtag_data.c_id);
 
+	lock_start_read(reg_reload_lock);
 	for( i=0 ; i<reg_hsize ; i++) {
 
 		lock_get(&reg_htable[i].lock);
@@ -1122,6 +1132,7 @@ void handle_shtag_change(str *tag_name, int state, int c_id, void *param)
 		lock_release(&reg_htable[i].lock);
 
 	}
+	lock_stop_read(reg_reload_lock);
 }
 
 
@@ -1257,6 +1268,7 @@ static mi_response_t *mi_reg_list(const mi_params_t *params,
 	if (!records_arr)
 		goto error;
 
+	lock_start_read(reg_reload_lock);
 	for(i=0; i<reg_hsize; i++) {
 		lock_get(&reg_htable[i].lock);
 		ret = slinkedl_traverse(reg_htable[i].p_list,
@@ -1264,9 +1276,11 @@ static mi_response_t *mi_reg_list(const mi_params_t *params,
 		lock_release(&reg_htable[i].lock);
 		if (ret<0) {
 			LM_ERR("Unable to create reply\n");
+			lock_stop_read(reg_reload_lock);
 			goto error;
 		}
 	}
+	lock_stop_read(reg_reload_lock);
 
 	return resp;
 
@@ -1337,10 +1351,10 @@ static mi_response_t *mi_reg_list_record(const mi_params_t *params,
 
 	hash_code = core_hash(&coords.aor, NULL, reg_hsize);
 
-	lock_get(&reg_htable[hash_code].lock);
+	reg_lock_bucket(hash_code);
 	rc = slinkedl_traverse(reg_htable[hash_code].p_list,
 					&run_mi_reg_list_record, &coords, NULL);
-	lock_release(&reg_htable[hash_code].lock);
+	reg_unlock_bucket(hash_code);
 
 	if (rc < 0)
 		goto error;
@@ -1387,50 +1401,43 @@ static mi_response_t *mi_reg_reload(const mi_params_t *params,
 								struct mi_handler *async_hdl)
 {
 	int i;
-	int err = 0;
+	int old_write_flag;
+	mi_response_t *resp = NULL;
+	slinkedl_list_t *old_list;
 
-	for(i=0; i<reg_hsize; i++) {
-		lock_get(&reg_htable[i].lock);
-		if (reg_htable[i].s_list!=NULL) {
-			LM_ERR("Found non NULL s_list\n");
-			slinkedl_list_destroy(reg_htable[i].s_list);
-			reg_htable[i].s_list = NULL;
-		}
+	/* Only the full reload holding switchable read access uses s_list. */
+	lock_start_sw_read(reg_reload_lock);
+	for (i = 0; i < reg_hsize; i++) {
 		reg_htable[i].s_list = slinkedl_init(&reg_alloc, &reg_free);
-		if (reg_htable[i].s_list == NULL) {
+		if (!reg_htable[i].s_list) {
 			LM_ERR("oom while allocating list\n");
-			err = 1;
+			goto cleanup;
 		}
-		lock_release(&reg_htable[i].lock);
-		if (err) goto error;
 	}
-	/* Load registrants into the secondary list */
-	if(load_reg_info_from_db(REG_DB_RELOAD, NULL) !=0){
+	if (load_reg_info_from_db(REG_DB_RELOAD, NULL) != 0) {
 		LM_ERR("unable to reload the registrant data\n");
-		goto error;
+		goto cleanup;
 	}
-	/* Swap the lists: secondary will become primary */
-	for(i=0; i<reg_hsize; i++) {
-		lock_get(&reg_htable[i].lock);
 
+	lock_switch_write(reg_reload_lock, old_write_flag);
+	for (i = 0; i < reg_hsize; i++) {
 		slinkedl_traverse(reg_htable[i].s_list, &run_find_same_rec, &i, NULL);
-
-		slinkedl_list_destroy(reg_htable[i].p_list);
+		old_list = reg_htable[i].p_list;
 		reg_htable[i].p_list = reg_htable[i].s_list;
-		reg_htable[i].s_list = NULL;
-		lock_release(&reg_htable[i].lock);
+		reg_htable[i].s_list = old_list;
 	}
+	lock_switch_read(reg_reload_lock, old_write_flag);
 
-	return init_mi_result_ok();
+	resp = init_mi_result_ok();
 
-error:
-	for(i=0; i<reg_hsize; i++) {
-		lock_get(&reg_htable[i].lock);
-		if (reg_htable[i].s_list) slinkedl_list_destroy(reg_htable[i].s_list);
+cleanup:
+	/* s_list holds the old lists on success, or the staging lists on error. */
+	for (i = 0; i < reg_hsize; i++) {
+		slinkedl_list_destroy(reg_htable[i].s_list);
 		reg_htable[i].s_list = NULL;
-		lock_release(&reg_htable[i].lock);
 	}
-	return NULL;
+	lock_stop_sw_read(reg_reload_lock);
+	return resp;
 }
 
 static mi_response_t *mi_reg_reload_record(const mi_params_t *params,
@@ -1531,10 +1538,10 @@ static mi_response_t *mi_reg_enable(const mi_params_t *params,
 	hash_code = core_hash(&coords.aor, NULL, reg_hsize);
 	coords.extra = (void*)(unsigned long)hash_code;
 
-	lock_get(&reg_htable[hash_code].lock);
+	reg_lock_bucket(hash_code);
 	rc = slinkedl_traverse(reg_htable[hash_code].p_list,
 					&run_mi_reg_enable, &coords, NULL);
-	lock_release(&reg_htable[hash_code].lock);
+	reg_unlock_bucket(hash_code);
 
 	if (rc < 0)
 		return NULL;
@@ -1558,10 +1565,10 @@ static mi_response_t *mi_reg_disable(const mi_params_t *params,
 	hash_code = core_hash(&coords.aor, NULL, reg_hsize);
 	coords.extra = (void*)(unsigned long)hash_code;
 
-	lock_get(&reg_htable[hash_code].lock);
+	reg_lock_bucket(hash_code);
 	rc = slinkedl_traverse(reg_htable[hash_code].p_list,
 					&run_mi_reg_disable, &coords, NULL);
-	lock_release(&reg_htable[hash_code].lock);
+	reg_unlock_bucket(hash_code);
 
 	if (rc < 0)
 		return NULL;
@@ -1602,10 +1609,10 @@ static mi_response_t *mi_reg_force_register(const mi_params_t *params,
 	hash_code = core_hash(&coords.aor, NULL, reg_hsize);
 	coords.extra = (void*)(unsigned long)hash_code;
 
-	lock_get(&reg_htable[hash_code].lock);
+	reg_lock_bucket(hash_code);
 	rc = slinkedl_traverse(reg_htable[hash_code].p_list,
 					&run_mi_reg_force_register, &coords, NULL);
-	lock_release(&reg_htable[hash_code].lock);
+	reg_unlock_bucket(hash_code);
 
 	if (rc < 0)
 		return NULL;
@@ -1862,9 +1869,9 @@ static mi_response_t *mi_reg_upsert(const mi_params_t *params,
 	coords.contact = contact;
 	coords.registrar = registrar;
 
-	lock_get(&reg_htable[uac_param.hash_code].lock);
+	reg_lock_bucket(uac_param.hash_code);
 	ret = add_record(&uac_param, &now, mode, &coords);
-	lock_release(&reg_htable[uac_param.hash_code].lock);
+	reg_unlock_bucket(uac_param.hash_code);
 	if(ret<0) {
 		if (now.s) pkg_free(now.s);
 		return init_mi_error(503, MI_SSTR("Failed Upsert"));
@@ -1888,7 +1895,7 @@ static mi_response_t *mi_reg_delete(const mi_params_t *params,
 	hash_code = core_hash(&coords.aor, NULL, reg_hsize);
 	coords.extra = (void*)(unsigned long)hash_code;
 
-	lock_get(&reg_htable[hash_code].lock);
+	reg_lock_bucket(hash_code);
 	rc = slinkedl_traverse(reg_htable[hash_code].p_list,
 		&run_mi_reg_disable, &coords, NULL);
 
@@ -1897,7 +1904,7 @@ static mi_response_t *mi_reg_delete(const mi_params_t *params,
 		rc = slinkedl_delete(reg_htable[hash_code].p_list,
 			&run_mi_reg_matching, &coords);
 	}
-	lock_release(&reg_htable[hash_code].lock);
+	reg_unlock_bucket(hash_code);
 
 	if (rc < 0)
 		return NULL;
