@@ -3592,6 +3592,72 @@ static char _rtp_proxy_buf[IP_ADDR_MAX_STR_SIZE + 1/* : */ + 5/* port */];
 		RTPPROXY_APPEND(&__s); \
 	} while (0)
 
+/*
+ * A media stream answered (or re-offered) with port 0 was rejected or
+ * disabled (RFC 3264, section 6), but the offer already opened an RTPProxy
+ * session for it (<tag>;<medianum>) that will never receive RTP. When that
+ * session expires, the timeout notification identifies the whole dialog and
+ * the call is terminated, although the accepted streams are fine. A typical
+ * case is the "best-effort SRTP" offer (RTP/SAVP + RTP/AVP) where the answer
+ * keeps one line and sets the other to port 0.
+ * Remove only the session of that stream ("D <callid> <ftag>;N <ttag>;N").
+ * A "not found" reply is expected (e.g. a retransmitted 200 OK, or a
+ * re-offer that keeps at port 0 a stream already removed) and is not an error.
+ */
+static void rtpp_del_rejected_stream(struct sip_msg *msg, struct rtpp_args *args,
+		pv_spec_t *var, str *medianum)
+{
+	struct rtpproxy_vcmd vdel;
+	struct rtpp_node *node;
+	char *cp;
+	int err, locked = 0;
+
+	RTPP_VCMD_INIT(vdel, 4 + 7, {"D", 1}, {" ", 1}, {NULL, 0}, {" ", 1},
+	    /*.vu[0]*//*.vu[1]*//*.vu[2] callid*//*.vu[3]*/
+	    {NULL, 0}, {";", 1}, {NULL, 0}, {" ", 1},
+	    /*.vu[4] from_tag*//*.vu[5]*//*.vu[6] medianum*//*.vu[7]*/
+	    {NULL, 0}, {";", 1}, {NULL, 0});
+	    /*.vu[8] to_tag*//*.vu[9]*//*.vu[10] medianum*/
+
+	STR2IOVEC(args->callid, vdel.vu[2]);
+	STR2IOVEC(args->from_tag, vdel.vu[4]);
+	STR2IOVEC(*medianum, vdel.vu[6]);
+	STR2IOVEC(args->to_tag, vdel.vu[8]);
+	STR2IOVEC(*medianum, vdel.vu[10]);
+
+	node = args->node;
+	if (!node) {
+		if (nh_lock) {
+			lock_start_read(nh_lock);
+			locked = 1;
+		}
+		node = select_rtpp_node(msg, args->callid, args->set, var, 0);
+	}
+	if (!node) {
+		LM_ERR("no available proxies to remove the session of rejected "
+			"stream %.*s\n", medianum->len, medianum->s);
+		goto end;
+	}
+
+	cp = send_rtpp_command(node, &vdel,
+		(args->to_tag.len > 0) ? vdel.useritems : vdel.useritems - 4);
+	err = rtpp_get_error(cp);
+	if (err < 0)
+		LM_WARN("no reply from %s removing the session of rejected stream "
+			"%.*s, callid %.*s\n", node->rn_address, medianum->len, medianum->s,
+			args->callid.len, args->callid.s);
+	else if (err > 0)
+		LM_DBG("no session for rejected stream %.*s, callid %.*s (E%d)\n",
+			medianum->len, medianum->s, args->callid.len, args->callid.s, err);
+	else
+		LM_INFO("removed the session of rejected stream %.*s (port 0), "
+			"callid %.*s\n", medianum->len, medianum->s,
+			args->callid.len, args->callid.s);
+end:
+	if (locked)
+		lock_stop_read(nh_lock);
+}
+
 static int rtpproxy_offer_answer(struct sip_msg *msg, struct rtpp_args *args,
 		pv_spec_t *var, pv_spec_t *ipvar, str *body, str *bind_local)
 {
@@ -4036,8 +4102,24 @@ static int rtpproxy_offer_answer(struct sip_msg *msg, struct rtpp_args *args,
 			/* If the callee wants to neither send nor receive a stream offered by
 			the caller, the callee sets the port number of that stream to zero in
 			its media description - don't engage rtpproxy for such streams */
-			if (oldport.s[0] == '0' && oldport.len == 1)
+			if (oldport.s[0] == '0' && oldport.len == 1) {
+				/* In an answer, or in a re-offer (to-tag present), a
+				 * port 0 stream may still have the session opened by the
+				 * previous offer: remove it, so that its timeout does not
+				 * terminate the call. An initial offer never has one.
+				 * Provisional replies (1xx) are skipped: with parallel
+				 * forking, a 183 from a losing branch must not remove a
+				 * stream that the branch answering 200 may still accept. */
+				if (args->to_tag.len > 0 && flookup == 0 &&
+						!(msg && msg->first_line.type == SIP_REPLY &&
+						msg->first_line.u.reply.statuscode < 200)) {
+					snprintf(medianum_buf, sizeof medianum_buf, "%d", medianum);
+					medianum_str.s = medianum_buf;
+					medianum_str.len = strlen(medianum_buf);
+					rtpp_del_rejected_stream(msg, args, var, &medianum_str);
+				}
 				continue;
+			}
 
 			if (asymmetric != 0 || real != 0 || !msg) {
 				newip = oldip;
