@@ -366,9 +366,11 @@ connection itself uses the real URL. The credential parameters
 | `nats_dl.c/.h` + `nats_dl_table.def` | The `dlopen()` shim. Every libnats function the tree uses is resolved into the `nats_dl` table (one `NATS_DL_FN` line per symbol in the `.def`), so the modules have no link-time libnats dependency. Also checks the libnats version at load. |
 | `nats_ca_dir.c/.h` | Loads a *tls_mgm* `ca_directory` as one PEM bundle |
 | `nats_epoch.h` | The reconnect-epoch idiom (snapshot / current / adopt / lost) for cached pool handles |
+| `nats_err.h` | `NATS_ERR_TEXT()`: the log text of a failed libnats call, with the broker's own message |
 | `nats_rank.c` | `nats_pool_should_init()`: which process ranks connect |
 | `nats_redact.c/.h` | Credential redaction for logged URLs |
 | `nats_rl.h` | Once-per-interval log gate used by the outage logging policy |
+| `nats_server_info.h` | What the MI commands may show of the connected server's URL |
 | `nats_shm_align.h` | Shared memory aligned to a cache line, for the per-process statistics tables |
 | `nats_url_scheme.h` | Classifies the configured server URLs: TLS (`tls://`, `tls+srv://`) and DNS SRV (`nats+srv://`, `tls+srv://`) |
 | `nats_str.h` | `str` → bounded NUL-terminated buffer for the libnats C-string edge (keys, subjects); rejects embedded NUL |
