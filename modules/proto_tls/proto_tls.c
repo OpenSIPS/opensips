@@ -117,6 +117,10 @@ static int tls_send_tout = 100;
 
 static int  mod_init(void);
 static int proto_tls_init(struct proto_info *pi);
+static int proto_tls_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p);
+static int proto_tls_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p);
 static int proto_tls_init_listener(struct socket_info *si);
 static int proto_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
@@ -461,6 +465,8 @@ static int proto_tls_init(struct proto_info *pi)
 	pi->net.flags			= PROTO_NET_USE_TCP | PROTO_NET_SUPPORTS_PROXY;
 	pi->net.stream.read		= tls_read_req;
 	pi->net.stream.write		= tls_async_write;
+	pi->net.stream.conn.tko_export	= proto_tls_tko_export;
+	pi->net.stream.conn.tko_import	= proto_tls_tko_import;
 	pi->net.stream.conn.init	= proto_tls_conn_init;
 	pi->net.stream.conn.clean	= proto_tls_conn_clean;
 	pi->net.stream.conn.dump	= tls_shared_info_dump;
@@ -726,6 +732,28 @@ con_release:
 	sh_log(c->hist, TCP_SEND2MAIN, "send 1, (%d)", c->refcnt);
 	tcp_conn_release(c, (rlen < 0)?0:1);
 	return rlen;
+}
+
+static int proto_tls_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p)
+{
+	int ret;
+
+	if (c->pp_out.flags || (c->rcv.bind_address->flags & SI_PROXY))
+		return -1;
+
+	ret = tls_mgm_api.tls_tko_export(c, what, p);
+	if (ret == 1 && (what & TCP_TKO_RX))
+		tcp_tko_partial(c, &p->plain);
+	return ret;
+}
+
+static int proto_tls_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p)
+{
+	if (tls_mgm_api.tls_tko_import(c, p) < 0)
+		return -1;
+	return tcp_tko_set_partial(c, &p->plain);
 }
 
 static int tls_read_req(struct tcp_connection* con, int* bytes_read)

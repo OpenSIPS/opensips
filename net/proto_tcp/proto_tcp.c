@@ -64,6 +64,10 @@ inline static int _tcp_write_on_socket(struct tcp_connection *c, int fd,
 #include "tcp_common.h"
 
 static int tcp_read_req(struct tcp_connection* con, int* bytes_read);
+static int tcp_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p);
+static int tcp_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p);
 static void tcp_report(int type, unsigned long long conn_id, int conn_flags,
 		void *extra);
 static mi_response_t *w_tcp_trace_mi(const mi_params_t *params,
@@ -187,6 +191,8 @@ static int proto_tcp_init(struct proto_info *pi)
 	pi->net.flags			= PROTO_NET_USE_TCP | PROTO_NET_SUPPORTS_PROXY;
 	pi->net.stream.read		= tcp_read_req;
 	pi->net.stream.write		= tcp_async_write;
+	pi->net.stream.conn.tko_export	= tcp_tko_export;
+	pi->net.stream.conn.tko_import	= tcp_tko_import;
 	pi->net.report			= tcp_report;
 
 	if (tcp_async && !tcp_has_async_write()) {
@@ -253,6 +259,24 @@ static int proto_tcp_init_listener(struct socket_info *si)
 	/* we do not do anything particular to TCP plain here, so
 	 * transparently use the generic listener init from net TCP layer */
 	return tcp_init_listener(si);
+}
+
+
+static int tcp_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p)
+{
+	if (c->pp_out.flags || (c->rcv.bind_address->flags & SI_PROXY))
+		return -1;
+	if (what & TCP_TKO_RX)
+		tcp_tko_partial(c, &p->raw);
+	return 1;
+}
+
+static int tcp_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p)
+{
+	/* the incomplete data is waiting in the socket */
+	return 0;
 }
 
 

@@ -24,6 +24,7 @@
 #define TLS_LIB_API_H
 
 #include "../../net/tcp_conn_defs.h"
+#include "../../net/tcp_takeover.h"
 #include "../../trace_api.h"
 #include "tls_helper.h"
 
@@ -44,6 +45,11 @@ typedef int (*tls_lib_fix_read_conn_f)(struct tcp_connection *c, int fd,
 	int async_timeout, trace_dest t_dst, int lock);
 typedef int (*tls_lib_read_f)(struct tcp_connection * c,struct tcp_req *r);
 typedef int (*tls_lib_conn_extra_match_f)(struct tcp_connection *c, void *id);
+/* connection takeover; NULL if not supported by the library */
+typedef int (*tls_lib_tko_export_f)(struct tcp_connection *c, int what,
+	struct tcp_tko_proto *p);
+typedef int (*tls_lib_tko_import_f)(struct tcp_connection *c,
+	const struct tcp_tko_proto *p);
 
 typedef int (*init_tls_dom_f)(struct tls_domain *tls_dom, int init_flags);
 typedef void (*destroy_tls_dom_f)(struct tls_domain *tls_dom);
@@ -83,6 +89,8 @@ typedef int (*get_tls_var_validity_f)(int ind, void *ssl, str *res);
 	tls_lib_fix_read_conn_f tls_fix_read_conn; \
 	tls_lib_read_f tls_read; \
 	tls_lib_conn_extra_match_f tls_conn_extra_match; \
+	tls_lib_tko_export_f tls_tko_export; \
+	tls_lib_tko_import_f tls_tko_import; \
 	init_tls_dom_f init_tls_dom; \
 	destroy_tls_dom_f destroy_tls_dom; \
 	load_priv_key_f load_priv_key; \

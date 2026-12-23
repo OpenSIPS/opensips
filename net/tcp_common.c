@@ -494,6 +494,7 @@ int tcp_async_add_chunk(struct tcp_connection *con, char *buf,
 		memset(&c->fail_cb, 0, sizeof c->fail_cb);
 	c->len = len;
 	c->ticks = get_ticks();
+	c->ctl = 0;
 	c->buf = (char *)(c+1);
 	memcpy(c->buf,buf,len);
 
@@ -550,6 +551,9 @@ struct tcp_async_chunk *tcp_async_get_chunk(struct tcp_connection *con)
 {
 	if (con->async->pending == 0)
 		return NULL;
+	/* the rest of the chunks were not replicated yet */
+	if (con->tko_chunks == 1)
+		return NULL;
 	return con->async->chunks[0];
 }
 
@@ -572,6 +576,8 @@ void tcp_async_update_write(struct tcp_connection *con, int len)
 		}
 	}
 	con->async->pending -= i;
+	if (con->tko_chunks)
+		con->tko_chunks = con->tko_chunks > i ? con->tko_chunks - i : 1;
 	for (c = 0; c < i; c++) {
 		if (con->async->chunks[c]->fail_cb.free)
 			con->async->chunks[c]->fail_cb.free(

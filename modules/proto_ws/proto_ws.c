@@ -51,6 +51,9 @@
 /* parameters*/
 int ws_max_msg_chunks = TCP_CHILD_MAX_MSG_CHUNK;
 
+/* how many writes may be pending on a connection, 0 for the default */
+static int ws_async_max_postponed_chunks;
+
 static int ws_require_origin = 1;
 /* comma-separated list of accepted Origin values; empty = any */
 static str ws_allowed_origins = {NULL, 0};
@@ -121,6 +124,8 @@ static const param_export_t params[] = {
 	/* XXX: should we drop the ws prefix? */
 	{ "ws_port",           INT_PARAM, &ws_port           },
 	{ "ws_max_msg_chunks", INT_PARAM, &ws_max_msg_chunks },
+	{ "ws_async_max_postponed_chunks", INT_PARAM,
+		&ws_async_max_postponed_chunks },
 	{ "ws_send_timeout",   INT_PARAM, &ws_send_timeout   },
 	{ "ws_resource",       STR_PARAM, &ws_resource.s     },
 	{ "require_origin",    INT_PARAM, &ws_require_origin },
@@ -175,6 +180,21 @@ struct module_exports exports = {
 
 
 
+static int proto_ws_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p)
+{
+	return ws_tko_export(c, &p->raw, what);
+}
+
+static int proto_ws_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p)
+{
+	str none = {NULL, 0};
+
+	/* the incomplete data is waiting in the socket */
+	return ws_tko_import(c, &none);
+}
+
 static int proto_ws_init(struct proto_info *pi)
 {
 	pi->id					= PROTO_WS;
@@ -189,10 +209,14 @@ static int proto_ws_init(struct proto_info *pi)
 	pi->net.flags			= PROTO_NET_USE_TCP | PROTO_NET_SUPPORTS_PROXY;
 	pi->net.stream.read		= ws_read_req;
 	pi->net.stream.write		= ws_async_write;
+	if (ws_async_max_postponed_chunks > 0)
+		pi->net.stream.async_chunks = ws_async_max_postponed_chunks;
 
 	pi->net.stream.conn.init	= ws_conn_init;
 	pi->net.stream.conn.connect	= ws_conn_connect;
 	pi->net.stream.conn.clean	= ws_conn_clean;
+	pi->net.stream.conn.tko_export	= proto_ws_tko_export;
+	pi->net.stream.conn.tko_import	= proto_ws_tko_import;
 	pi->net.report			= ws_report;
 
 	return 0;
@@ -444,11 +468,14 @@ static int ws_async_write(struct tcp_connection* con, int fd)
 	int n;
 	struct tcp_async_chunk *chunk;
 
+	if (ws_drop_early_chunks(con))
+		return 0;
+
 	while ((chunk = tcp_async_get_chunk(con)) != NULL) {
 		LM_DBG("Trying to send %d bytes from chunk %p in conn %p - %d %d \n",
 				chunk->len, chunk, con, chunk->ticks, get_ticks());
 
-		n = ws_req_write(con, fd, chunk->buf, chunk->len);
+		n = ws_chunk_write(con, fd, chunk);
 		if (n < 0)
 			return -1;
 

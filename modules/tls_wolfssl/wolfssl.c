@@ -193,6 +193,11 @@ static int _wolfssl_is_peer_verified(void *ssl)
 	int verify_mode;
 	int peer_ok;
 
+	if (((struct _WOLFSSL *)ssl)->tko_verified) {
+		LM_DBG("peer was verified before taking over the connection\n");
+		return 0;
+	}
+
 	ssl_verify = wolfSSL_get_verify_result(_WOLFSSL_READ_SSL(ssl));
 	if ( ssl_verify != X509_V_OK ) {
 		LM_INFO("verification of presented certificate failed... return -1\n");
@@ -246,6 +251,8 @@ static int load_tls_wolfssl(struct wolfssl_binds *binds)
 	binds->tls_fix_read_conn = _wolfssl_tls_fix_read_conn;
 	binds->tls_read = _wolfssl_tls_read;
 	binds->tls_conn_extra_match = _wolfssl_tls_conn_extra_match;
+	binds->tls_tko_export = _wolfssl_tko_export;
+	binds->tls_tko_import = _wolfssl_tko_import;
 
 	binds->init_tls_dom = _wolfssl_init_tls_dom;
 	binds->destroy_tls_dom = _wolfssl_destroy_tls_dom;

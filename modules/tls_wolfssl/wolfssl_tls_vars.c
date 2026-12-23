@@ -386,8 +386,9 @@ int _wolfssl_tls_var_check_cert(int ind, void *ssl, str *str_res, int *int_res)
 		return -1;
 	}
 
-	if ((cert = wolfSSL_get_peer_certificate(_WOLFSSL_READ_SSL(ssl))) &&
-		wolfSSL_get_verify_result(_WOLFSSL_READ_SSL(ssl)) == err) {
+	if ((ind == VAR_CERT_VERIFIED && ((struct _WOLFSSL *)ssl)->tko_verified) ||
+		((cert = wolfSSL_get_peer_certificate(_WOLFSSL_READ_SSL(ssl))) &&
+		wolfSSL_get_verify_result(_WOLFSSL_READ_SSL(ssl)) == err)) {
 		str_res->s = succ.s;
 		str_res->len = succ.len;
 		*int_res   = 1;

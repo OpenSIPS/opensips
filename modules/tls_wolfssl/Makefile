@@ -16,6 +16,7 @@ WOLFSSL_FEATURES = \
 	   --enable-certgen \
 	   --enable-atomicuser \
 	   --enable-writedup \
+	   --enable-sessionexport \
 	   --enable-tlsv10 \
 	   --enable-tls13 \
 	   --enable-sni \
