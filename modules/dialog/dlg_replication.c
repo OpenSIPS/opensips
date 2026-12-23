@@ -250,6 +250,7 @@ int dlg_replicated_create(bin_packet_t *packet, struct dlg_cell *cell,
 	}
 	if_update_stat(dlg_enable_stats, processed_dlgs, 1);
 
+	dlg->received_replica = 1;
 	dlg->h_id = h_id;
 	dlg->start_ts = start_ts;
 	dlg->state = state;
