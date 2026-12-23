@@ -22,7 +22,8 @@
  * it is closed when the last one unregisters -- not earlier, whichever
  * module goes first, and always.  On the way down the KV handles go first,
  * then the JetStream context -- after a bounded wait for the acks of the
- * messages published just before -- then the drained connection.
+ * messages published just before, and a flush of the connection -- then
+ * the connection.
  *
  * The real pool (nats_pool.c) against the fake libnats of nats_ut_fake.c,
  * which numbers the teardown calls in the order they arrive.
@@ -115,11 +116,14 @@ static int s_teardown_order(void)
 	if (!open_all())
 		return 0;
 	nats_pool_destroy();
+	/* not natsConnection_DrainTimeout(): it only starts a drain thread,
+	 * and the destroy that follows drops what is still buffered */
 	return nf.seq_kv_destroy == 1
 		&& nf.seq_async_complete == 2
-		&& nf.seq_js_destroy == 3
-		&& nf.seq_drain == 4
-		&& nf.seq_conn_destroy == 5;
+		&& nf.seq_flush == 3
+		&& nf.seq_js_destroy == 4
+		&& nf.seq_conn_destroy == 5
+		&& nf.n_drain == 0;
 }
 
 static int s_teardown_waits_drain_timeout(void)
@@ -128,7 +132,9 @@ static int s_teardown_waits_drain_timeout(void)
 	    || !open_all())
 		return 0;
 	nats_pool_destroy();
-	return nf.async_complete_wait == 1234 && nf.drain_wait == 1234;
+	/* one budget for both */
+	return nf.async_complete_wait == 1234
+		&& nf.flush_wait > 0 && nf.flush_wait <= 1234;
 }
 
 static int s_teardown_zero_timeout_bounded(void)
@@ -138,7 +144,18 @@ static int s_teardown_zero_timeout_bounded(void)
 	    || !open_all())
 		return 0;
 	nats_pool_destroy();
-	return nf.async_complete_wait == 5000 && nf.drain_wait == 5000;
+	return nf.async_complete_wait == 5000
+		&& nf.flush_wait > 0 && nf.flush_wait <= 5000;
+}
+
+static int s_teardown_disconnected_no_wait(void)
+{
+	if (!open_all())
+		return 0;
+	nf.disconnected_cb(nats_pool_get(), NULL);
+	nats_pool_destroy();
+	return nf.seq_async_complete == 0 && nf.n_flush == 0
+		&& nf.n_js_destroy == 1 && nf.n_conn_destroy == 1;
 }
 
 static int s_no_jetstream_no_ack_wait(void)
@@ -147,7 +164,7 @@ static int s_no_jetstream_no_ack_wait(void)
 		return 0;
 	nats_pool_destroy();
 	return nf.seq_async_complete == 0 && nf.n_js_destroy == 0
-		&& nf.n_drain == 1 && nf.n_conn_destroy == 1;
+		&& nf.n_flush == 1 && nf.n_conn_destroy == 1;
 }
 
 void nats_ut_pool_refcount(void)
@@ -161,10 +178,12 @@ void nats_ut_pool_refcount(void)
 		s_unregister_without_register);
 	nats_ut_run("a refused registration is not counted",
 		s_failed_register_holds_nothing);
-	nats_ut_run("teardown: KV handles, ack wait, JetStream, drain, connection",
+	nats_ut_run("teardown: KV handles, ack wait, flush, JetStream, connection",
 		s_teardown_order);
-	nats_ut_run("teardown waits drain_timeout_ms for acks and for the drain",
+	nats_ut_run("teardown waits drain_timeout_ms for acks and the flush",
 		s_teardown_waits_drain_timeout);
 	nats_ut_run("drain_timeout_ms=0: bounded to 5 s", s_teardown_zero_timeout_bounded);
+	nats_ut_run("disconnected: nothing to wait for",
+		s_teardown_disconnected_no_wait);
 	nats_ut_run("no JetStream context: no ack wait", s_no_jetstream_no_ack_wait);
 }

@@ -82,6 +82,8 @@ struct nats_binds {
 	void (*redact_key)(const char *key, char *out, size_t out_sz);
 	int (*validate_publish_subject)(const char *s, int len);
 	int (*validate)(const char *s, int len, nats_validate_mode_t mode);
+
+	int (*pool_bucket_flags)(const char *bucket, int refresh);
 };
 
 typedef int (*load_nats_f)(struct nats_binds *binds);

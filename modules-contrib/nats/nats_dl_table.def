@@ -115,6 +115,10 @@ NATS_DL_FN(natsConnection_QueueSubscribe)
 NATS_DL_FN(natsConnection_RequestMsg)
 NATS_DL_FN(natsConnection_RequestString)
 NATS_DL_FN(natsConnection_Subscribe)
+/* several requests answered on one inbox (cachedb_nats map API) */
+NATS_DL_FN(natsConnection_SubscribeSync)
+NATS_DL_FN(natsInbox_Create)
+NATS_DL_FN(natsInbox_Destroy)
 
 /* Message */
 NATS_DL_FN(natsMsg_Ack)
@@ -168,4 +172,12 @@ NATS_DL_FN(natsStatus_GetText)
 NATS_DL_FN(natsSubscription_Destroy)
 NATS_DL_FN(natsSubscription_Fetch)
 NATS_DL_FN(natsSubscription_IsValid)
+NATS_DL_FN(natsSubscription_NextMsg)
 NATS_DL_FN(natsSubscription_Unsubscribe)
+
+/* Added later: at the end, so that the entries above keep their place */
+NATS_DL_FN(natsOptions_SetWriteDeadline)
+NATS_DL_FN(natsOptions_SetIgnoreAuthErrorAbort)
+NATS_DL_FN(natsOptions_SetReconnectOnProtocolError)
+NATS_DL_FN(natsOptions_SetFailRequestsOnDisconnect)
+NATS_DL_FN(natsConnection_FlushTimeout)

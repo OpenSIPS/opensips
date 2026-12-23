@@ -103,13 +103,20 @@ void nats_ut_redact_url(void)
 	nats_redact_url("not-a-url", buf, sizeof(buf));
 	ASSERT_EQ(buf, "not-a-url", "garbage left alone");
 
-	/* CASE 11: URL with path-like segment — '@' must be in authority,
-	 *           NOT in path/query.  We anchor on scheme://, so @ in
-	 *           the authority (before next '/') is what we redact. */
+	/* CASE 11: '@' and '/' in the password.  libnats takes all that comes
+	 *           before the LAST '@' of a URL as credentials (url.c,
+	 *           natsUrl_Create), a '/' in it or not, so all of it is
+	 *           masked -- also when the '@' was meant to be in a path. */
+	nats_redact_url("nats://u:p@ss/w0rd@h:4222", buf, sizeof(buf));
+	ASSERT_EQ(buf, "nats://[redacted]@h:4222",
+		"password with '@' and '/': no part of it is left");
+	nats_redact_url("nats://h1:4222,u:p@ss/w0rd@h2:4222", buf, sizeof(buf));
+	ASSERT_EQ(buf, "nats://h1:4222,[redacted]@h2:4222",
+		"...in a list, without a scheme");
 	nats_redact_url("nats://u:p@h:4222/topic@home",
 		buf, sizeof(buf));
-	ASSERT_EQ(buf, "nats://[redacted]@h:4222/topic@home",
-		"only authority @ is redacted");
+	ASSERT_EQ(buf, "nats://[redacted]@home",
+		"an '@' in the path: masked up to there, as libnats reads it");
 
 	/* CASE 11b: base64 NATS token containing '/' and '=' — the in-token
 	 *            '/' must NOT be mistaken for the path separator, which

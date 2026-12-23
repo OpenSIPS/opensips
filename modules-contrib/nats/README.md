@@ -284,14 +284,18 @@ example through the exec module) keeps its connection.
 #### Handle lifetime and the reconnect epoch
 
 
-`nats_pool_get_kv()` returns KV handles owned by the pool. A reconnect
-marks them stale, and they are destroyed and re-created, so a
-`kvStore *` kept across a reconnect is a use-after-free. Code that caches
-one tags it with a `nats_epoch_t` (`nats_epoch.h`) and checks it before
-use: snapshot, compare with `nats_epoch_current`, re-acquire, and call
-`nats_epoch_adopt` only on success. The disconnect callback sets the
-stale flag; the reconnect callback (also run on the first connect after
-a degraded start) sets it and bumps the epoch.
+`nats_pool_get_kv()` returns KV handles owned by the pool. The reconnect
+callback (also run on the first connect after a degraded start) bumps the
+reconnect epoch, and the next `nats_pool_get_kv()` call destroys the
+handles of the older epoch and binds new ones, so a `kvStore *` kept
+across a reconnect is a use-after-free. Code that caches one tags it with
+a `nats_epoch_t` (`nats_epoch.h`) and checks it before use: snapshot the
+epoch **before** the acquire, compare with `nats_epoch_current`,
+re-acquire, and call `nats_epoch_adopt` only on success. The epoch is the
+only signal: a handle whose tag is current is valid, also after a
+disconnect. While the connection is down `nats_pool_get_kv()` returns
+NULL at once, without a request to the broker.
+`test/test_pool_kv_cache.c` covers these rules.
 
 
 ### Behaviour during broker outages
@@ -300,9 +304,12 @@ a degraded start) sets it and bumps the epoch.
 | Situation | What happens |
 | --------- | ------------ |
 | Broker down at startup | OpenSIPS starts; each process connects in the background (`NATS pool: not connected at startup ...`). Operations fail fast until then. *cachedb_nats* starts degraded too, unless [require_usrloc_safe_bucket](../cachedb_nats/README.md#require_usrloc_safe_bucket-integer) is set to 1. |
-| Connection lost mid-operation | The operation ends at its own timeout; the next one fails fast. A dead broker is detected in about 20 s (10 s pings, 2 outstanding). |
+| Connection lost mid-operation | A request waiting for its reply (a KV operation, a synchronous `nats_request()`, which then returns `-4`) fails as soon as the connection is found lost, or at its own timeout if that comes first; the next operation fails fast. As with a timeout, a write may or may not have been applied. A broker that closes the connection is noticed at once, a dead one in about 20 s (10 s pings, 2 outstanding). |
 | JetStream publish (*event_nats*) without an ack | The ack wait ([js_ack_timeout_ms](../event_nats/README.md#js_ack_timeout_ms-integer)) expires and the pool's ack handler resends the message with its `Nats-Msg-Id`, at most [js_publish_retries](../event_nats/README.md#js_publish_retries-integer) times (`nats_js_retry.h`); the server drops a resend whose first copy was stored. `test/test_pool_js_ack.c` covers it. |
 | Broker down when an operation starts | Operations return an error immediately instead of blocking a SIP worker (table below). |
+| Broker refuses the credentials after a reconnect, or ends the session with an error (user revoked, accounts not loaded yet) | The connection counts as down and every process keeps trying to reconnect, `reconnect_wait` plus a random jitter apart, until the broker accepts it again. No restart needed. A changed `creds_file` or `nkey_seed_file` is read again at each attempt; the other credential parameters are fixed at startup. |
+| Broker stops reading (stopped process, black hole) while messages are published | Publishes go on into the socket buffer. Once it is full, the publish that finds it full blocks for at most 2 seconds plus one second per MB of [reconnect_buf_size](#reconnect_buf_size-integer) (about 10 seconds by default), fails, and the connection is given up and re-established (the ping detection above may be faster). |
+| Connected, but JetStream does not answer for a KV bucket (for example its stream has no leader) | If this process has not opened the bucket yet, the request for it waits [kv_op_timeout_ms](../cachedb_nats/README.md#kv_op_timeout_ms-integer), logs `KV bucket '<name>' bind failed`, and is not repeated for 2 seconds: calls that need this bucket fail at once meanwhile. Other buckets, open or not, are not affected, and a reconnect ends the pause. |
 | Broker comes back | KV handles are refreshed, consumer subscriptions are rebuilt (durables resume where they stopped), the KV watcher resumes after the last change it delivered (so changes made during the outage still raise E_NATS_KV_CHANGE), and the async RPC inbox is re-created. No restart needed. |
 | Stream, consumer or bucket deleted on the server | Ephemeral consumers are re-created automatically. A durable consumer on a deleted stream stays failed until an operator unbinds it and binds it again after re-creating the stream. |
 
@@ -337,7 +344,9 @@ an error. `modules-contrib/cachedb_nats/test/test_disconnected_ops.c` covers thi
 Credentials in server URLs (`nats://user:pass@host`,
 `nats://token@host`) are never logged: every log line that prints a URL
 passes it through `nats_redact_url()` (`nats_redact.c`), which replaces
-the whole user-info part with `[redacted]`, per URL in a seed list. The
+the whole user-info part with `[redacted]`, per URL in a seed list: all
+that comes before the last `@`, which is what libnats takes as
+credentials, so a password may contain `@` and `/`. The
 connection itself uses the real URL. The credential parameters
 ([user](#user-string) and the others) keep secrets out of the URLs.
 
@@ -357,9 +366,12 @@ connection itself uses the real URL. The credential parameters
 | `nats_dl.c/.h` + `nats_dl_table.def` | The `dlopen()` shim. Every libnats function the tree uses is resolved into the `nats_dl` table (one `NATS_DL_FN` line per symbol in the `.def`), so the modules have no link-time libnats dependency. Also checks the libnats version at load. |
 | `nats_ca_dir.c/.h` | Loads a *tls_mgm* `ca_directory` as one PEM bundle |
 | `nats_epoch.h` | The reconnect-epoch idiom (snapshot / current / adopt / lost) for cached pool handles |
+| `nats_err.h` | `NATS_ERR_TEXT()`: the log text of a failed libnats call, with the broker's own message |
 | `nats_rank.c` | `nats_pool_should_init()`: which process ranks connect |
 | `nats_redact.c/.h` | Credential redaction for logged URLs |
 | `nats_rl.h` | Once-per-interval log gate used by the outage logging policy |
+| `nats_server_info.h` | What the MI commands may show of the connected server's URL |
+| `nats_shm_align.h` | Shared memory aligned to a cache line, for the per-process statistics tables |
 | `nats_url_scheme.h` | Classifies the configured server URLs: TLS (`tls://`, `tls+srv://`) and DNS SRV (`nats+srv://`, `tls+srv://`) |
 | `nats_str.h` | `str` → bounded NUL-terminated buffer for the libnats C-string edge (keys, subjects); rejects embedded NUL |
 | `nats_validate.c/.h` | Subject and KV-key validator used by every publish and KV path |
@@ -478,9 +490,14 @@ These apply to all the NATS modules. Each module's README lists its own.
   libnats is not found. The helper script builds libnats only on x86_64
   and aarch64 and skips cross-compiles.
 - **Pool limits:** at most 16 server URLs; at most 16 KV buckets open per
-  process, with names up to 127 characters; at most 4096 pending
+  process, with names up to 127 characters (another bucket is refused
+  without asking the broker for it); at most 4096 pending
   asynchronous JetStream publishes per process (a publish then waits up
   to 50 ms and fails).
+- **A KV bucket that does not exist is created** the way `nats kv add`
+  does it, with *allow_msg_ttl* turned on: the server can then expire a
+  single message (nats-server 2.11 or later; an older one ignores the
+  setting). An existing bucket is used as it is, never changed.
 - **Dead-broker detection takes about 20 seconds.** Operations issued in
   that window wait for their own timeouts.
 - **The attendant and TCP main processes have no NATS connection.**
@@ -563,6 +580,17 @@ sent once the connection is back.  Each OpenSIPS process has its own
 connection, so each has its own buffer.
 
 
+libnats sends the whole buffer in one go after the reconnect, and drops
+what is not out by the write deadline of the connection.  The deadline
+is therefore 2 seconds plus one second per MB (1000000 bytes) of this
+parameter: about 10 seconds by default.  A full buffer needs a link of
+8 Mbit/s per connection to arrive complete, whatever its size; on a
+slower one the rest of it is lost.  The other side of the tradeoff: it is
+also how long a SIP worker may block in a publish when a broker stops
+reading without closing the connection, so a larger buffer means a longer
+block.
+
+
 *event_nats*, *cachedb_nats* and *nats_consumer* accept the same
 parameter and pass it here: the first value set replaces the default,
 and of several, the largest wins.  A value below `1` refuses startup.
@@ -581,11 +609,22 @@ modparam("nats", "reconnect_buf_size", 33554432)
 #### drain_timeout_ms (integer)
 
 
-Shutdown drain timeout, in milliseconds.  When OpenSIPS shuts down,
-every NATS connection is drained so in-flight publish acks land on the
-broker before the process exits; this parameter caps how long that
-drain may block per connection.  Cross-DC deployments with high broker
-round-trip latency may need a larger budget.
+Shutdown drain timeout, in milliseconds.  When a process that has a NATS
+connection exits, at shutdown or because auto-scaling retires a worker,
+it waits until the broker has acknowledged its JetStream publishes and
+has read everything else it sent; this parameter caps how long that may
+take.  With no publish outstanding it is one round trip.  Cross-DC
+deployments with high broker round-trip latency may need a larger budget.
+
+
+A process that is disconnected does not wait: what is in its reconnect
+buffer is lost.  Nor does one that is ended by a SIGTERM instead of the
+request OpenSIPS sends its processes at shutdown: the processes without
+an IPC pipe (the *cachedb_nats* watcher and reaper, the *event_nats*
+subscriber), and all of them if the service manager signals the whole
+group (use `KillMode=mixed` in a systemd unit).  At shutdown OpenSIPS
+kills the processes still running after 5 seconds, whatever this value
+is.
 
 
 *event_nats* and *cachedb_nats* accept the same parameter and pass it

@@ -39,11 +39,15 @@
  * conservative in the benign direction: a reconnect that lands mid-
  * refresh leaves the tag stale, so the next call refreshes again.
  *
- *   acquire:   nats_epoch_save(&h->epoch);          (with the handle)
+ *   acquire:   nats_epoch_save(&h->epoch);          (BEFORE the handle)
  *   fast path: if (nats_epoch_current(&h->epoch) && h->kv) use it;
  *   refresh:   int snap = nats_epoch_snapshot();
  *              h->kv = nats_pool_get_kv(...);
  *              if (h->kv) nats_epoch_adopt(&h->epoch, snap);
+ *
+ * A KV handle of the pool stays valid while its tag is current: the pool
+ * destroys the old handles only once the epoch has moved.
+ *
  *   liveness:  nats_epoch_lost(&h->epoch)  ==  reconnected OR
  *              currently disconnected (the "did we lose the broker
  *              since this started" test for in-flight work).
@@ -92,7 +96,7 @@ typedef struct nats_epoch {
 } nats_epoch_t;
 
 /**
- * Tag: the handle being tagged was just acquired from the live pool.
+ * Tag for a handle about to be acquired from the live pool.
  *
  * @param e Epoch tag to stamp; caller-owned, living wherever the caller
  *          embedded it (pkg struct, SHM struct, static).  Plain int

@@ -41,6 +41,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../../../sr_module.h"
 #include "../nats_pool.h"
 
 #include "nats_ut.h"
@@ -108,6 +109,23 @@ static int s_broker_appears(void)
 	nf.retry_cb(nats_pool_get(), NULL);
 	return nats_pool_is_connected()
 		&& nats_pool_get_reconnect_epoch() == epoch + 1;
+}
+
+/* The callbacks run on a libnats thread: one may run before the pool gets
+ * to look at what natsConnection_Connect() returned. */
+static int s_lost_right_after_connect(void)
+{
+	nf.connect_cb = -1;
+	return reg() == 0 && nats_pool_get() != NULL
+		&& !nats_pool_is_connected();
+}
+
+static int s_connects_right_after_degraded(void)
+{
+	nf.connect_status = NATS_NOT_YET_CONNECTED;
+	nf.connect_cb = 1;
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nats_pool_is_connected();
 }
 
 static int s_connected_at_once(void)
@@ -183,6 +201,33 @@ static int s_ping_settings(void)
 		&& nf.last_ping_interval == 1500 && nf.last_max_pings_out == 3;
 }
 
+static int s_write_deadline(void)
+{
+	/* a broker that stops reading: without a deadline a publish blocks
+	 * for as long as TCP keeps the connection, with the libnats lock
+	 * held, so that the PINGs cannot find out either.  2 s, and the time
+	 * the 8 MB reconnect buffer takes at 1 MB/s: libnats sends it within
+	 * one deadline after a reconnect and drops the rest */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_write_deadline == 2000 + 8388;
+}
+
+static int deadline_for_buffer(int bytes)
+{
+	return nats_pool_reconnect_buf_size_setter(INT_PARAM,
+			(void *)(long)bytes) == 0
+		&& reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_reconnect_buf == bytes
+		&& nf.last_write_deadline == 2000 + bytes / 1000;
+}
+
+static int s_write_deadline_larger_buffer(void)
+{ return deadline_for_buffer(33554432); }
+static int s_write_deadline_smaller_buffer(void)
+{ return deadline_for_buffer(4096); }
+static int s_write_deadline_largest_buffer(void)
+{ return deadline_for_buffer(2147483647); }
+
 static int s_reconnect_jitter(void)
 {
 	/* up to one reconnect_wait of jitter, with and without TLS */
@@ -198,6 +243,24 @@ static int s_reconnect_unlimited(void)
 	 * server for good after its own limit */
 	return reg() == 0 && nats_pool_get() != NULL
 		&& nf.last_max_reconnect == -1;
+}
+
+static int s_refusal_does_not_close(void)
+{
+	/* libnats closes a connection for good on the second refusal of its
+	 * credentials in a row, and on any other -ERR; the pool opens one
+	 * connection per process and never replaces it */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_ignore_auth_abort == 1
+		&& nf.last_reconnect_on_proto_err == 1;
+}
+
+static int s_requests_end_with_connection(void)
+{
+	/* the reply to a request that was sent on a lost connection cannot
+	 * arrive: do not hold the SIP worker for the rest of the timeout */
+	return reg() == 0 && nats_pool_get() != NULL
+		&& nf.last_fail_requests == 1;
 }
 
 static int s_disconnect_reconnect(void)
@@ -256,6 +319,10 @@ void nats_ut_pool_connect(void)
 		"pool connected and bumps the epoch", s_broker_appears);
 	nats_ut_run("broker up: connected by the first attempt",
 		s_connected_at_once);
+	nats_ut_run("connection lost before the connect call returns: not connected",
+		s_lost_right_after_connect);
+	nats_ut_run("degraded start, up before the connect call returns: connected",
+		s_connects_right_after_degraded);
 
 	/* failures of the first connect */
 	nats_ut_run("TLS error: not retried", s_tls_error_not_retried);
@@ -271,9 +338,21 @@ void nats_ut_pool_connect(void)
 	/* liveness and reconnects */
 	nats_ut_run("ping interval 10 s, 2 pings out", s_ping_liveness);
 	nats_ut_run("ping interval and pings out are settable", s_ping_settings);
+	nats_ut_run("a write to the broker has a deadline, long enough for the "
+		"reconnect buffer", s_write_deadline);
+	nats_ut_run("write deadline: grows with reconnect_buf_size",
+		s_write_deadline_larger_buffer);
+	nats_ut_run("write deadline: about 2 s with a small reconnect_buf_size",
+		s_write_deadline_smaller_buffer);
+	nats_ut_run("write deadline: the largest reconnect_buf_size",
+		s_write_deadline_largest_buffer);
 	nats_ut_run("reconnect wait and jitter reach libnats", s_reconnect_jitter);
 	nats_ut_run("reconnects after the first connect are unlimited",
 		s_reconnect_unlimited);
+	nats_ut_run("credentials refused or -ERR: libnats keeps reconnecting",
+		s_refusal_does_not_close);
+	nats_ut_run("connection lost: libnats ends the requests in progress",
+		s_requests_end_with_connection);
 	nats_ut_run("disconnect, then reconnect: connected flag and epoch",
 		s_disconnect_reconnect);
 

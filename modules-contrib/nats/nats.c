@@ -199,5 +199,7 @@ static int load_nats(struct nats_binds *b)
 	b->redact_key = nats_redact_key;
 	b->validate_publish_subject = nats_validate_publish_subject;
 	b->validate = nats_validate;
+
+	b->pool_bucket_flags = nats_pool_bucket_flags;
 	return 0;
 }

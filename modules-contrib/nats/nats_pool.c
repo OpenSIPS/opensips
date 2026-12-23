@@ -53,10 +53,10 @@
  *   nats_pool_register().  Multiple modules can register; configs are merged.
  * - **Connection state** (_nc, _js, _kv_cache) is process-local, created
  *   post-fork on first access via nats_pool_get().
- * - **KV lazy invalidation**: On reconnect, the _kv_stale atomic flag is set
- *   by the reconnect callback.  The next call to nats_pool_get_kv() detects
- *   this and clears the KV cache, forcing fresh handle creation.  This avoids
- *   calling any OpenSIPS APIs from the callback thread.
+ * - **KV lazy invalidation**: the reconnect callback bumps _reconnect_epoch.
+ *   The next call to nats_pool_get_kv() sees that the cached handles belong
+ *   to an older epoch and clears the KV cache, forcing fresh handle creation.
+ *   This avoids calling any OpenSIPS APIs from the callback thread.
  * - **Connection lifetime**: _nc is never destroyed or replaced after
  *   creation (except in nats_pool_destroy at shutdown).  nats.c handles
  *   reconnection internally; all derived objects (_js, kvStore, kvWatcher)
@@ -67,6 +67,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #include <pthread.h>
+#include <signal.h>
 
 #include <nats/nats.h>
 
@@ -120,6 +121,18 @@
 int nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
 int nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 
+/* The longest a write to the broker's socket may block, ms.  After a
+ * reconnect libnats writes its whole reconnect buffer within one deadline,
+ * and drops what did not go out: on top of the base, allow for a full
+ * buffer at 1 MB/s (1000 bytes per ms). */
+#define NATS_POOL_WRITE_DEADLINE_MS     2000
+#define NATS_POOL_WRITE_BYTES_PER_MS    1000
+static int64_t pool_write_deadline_ms(void)
+{
+	return NATS_POOL_WRITE_DEADLINE_MS +
+		nats_pool_reconnect_buf_size / NATS_POOL_WRITE_BYTES_PER_MS;
+}
+
 /**
  * Pool configuration structure, allocated in shared memory.
  * Set during mod_init (pre-fork) and read-only after fork.  (The TLS
@@ -147,6 +160,7 @@ static nats_pool_cfg *pool_cfg = NULL;
 
 static int              _lib_initialized = 0;   /* nats_Open called? */
 static natsConnection  *_nc = NULL;              /* NATS connection handle */
+static pid_t            _nc_pid = 0;             /* the process that opened it */
 static jsCtx           *_js = NULL;              /* JetStream context */
 
 /* Registration refcount.  Each module that calls nats_pool_register()
@@ -156,11 +170,16 @@ static jsCtx           *_js = NULL;              /* JetStream context */
  * Single-threaded (mod_init / mod_destroy run before fork / at shutdown). */
 static int              _register_count = 0;
 static atomic_int       _connected = 0;          /* 1 if connected */
+#define POOL_CONNECTING 2   /* _connected during natsConnection_Connect() */
 static atomic_int       _reconnect_epoch = 0;    /* bumped on each reconnect */
 
 /* pthread_atfork() prepare handler, registered once nats.c is open */
 static int              _atfork_registered = 0;
 static void pool_prefork_teardown(void);
+
+/* atexit() handler, registered with the first connection */
+static int              _atexit_registered = 0;
+static void pool_exit_flush(void);
 
 /* tls_mgm bind table set by user-module mod_init via
  * nats_pool_set_tls_api().  NULL means "tls_mgm not loaded" -- the
@@ -198,14 +217,82 @@ void nats_pool_bind_tls(const char *modname)
 }
 
 /* KV handle cache — maps bucket names to kvStore pointers.
- * Process-local; invalidated on reconnection via _kv_stale. */
+ * Process-local; the handles are those of epoch _kv_epoch, and are destroyed
+ * once nats_pool_get_kv() finds that _reconnect_epoch moved on. */
 typedef struct {
 	char     bucket[128];
 	kvStore *kv;
+	int      flags;     /* NATS_KV_*; -1: not asked yet */
 } kv_cache_entry;
 
 static kv_cache_entry _kv_cache[NATS_POOL_MAX_KV_BUCKETS];
 static int            _kv_cache_cnt = 0;
+static int            _kv_epoch = 0;
+
+/* See nats_pool.h.  The buckets whose request was left without an answer,
+ * and when (monotonic ms; 0 = free slot).  Per bucket: the request goes to
+ * the leader of the bucket's own stream, so one silent bucket says nothing
+ * about another.  Not in _kv_cache: a bucket that does not open must not
+ * take the place of one that does. */
+#define NATS_POOL_KV_RETRY_MS_DEFAULT 2000
+int nats_pool_kv_retry_ms = NATS_POOL_KV_RETRY_MS_DEFAULT;
+
+static struct {
+	char    bucket[sizeof(((kv_cache_entry *)0)->bucket)];
+	int64_t at;
+} _kv_silent[NATS_POOL_MAX_KV_BUCKETS];
+
+static int64_t pool_now_ms(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int kv_silent_paused(int i, int64_t now)
+{
+	return _kv_silent[i].at && now - _kv_silent[i].at < nats_pool_kv_retry_ms;
+}
+
+/* Was @bucket left without an answer just now? */
+static int pool_kv_is_paused(const char *bucket)
+{
+	int64_t now = pool_now_ms();
+	int i;
+
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS; i++)
+		if (kv_silent_paused(i, now) &&
+		    strcmp(_kv_silent[i].bucket, bucket) == 0)
+			return 1;
+	return 0;
+}
+
+/* @bucket got no answer.  With no free slot it is not remembered: the next
+ * call just asks again. */
+static void pool_kv_pause(const char *bucket)
+{
+	int64_t now = pool_now_ms();
+	int i;
+
+	for (i = 0; i < NATS_POOL_MAX_KV_BUCKETS; i++)
+		if (!kv_silent_paused(i, now)) {
+			snprintf(_kv_silent[i].bucket, sizeof(_kv_silent[i].bucket),
+				"%s", bucket);
+			_kv_silent[i].at = now;
+			return;
+		}
+}
+
+/* Main thread only: destroy the cached KV handles. */
+static void pool_kv_cache_clear(void)
+{
+	int i;
+
+	for (i = 0; i < _kv_cache_cnt; i++)
+		nats_dl.kvStore_Destroy(_kv_cache[i].kv);
+	_kv_cache_cnt = 0;
+}
 
 /* See nats_pool.h — module-tunable shutdown drain timeout, ms. */
 int nats_pool_drain_timeout_ms = 5000;
@@ -628,29 +715,6 @@ err_free_partial:
  * logging, etc.) in a safe context.
  * ---------------------------------------------------------------- */
 
-/**
- * KV stale flag — lazy invalidation for the KV handle cache.
- *
- * This flag implements a producer-consumer pattern across thread boundaries:
- *
- * - Producer (nats.c I/O thread): The disconnect and reconnect callbacks
- *   set this flag to 1 via atomic_store() when the connection state changes.
- *   KV handles may reference stale server-side state (streams, consumers)
- *   after a reconnection, so they must be recreated.
- *
- * - Consumer (OpenSIPS process thread): nats_pool_get_kv() checks this flag
- *   using atomic_exchange(&_kv_stale, 0), which atomically reads the value
- *   and clears it in one operation.  This prevents the Time-Of-Check to
- *   Time-Of-Use (TOCTOU) race that existed with the prior volatile
- *   read-then-write pattern, where a reconnect callback could set the
- *   flag between the read and the clear.
- *
- * Using atomic_int (C11) instead of volatile int because volatile only
- * prevents compiler reordering — it does not guarantee atomicity of
- * read-modify-write sequences or provide memory ordering between threads.
- */
-static atomic_int _kv_stale = 0;
-
 /*
  * Callback-thread-safe stderr emit.
  *
@@ -670,8 +734,10 @@ static void nats_pool_unsafe_log(const char *buf, size_t len)
 /**
  * Disconnect callback — called by nats.c I/O thread when the connection drops.
  *
- * Sets _connected to 0 and marks KV handles as stale.  Only uses atomic ops
- * and write() — no OpenSIPS APIs are safe here (see callback header comment).
+ * Sets _connected to 0.  The KV handles stay: their holders check them
+ * against the reconnect epoch, which a disconnect does not move.  Only uses
+ * atomic ops and write() — no OpenSIPS APIs are safe here (see callback
+ * header comment).
  *
  * @param nc       The NATS connection (provided by nats.c, unused).
  * @param closure  User closure (NULL, unused).
@@ -680,15 +746,14 @@ static void pool_disconnected_cb(natsConnection *nc, void *closure)
 {
 	/* safe: atomic op + raw write() — no OpenSIPS APIs */
 	atomic_store(&_connected, 0);
-	atomic_store(&_kv_stale, 1);  /* mark KV handles stale immediately on disconnect */
 	nats_pool_unsafe_log("NATS pool: disconnected\n", 24);
 }
 
 /**
  * Reconnect callback — called by nats.c I/O thread after a successful reconnect.
  *
- * Restores _connected, bumps the reconnect epoch (so modules can detect
- * reconnection), and marks KV handles as stale.  Logs the new server URL
+ * Bumps the reconnect epoch (so modules can detect the reconnection, and the
+ * pool its old KV handles) and restores _connected.  Logs the new server URL
  * via write() to stderr.
  *
  * Only atomic ops, nats.c APIs, and write() are used here — no OpenSIPS APIs.
@@ -710,9 +775,10 @@ static void pool_reconnected_cb(natsConnection *nc, void *closure)
 	url[0] = '\0';
 	nats_dl.natsConnection_GetConnectedUrl(nc, url, sizeof(url));
 	nats_redact_url(url, redacted, sizeof(redacted));
-	atomic_store(&_connected, 1);
+	/* the epoch first: whoever sees the connection up sees that its
+	 * handles are of an older epoch, too */
 	atomic_fetch_add(&_reconnect_epoch, 1);
-	atomic_store(&_kv_stale, 1);
+	atomic_store(&_connected, 1);
 
 	len = snprintf(buf, sizeof(buf),
 		"NATS pool: reconnected to %s\n", redacted);
@@ -761,6 +827,7 @@ void nats_pool_set_pub_ack_cb(void (*cb)(int outcome))
 static void pool_js_ack_log_error(const jsPubAckErr *pae)
 {
 	char buf[256];
+	int i;
 	int len = snprintf(buf, sizeof(buf),
 		"NATS JetStream async publish error: %s\n",
 		pae->ErrText ? pae->ErrText : "unknown");
@@ -770,6 +837,11 @@ static void pool_js_ack_log_error(const jsPubAckErr *pae)
 	 * buffer and leak adjacent stack.  Clamp to the buffer. */
 	if (len >= (int)sizeof(buf))
 		len = (int)sizeof(buf) - 1;
+	/* and it must not split or forge log lines (as in nats_err.h); the
+	 * last character is the newline of the format, or cut off */
+	for (i = 0; i < len - 1; i++)
+		if ((unsigned char)buf[i] < 0x20 || buf[i] == 0x7f)
+			buf[i] = '?';
 	if (len > 0)
 		nats_pool_unsafe_log(buf, (size_t)len);
 }
@@ -1320,6 +1392,16 @@ natsConnection *nats_pool_get(void)
 					"connection opened before fork would reach the "
 					"children unusable\n");
 		}
+		/* after nats_Open(), whose own handler closes the library:
+		 * the last one registered runs first.  Forked children inherit
+		 * the registration. */
+		if (!_atexit_registered) {
+			if (atexit(pool_exit_flush) == 0)
+				_atexit_registered = 1;
+			else
+				LM_WARN("NATS pool: atexit failed; messages published "
+					"right before a process exits may be lost\n");
+		}
 	}
 
 	/* TLS probe: if tls:// URLs were configured, check whether nats.c
@@ -1401,6 +1483,14 @@ natsConnection *nats_pool_get(void)
 	 * (INFO connect_urls) keeps working through any partition length.
 	 */
 	nats_dl.natsOptions_SetMaxReconnect(opts, -1);
+	/* Unlimited covers unreachable servers only.  By default libnats also
+	 * closes a connection for good when a server refuses its credentials
+	 * twice in a row, or sends any -ERR it does not know (a revoked user,
+	 * for example), and a closed connection never comes back: this
+	 * process would be without NATS until OpenSIPS restarts, long after
+	 * the server's accounts are in order again. */
+	nats_dl.natsOptions_SetIgnoreAuthErrorAbort(opts, true);
+	nats_dl.natsOptions_SetReconnectOnProtocolError(opts, true);
 	nats_dl.natsOptions_SetReconnectWait(opts, pool_cfg->reconnect_wait);
 	/* Spread runtime reconnects: without jitter, all N worker processes
 	 * reconnect in lockstep after a broker restart (a thundering herd that
@@ -1441,6 +1531,18 @@ natsConnection *nats_pool_get(void)
 	 * (ping_interval_ms and max_pings_out change that). */
 	nats_dl.natsOptions_SetPingInterval(opts, (int64_t)nats_pool_ping_interval_ms);
 	nats_dl.natsOptions_SetMaxPingsOut(opts, nats_pool_max_pings_out);
+	/* A broker that stops reading (stopped process, black hole) lets the
+	 * socket's send buffer fill up.  Without a write deadline libnats
+	 * writes to a blocking socket: the publish in progress, in a SIP
+	 * worker, blocks until TCP gives up, and holds the connection's lock,
+	 * so the ping timer above cannot declare the connection lost.  With
+	 * one, the write fails with NATS_TIMEOUT and libnats reconnects. */
+	nats_dl.natsOptions_SetWriteDeadline(opts, pool_write_deadline_ms());
+	/* The reply to a request that was sent on a lost connection never
+	 * arrives (its inbox was the lost connection's): end the request
+	 * when the connection is lost instead of holding the SIP worker for
+	 * the rest of its timeout.  It returns NATS_CONNECTION_DISCONNECTED. */
+	nats_dl.natsOptions_SetFailRequestsOnDisconnect(opts, true);
 	nats_dl.natsOptions_SetDisconnectedCB(opts, pool_disconnected_cb, NULL);
 	nats_dl.natsOptions_SetReconnectedCB(opts, pool_reconnected_cb, NULL);
 
@@ -1471,6 +1573,8 @@ natsConnection *nats_pool_get(void)
 	 * gates startup only; runtime reconnection is unlimited (set above). */
 	{
 		int attempts = 0;
+
+		atomic_store(&_connected, POOL_CONNECTING);
 		for (;;) {
 			s = nats_dl.natsConnection_Connect(&_nc, opts);
 			if (s == NATS_OK)
@@ -1545,13 +1649,22 @@ natsConnection *nats_pool_get(void)
 	}
 
 	nats_dl.natsOptions_Destroy(opts);
+	_nc_pid = getpid();
+
+	/* What the connect call returned may be old news: the callbacks run
+	 * on a libnats thread and may have reported a disconnect (or, after
+	 * a degraded start, the connect) by now, which must stand. */
+	{
+		int connecting = POOL_CONNECTING;
+
+		atomic_compare_exchange_strong(&_connected, &connecting,
+			s == NATS_OK ? 1 : 0);
+	}
 
 	/* Degraded start: skip the connected bookkeeping -- the
 	 * first-connect callback handles it when the broker appears. */
 	if (s != NATS_OK)
 		return _nc;
-
-	atomic_store(&_connected, 1);
 
 	/* Log connected URL — natsConnection_GetConnectedUrl is documented
 	 * to strip credentials, but redact defensively in case any nats.c
@@ -1569,6 +1682,7 @@ natsConnection *nats_pool_get(void)
 	return _nc;
 
 error:
+	atomic_store(&_connected, 0);
 	if (opts)
 		nats_dl.natsOptions_Destroy(opts);
 	return NULL;
@@ -1625,10 +1739,14 @@ jsCtx *nats_pool_get_js(void)
  * attempts to bind to an existing bucket on the server; if that fails,
  * creates a new bucket with the specified parameters.
  *
- * The cache is invalidated on reconnection via the _kv_stale atomic flag.
- * When a reconnect occurs, stale kvStore handles may reference outdated
- * server-side state (streams, consumers), so the cache is cleared and
- * fresh handles are obtained.
+ * The cache is invalidated when the reconnect epoch moves: after a
+ * reconnect, kvStore handles may reference outdated server-side state (the
+ * bucket may be gone), so the cache is cleared and fresh handles are
+ * obtained.  Until then a handle handed out stays valid, so a holder may
+ * use it as long as its epoch tag is current (nats_epoch.h).
+ *
+ * Without a connection there is no handle to be had: the call fails at
+ * once instead of waiting for a broker that cannot answer.
  *
  * @param bucket    KV bucket name (must be a valid NATS subject token).
  * @param replicas  Replication factor (used only when creating a new bucket).
@@ -1637,8 +1755,8 @@ jsCtx *nats_pool_get_js(void)
  * @return          kvStore pointer on success, NULL on error.
  *
  * Thread safety: Called from OpenSIPS process context only.
- * The KV cache is process-local.  The _kv_stale flag is set by the
- * reconnect callback (nats.c thread) and consumed here via atomic_exchange.
+ * The KV cache is process-local; the reconnect callback (nats.c thread)
+ * only bumps the epoch.
  */
 /* Read the bound bucket's backing-stream MaxAge (ns). */
 int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns)
@@ -1693,13 +1811,94 @@ int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps)
 	return 0;
 }
 
+int nats_pool_bucket_flags(const char *bucket, int refresh)
+{
+	char stream[sizeof(_kv_cache[0].bucket) + 4];
+	kv_cache_entry *e = NULL;
+	jsStreamInfo *si = NULL;
+	jsErrCode jerr = 0;
+	natsStatus s;
+	int i;
+
+	for (i = 0; bucket && i < _kv_cache_cnt; i++)
+		if (strcmp(_kv_cache[i].bucket, bucket) == 0)
+			e = &_kv_cache[i];
+	if (!e || !_js)
+		return 0;
+	if (e->flags >= 0 && !refresh)
+		return e->flags;
+
+	e->flags = 0;
+	snprintf(stream, sizeof(stream), "KV_%s", e->bucket);
+	s = nats_dl.js_GetStreamInfo(&si, _js, stream, NULL, &jerr);
+	if (s != NATS_OK || !si || !si->Config) {
+		LM_WARN("NATS pool: cannot read the settings of KV bucket '%s' "
+			"(%s, jerr=%d)\n", bucket, NATS_ERR_TEXT(s), jerr);
+	} else {
+		/* a mirror is written to through its origin, whose settings
+		 * are not known here */
+		if (si->Config->AllowMsgTTL && si->Config->AllowRollup &&
+		    !si->Config->Mirror)
+			e->flags |= NATS_KV_MSG_TTL;
+		if (si->Config->MaxMsgsPerSubject == 1)
+			e->flags |= NATS_KV_ONE_REV;
+	}
+	if (si)
+		nats_dl.jsStreamInfo_Destroy(si);
+	return e->flags;
+}
+
+/* Create the bucket and bind it.  The stream is the one that
+ * js_CreateKeyValue() makes, and it allows a TTL per message: libnats only
+ * sets that together with server-side delete markers (LimitMarkerTTL), and
+ * a delete marker that expires would then be followed by one more marker,
+ * a second delete event for every watcher.  nats-server before 2.11
+ * ignores the setting. */
+static natsStatus pool_kv_create(kvStore **kv, const char *bucket,
+	int replicas, int history, int64_t ttl_secs)
+{
+	char stream[sizeof(_kv_cache[0].bucket) + 4];
+	char subject[sizeof(_kv_cache[0].bucket) + 8];
+	const char *subjects[1] = { subject };
+	jsStreamConfig cfg;
+	jsErrCode jerr = 0;
+	natsStatus s;
+
+	if (history > 64) {     /* the limit of a KV bucket in every client */
+		LM_ERR("NATS pool: KV bucket '%s': history %d is over 64\n",
+			bucket, history);
+		return NATS_INVALID_ARG;
+	}
+	snprintf(stream, sizeof(stream), "KV_%s", bucket);
+	snprintf(subject, sizeof(subject), "$KV.%s.>", bucket);
+
+	nats_dl.jsStreamConfig_Init(&cfg);
+	cfg.Name = stream;
+	cfg.Subjects = subjects;
+	cfg.SubjectsLen = 1;
+	cfg.MaxMsgsPerSubject = history;
+	cfg.MaxAge = ttl_secs > 0 ? ttl_secs * 1000000000LL : 0;
+	cfg.Storage = js_FileStorage;
+	cfg.Replicas = replicas;
+	cfg.Discard = js_DiscardNew;
+	cfg.AllowRollup = true;
+	cfg.DenyDelete = true;
+	cfg.AllowDirect = true;
+	cfg.AllowMsgTTL = true;
+
+	s = nats_dl.js_AddStream(NULL, _js, &cfg, NULL, &jerr);
+	/* another process may have created it meanwhile, differently */
+	if (s != NATS_OK && jerr != JSStreamNameExistErr)
+		return s;
+	return nats_dl.js_KeyValue(kv, _js, bucket);
+}
+
 kvStore *nats_pool_get_kv(const char *bucket, int replicas,
                           int history, int64_t ttl_secs)
 {
-	int i;
+	int i, epoch;
 	natsStatus s;
 	kvStore *kv = NULL;
-	kvConfig kvCfg;
 
 	if (!bucket || !*bucket) {
 		LM_ERR("NATS pool: empty KV bucket name\n");
@@ -1719,85 +1918,110 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 	if (!_js && !nats_pool_get_js())
 		return NULL;
 
-	/* Check if reconnection invalidated KV handles.
-	 *
-	 * atomic_exchange atomically reads the current value of _kv_stale
-	 * and sets it to 0 in a single operation.  This eliminates the
-	 * TOCTOU race that would exist with separate read-then-write:
-	 * a reconnect callback could set _kv_stale=1 between our read
-	 * and our clear, causing us to lose the invalidation signal.
+	if (!nats_pool_is_connected()) {
+		LM_DBG("NATS pool: disconnected; no KV handle for bucket '%s'\n",
+			bucket);
+		return NULL;
+	}
+
+	/* Check if a reconnection invalidated the KV handles.  The epoch is
+	 * the only signal, the same one the holders of a handle check: with a
+	 * second one (a "stale" flag) the pool could destroy a handle whose
+	 * holder still finds its epoch current, or hand out an old handle for
+	 * a new epoch.  A reconnect right after this read is seen by the next
+	 * call.
 	 *
 	 * libnats requires the caller to destroy kvStore handles when
 	 * done; see nats/nats.h kvStore_Destroy().  Earlier revisions
 	 * relied on refcounting to clean these up on reconnect, but the
 	 * public contract puts destruction on us, and skipping it leaks
 	 * one handle per bucket per reconnect event. */
-	if (atomic_exchange(&_kv_stale, 0)) {
-		for (i = 0; i < _kv_cache_cnt; i++) {
-			if (_kv_cache[i].kv) {
-				nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-				_kv_cache[i].kv = NULL;
-			}
+	epoch = atomic_load(&_reconnect_epoch);
+	if (epoch != _kv_epoch) {
+		if (_kv_cache_cnt > 0) {
+			pool_kv_cache_clear();
+			LM_NOTICE("NATS pool: KV cache cleared after reconnect\n");
 		}
-		_kv_cache_cnt = 0;
-		LM_NOTICE("NATS pool: KV cache cleared after reconnect\n");
+		_kv_epoch = epoch;
+		/* another server may answer */
+		memset(_kv_silent, 0, sizeof(_kv_silent));
 	}
 
 	/* Check cache for an existing handle for this bucket */
 	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv &&
-		    strcmp(_kv_cache[i].bucket, bucket) == 0)
+		if (strcmp(_kv_cache[i].bucket, bucket) == 0)
 			return _kv_cache[i].kv;
+	}
+
+	/* Cache full: do NOT hand back an uncached handle.  Callers treat the
+	 * result as pool-owned and never kvStore_Destroy() it, so every
+	 * subsequent call for this bucket would create and leak another
+	 * handle.  Fail loudly instead, before the broker is asked for (or
+	 * made to create) a bucket that cannot be used -- raise
+	 * NATS_POOL_MAX_KV_BUCKETS if more buckets are genuinely needed. */
+	if (_kv_cache_cnt >= NATS_POOL_MAX_KV_BUCKETS) {
+		LM_ERR("NATS pool: KV bucket cache full (%d buckets); refusing "
+			"bucket '%s' to avoid leaking handles.  Raise "
+			"NATS_POOL_MAX_KV_BUCKETS if you need more.\n",
+			NATS_POOL_MAX_KV_BUCKETS, bucket);
+		return NULL;
+	}
+
+	/* JetStream did not answer for this bucket just now: another request
+	 * would most likely hold this process (a SIP worker) for its whole
+	 * timeout again. */
+	if (pool_kv_is_paused(bucket)) {
+		LM_DBG("NATS pool: JetStream did not answer; KV bucket '%s' not "
+			"asked for\n", bucket);
+		return NULL;
 	}
 
 	/* Try to bind to existing bucket on the server first */
 	s = nats_dl.js_KeyValue(&kv, _js, bucket);
+	if (s == NATS_TIMEOUT) {
+		/* no answer: nothing says that the bucket is missing, and a
+		 * create request would wait for nothing, too */
+		pool_kv_pause(bucket);
+		LM_ERR("NATS pool: KV bucket '%s' bind failed: %s; not asked for "
+			"again within %d ms\n", bucket, NATS_ERR_TEXT(s),
+			nats_pool_kv_retry_ms);
+		return NULL;
+	}
+	if (s == NATS_INVALID_ARG) {
+		/* the name is not one of a bucket, or the stream is not one */
+		LM_ERR("NATS pool: '%s' is not a KV bucket: %s\n", bucket,
+			NATS_ERR_TEXT(s));
+		return NULL;
+	}
 	if (s != NATS_OK) {
 		/* Bucket does not exist on server — create it */
 		LM_DBG("NATS pool: KV bucket '%s' not found, creating\n",
 			bucket);
 
-		memset(&kvCfg, 0, sizeof(kvCfg));
-		kvCfg.Bucket = bucket;
-		kvCfg.Replicas = replicas > 0 ? replicas : 1;
-		kvCfg.History = history > 0 ? history : 1;
-		if (ttl_secs > 0)
-			kvCfg.TTL = ttl_secs * 1000000000LL; /* seconds to nanos */
-
-		s = nats_dl.js_CreateKeyValue(&kv, _js, &kvCfg);
+		replicas = replicas > 0 ? replicas : 1;
+		history = history > 0 ? history : 1;
+		s = pool_kv_create(&kv, bucket, replicas, history, ttl_secs);
 		if (s != NATS_OK) {
+			if (s == NATS_TIMEOUT)
+				pool_kv_pause(bucket);
 			LM_ERR("NATS pool: KV bucket '%s' create failed: %s\n",
 				bucket, NATS_ERR_TEXT(s));
 			return NULL;
 		}
 		LM_INFO("NATS pool: KV bucket '%s' created "
 			"(replicas=%d, history=%d, ttl=%llds)\n",
-			bucket, kvCfg.Replicas, kvCfg.History,
+			bucket, replicas, history,
 			(long long)ttl_secs);
 	} else {
 		LM_DBG("NATS pool: bound to existing KV bucket '%s'\n", bucket);
 	}
 
 	/* Cache the handle for future lookups */
-	if (_kv_cache_cnt < NATS_POOL_MAX_KV_BUCKETS) {
-		snprintf(_kv_cache[_kv_cache_cnt].bucket,
-			sizeof(_kv_cache[_kv_cache_cnt].bucket), "%s", bucket);
-		_kv_cache[_kv_cache_cnt].kv = kv;
-		_kv_cache_cnt++;
-	} else {
-		/* Cache full: do NOT hand back an uncached handle.  Callers
-		 * treat the result as pool-owned and never kvStore_Destroy()
-		 * it, so every subsequent call for this bucket would create
-		 * and leak another handle.  Destroy this one and fail loudly
-		 * instead -- raise NATS_POOL_MAX_KV_BUCKETS if more buckets
-		 * are genuinely needed. */
-		LM_ERR("NATS pool: KV bucket cache full (%d buckets); refusing "
-			"bucket '%s' to avoid leaking handles.  Raise "
-			"NATS_POOL_MAX_KV_BUCKETS if you need more.\n",
-			NATS_POOL_MAX_KV_BUCKETS, bucket);
-		nats_dl.kvStore_Destroy(kv);
-		return NULL;
-	}
+	snprintf(_kv_cache[_kv_cache_cnt].bucket,
+		sizeof(_kv_cache[_kv_cache_cnt].bucket), "%s", bucket);
+	_kv_cache[_kv_cache_cnt].kv = kv;
+	_kv_cache[_kv_cache_cnt].flags = -1;
+	_kv_cache_cnt++;
 
 	return kv;
 }
@@ -1822,20 +2046,13 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 static void pool_prefork_teardown(void)
 {
 	natsStatus s;
-	int i;
 
 	if (process_no != 0 || !_lib_initialized)
 		return;
 
 	LM_INFO("NATS pool: closing the connection opened before fork; "
 		"each process connects on its own\n");
-	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv) {
-			nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-			_kv_cache[i].kv = NULL;
-		}
-	}
-	_kv_cache_cnt = 0;
+	pool_kv_cache_clear();
 	if (_js) {
 		nats_dl.jsCtx_Destroy(_js);
 		_js = NULL;
@@ -1850,8 +2067,80 @@ static void pool_prefork_teardown(void)
 			nats_dl.natsStatus_GetText(s));
 	_lib_initialized = 0;
 	atomic_store(&_connected, 0);
-	atomic_store(&_kv_stale, 1);
 	atomic_fetch_add(&_reconnect_epoch, 1);
+}
+
+/*
+ * Get what this process published out to the broker: wait for the acks of
+ * the asynchronous JetStream publishes (a resend after a failed ack counts
+ * as pending, too), then for a PING/PONG round trip, after which the broker
+ * has read everything sent before.  libnats publishes into a buffer that a
+ * thread of its own writes out, so without this the messages published just
+ * before the connection is destroyed, or the process exits, are lost.
+ *
+ * Both waits share nats_pool_drain_timeout_ms (5 s if it is 0, which would
+ * be "for ever" to libnats).  Not connected: nothing can be delivered, so
+ * nothing is waited for.
+ *
+ * natsConnection_DrainTimeout() is no replacement: it returns as soon as it
+ * has started a drain thread, and a natsConnection_Destroy() after it does
+ * not flush any more.
+ */
+static void pool_flush(void)
+{
+	int budget_ms = nats_pool_drain_timeout_ms > 0
+		? nats_pool_drain_timeout_ms : 5000;
+	int64_t left, deadline = pool_now_ms() + budget_ms;
+	natsStatus s = NATS_OK, fs;
+
+	if (!nats_pool_is_connected())
+		return;
+
+	if (_js) {
+		jsPubOptions po;
+
+		nats_dl.jsPubOptions_Init(&po);
+		po.MaxWait = budget_ms;
+		s = nats_dl.js_PublishAsyncComplete(_js, &po);
+	}
+	left = deadline - pool_now_ms();
+	fs = nats_dl.natsConnection_FlushTimeout(_nc, left > 0 ? left : 1);
+	if (s == NATS_OK)
+		s = fs;
+	if (s != NATS_OK)
+		LM_WARN("NATS pool: %s after %d ms: messages published just "
+			"before the shutdown may be lost.  Raise "
+			"drain_timeout_ms if the broker is slow to answer.\n",
+			nats_dl.natsStatus_GetText(s), budget_ms);
+}
+
+/*
+ * exit() of a process with a connection.  OpenSIPS runs mod_destroy in the
+ * attendant only, which has no connection; the processes that publish end
+ * with a plain exit(), at shutdown and when auto-scaling retires a worker.
+ *
+ * The connection is flushed, not destroyed: the threads of libnats and the
+ * callbacks of the modules may still use it, and the process is going away.
+ */
+static void pool_exit_flush(void)
+{
+	sigset_t term, old;
+
+	/* a child forked by this process inherits _nc, but no threads */
+	if (!_nc || _nc_pid != getpid())
+		return;
+
+	/* The core's SIGTERM handler calls exit() wherever the process is,
+	 * maybe inside libnats with a lock held.  SIGTERM is blocked while
+	 * its handler runs: then do nothing.  Otherwise keep the handler from
+	 * calling exit() a second time while we wait here. */
+	sigemptyset(&term);
+	sigaddset(&term, SIGTERM);
+	if (pthread_sigmask(SIG_BLOCK, &term, &old) != 0 ||
+	    sigismember(&old, SIGTERM))
+		return;
+
+	pool_flush();
 }
 
 /**
@@ -1865,19 +2154,15 @@ static void pool_prefork_teardown(void)
  * threads may still be running when we enter this function:
  *
  * 1. KV handles destroyed first — they depend on _js.
- * 2. JetStream context destroyed — it depends on _nc.
- * 3. Connection drained THEN destroyed — nats_dl.natsConnection_Drain() flushes
- *    pending messages and waits for in-flight operations to complete
- *    before closing.  This ensures the I/O threads finish their work
- *    before we destroy the connection.  Without draining first,
- *    nats_dl.natsConnection_Destroy() would tear down the socket while I/O
- *    threads may still be reading/writing, causing races.
+ * 2. Outstanding publish acks waited for and the connection flushed
+ *    (pool_flush()), while the JetStream context can still resend.
+ * 3. JetStream context destroyed — it depends on _nc — then the connection.
  * 4. Shared config freed last — it's SHM, no thread dependency.
  *
  * Note: Even with this ordering, there is a small window where
- * callbacks could fire between the drain completing and the destroy
- * call.  In practice this is harmless because the callbacks only
- * set atomic flags and call write(), which are idempotent.
+ * callbacks could fire between the flush and the destroy call.  In
+ * practice this is harmless because the callbacks only set atomic flags
+ * and call write(), which are idempotent.
  *
  * Thread safety: Must only be called from OpenSIPS process context
  * during shutdown (mod_destroy).
@@ -1915,51 +2200,19 @@ void nats_pool_destroy(void)
 	LM_INFO("NATS pool: destroying\n");
 
 	/* Step 1: Destroy KV handles (depend on _js) */
-	for (i = 0; i < _kv_cache_cnt; i++) {
-		if (_kv_cache[i].kv) {
-			nats_dl.kvStore_Destroy(_kv_cache[i].kv);
-			_kv_cache[i].kv = NULL;
-		}
-	}
-	_kv_cache_cnt = 0;
+	pool_kv_cache_clear();
 
-	/* Step 2: Destroy JetStream context (depends on _nc).  First wait
-	 * (bounded) for outstanding async publishes to be acked, so events
-	 * published just before shutdown are not silently abandoned when the
-	 * JS context is torn down. */
+	/* Step 2: get out what was published just before (bounded). */
+	if (_nc)
+		pool_flush();
+
+	/* Step 3: Destroy the JetStream context (depends on _nc), then the
+	 * connection. */
 	if (_js) {
-		jsPubOptions po;
-		int budget_ms = nats_pool_drain_timeout_ms > 0
-			? nats_pool_drain_timeout_ms : 5000;
-		nats_dl.jsPubOptions_Init(&po);
-		po.MaxWait = budget_ms;
-		(void)nats_dl.js_PublishAsyncComplete(_js, &po);
 		nats_dl.jsCtx_Destroy(_js);
 		_js = NULL;
 	}
-
-	/* Step 3: Drain then destroy connection.
-	 * Drain flushes pending publishes, waits for acks, then closes.
-	 * Use DrainTimeout with an explicit bound (nats_pool_drain_timeout_ms,
-	 * default 5 s, modparam-tunable per loaded module) so we don't
-	 * hang mod_destroy if the broker is unreachable.  Log non-OK
-	 * with the configured budget so an operator investigating
-	 * ack-loss has both a fingerprint and a hint at which knob to
-	 * raise, then proceed to Destroy regardless -- shutdown must
-	 * complete. */
 	if (_nc) {
-		int budget_ms = nats_pool_drain_timeout_ms > 0
-			? nats_pool_drain_timeout_ms : 5000;
-		natsStatus ds = nats_dl.natsConnection_DrainTimeout(_nc, budget_ms);
-		if (ds != NATS_OK) {
-			LM_WARN("NATS pool: connection drain returned %s "
-				"after %d ms; in-flight JetStream publishes "
-				"may not have acked before destroy.  Raise "
-				"drain_timeout_ms (event_nats or "
-				"cachedb_nats) if you "
-				"are seeing ack loss on shutdown.\n",
-				nats_dl.natsStatus_GetText(ds), budget_ms);
-		}
 		nats_dl.natsConnection_Destroy(_nc);
 		_nc = NULL;
 	}
@@ -1995,7 +2248,7 @@ int nats_pool_has_servers(void)
  */
 int nats_pool_is_connected(void)
 {
-	return atomic_load(&_connected) ? 1 : 0;
+	return atomic_load(&_connected) == 1;
 }
 
 /**
@@ -2063,9 +2316,11 @@ void nats_pool_test_reset(void)
 	_srv_rl_fail = _srv_rl_cap = _srv_rl_none = 0;
 	_tls_probed = 0;
 	_lib_initialized = 0;
+	_atexit_registered = 0;
 	atomic_store(&_connected, 0);
 	atomic_store(&_reconnect_epoch, 0);
-	atomic_store(&_kv_stale, 0);
+	_kv_epoch = 0;
+	memset(_kv_silent, 0, sizeof(_kv_silent));
 
 	/* what the modules and their modparams set */
 	_tls_api = NULL;
@@ -2082,6 +2337,7 @@ void nats_pool_test_reset(void)
 	nats_pool_js_ack_timeout_ms = NATS_JS_ACK_TIMEOUT_MS_DEFAULT;
 	nats_pool_js_publish_retries = NATS_JS_PUBLISH_RETRIES_DEFAULT;
 	nats_pool_kv_op_timeout_ms = 1000;
+	nats_pool_kv_retry_ms = NATS_POOL_KV_RETRY_MS_DEFAULT;
 	nats_pool_ping_interval_ms = NATS_POOL_PING_INTERVAL_MS_DEFAULT;
 	nats_pool_max_pings_out = NATS_POOL_MAX_PINGS_OUT_DEFAULT;
 	nats_pool_srv_retry_s = 5;

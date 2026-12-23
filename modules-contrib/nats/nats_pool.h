@@ -214,7 +214,9 @@ jsCtx *nats_pool_get_js(void);
  * Caches handles per bucket name (process-local, up to
  * NATS_POOL_MAX_KV_BUCKETS entries).  Cached handles are automatically
  * invalidated and recreated when a reconnection is detected via the
- * epoch mechanism.
+ * epoch mechanism; a handle stays valid while the epoch read before the
+ * call is the current one.  While disconnected the call returns NULL at
+ * once, without a broker round trip.
  *
  * @param bucket    Bucket name (must be a valid NATS subject token:
  *                  no dots, colons, or spaces).
@@ -234,11 +236,23 @@ kvStore *nats_pool_get_kv(const char *bucket, int replicas,
 #endif
 
 /*
+ * How long, in milliseconds, nats_pool_get_kv() fails at once for a bucket
+ * whose bind or create request the broker did not answer (its stream has no
+ * leader, for example): each such request blocks the caller for
+ * nats_pool_kv_op_timeout_ms.  Other buckets are not affected, and a
+ * reconnect ends the pause.
+ */
+#ifndef NATS_POOL_NO_PROTOTYPES
+extern int nats_pool_kv_retry_ms;
+#endif
+
+/*
  * Destroy the connection pool and release all resources.
  *
- * Drains the connection (flushes pending publishes), closes it, and
- * frees all cached JetStream / KV handles.  Called from mod_destroy
- * during OpenSIPS shutdown.
+ * Waits for the outstanding publish acks, flushes the connection, closes
+ * it, and frees all cached JetStream / KV handles.  Called from mod_destroy
+ * during OpenSIPS shutdown, which only the attendant runs: the connection
+ * of any other process is flushed by an atexit() handler of the pool.
  *
  * Thread safety: NOT thread-safe.  Call only from mod_destroy
  *                (single process context).
@@ -290,6 +304,23 @@ int nats_pool_bucket_maxage_ns(const char *bucket, int64_t *out_ns);
  */
 #ifndef NATS_POOL_NO_PROTOTYPES
 int nats_pool_bucket_mmps(const char *bucket, int64_t *out_mmps);
+#endif
+
+/* What nats_pool_bucket_flags() says of a KV bucket. */
+/* a message may carry a TTL of its own and replace the ones before it */
+#define NATS_KV_MSG_TTL  (1 << 0)
+/* one revision per key (history 1) */
+#define NATS_KV_ONE_REV  (1 << 1)
+
+/*
+ * What the bucket allows: NATS_KV_*.  Asked from the broker at the first
+ * call, or when refresh is set, and then answered from the cache of
+ * nats_pool_get_kv() until a reconnect.  0 when this process has not opened
+ * the bucket or the broker does not tell; that is kept, too, so that no
+ * caller waits for the answer twice.
+ */
+#ifndef NATS_POOL_NO_PROTOTYPES
+int nats_pool_bucket_flags(const char *bucket, int refresh);
 #endif
 
 /*
@@ -381,8 +412,8 @@ int nats_pool_should_init(int rank);
 #endif
 
 /*
- * Drain timeout for the shutdown drain in nats_pool_destroy(), in
- * milliseconds.
+ * Drain timeout, in milliseconds: how long nats_pool_destroy() and the
+ * exit of a process with a connection wait for outstanding publishes.
  *
  * Each module loaded against modules-contrib/nats may override this from its own
  * mod_init (e.g. via a modparam) to tune how long shutdown waits for
