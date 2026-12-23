@@ -31,6 +31,7 @@
 #include "../b2b_logic/b2b_load.h"
 #include "../../parser/parse_to.h"
 #include "../../route.h"
+#include "../../status_report.h"
 
 static b2bl_api_t rtp_relay_b2b;
 static struct tm_binds rtp_relay_tmb;
@@ -346,8 +347,11 @@ static void rtp_relay_b2b_end(void *param)
 	RTP_RELAY_CTX_LOCK(ctx);
 	if (rtp_relay_ctx_established(ctx)) {
 		/* the established session is gone if a re-INVITE that reused it
-		 * (a bridge) failed: its media was deleted along with it */
-		if (ctx->established)
+		 * (a bridge) failed: its media was deleted along with it.
+		 * At shutdown the B2B calls are only dropped from memory, they did
+		 * not end (a restart may restore them), and the relay can no longer
+		 * be reached from the process cleaning them up */
+		if (ctx->established && sr_get_core_status() != STATE_TERMINATING)
 			rtp_relay_delete_ctx(ctx, ctx->established, RTP_RELAY_CALLER);
 		RTP_RELAY_CTX_UNLOCK(ctx);
 		lock_start_write(rtp_relay_contexts_lock);
