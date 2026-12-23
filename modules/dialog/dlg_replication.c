@@ -447,13 +447,13 @@ int dlg_replicated_update(bin_packet_t *packet)
 	short pkg_ver = get_bin_pkg_version(packet);
 	int state;
 
-	bin_pop_str(packet, &call_id);
-	bin_pop_str(packet, &from_tag);
-	bin_pop_str(packet, &to_tag);
-	bin_pop_str(packet, &from_uri);
-	bin_pop_str(packet, &to_uri);
-
-	bin_pop_int(packet, &h_id);
+	/* These fields are needed before the dialog hash is locked. */
+	DLG_BIN_POP(str, packet, call_id, malformed);
+	DLG_BIN_POP(str, packet, from_tag, malformed);
+	DLG_BIN_POP(str, packet, to_tag, malformed);
+	DLG_BIN_POP(str, packet, from_uri, malformed);
+	DLG_BIN_POP(str, packet, to_uri, malformed);
+	DLG_BIN_POP(int, packet, h_id, malformed);
 
 	LM_DBG("replicated update for ['%.*s' '%.*s' '%.*s' '%.*s' '%.*s']\n",
 		call_id.len, call_id.s, from_tag.len, from_tag.s, to_tag.len, to_tag.s,
@@ -604,6 +604,8 @@ int dlg_replicated_update(bin_packet_t *packet)
 
 error:
 	dlg_unlock(d_table, d_entry);
+
+malformed:
 	return -1;
 }
 
