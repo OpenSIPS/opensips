@@ -121,7 +121,7 @@ time_t xml_parse_dateTime(char* xml_time_str)
 	signed int timezone_diff= 0;
 
 	p= strptime(xml_time_str, "%F", &tm);
-	if(p== NULL)
+	if(p== NULL || *p== '\0')
 	{
 		printf("error: failed to parse time\n");
 		return 0;
@@ -163,12 +163,13 @@ time_t xml_parse_dateTime(char* xml_time_str)
 
 	p++;
 
-	sscanf(p, "%c%c:%c%c", &h1, &h2, &m1, &m2);
+	if(sscanf(p, "%c%c:%c%c", &h1, &h2, &m1, &m2)== 4)
+	{
+		h= (h1- '0')*10+ h2- '0';
+		m= (m1- '0')*10+ m2- '0';
 
-	h= (h1- '0')*10+ h2- '0';
-	m= (m1- '0')*10+ m2- '0';
-
-	timezone_diff= sign* ((m+ h* 60)* 60);
+		timezone_diff= sign* ((m+ h* 60)* 60);
+	}
 
 done:
 	return (mktime(&tm) + timezone_diff);
