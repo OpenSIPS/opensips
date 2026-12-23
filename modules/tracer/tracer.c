@@ -142,7 +142,6 @@ static int sip_trace(struct sip_msg*, trace_info_p, int);
 static int sip_trace_instance(struct sip_msg*, trace_instance_p, int, int);
 
 static struct b2b_tracer* b2b_set_tracer_cb(void);
-static int trace_b2b(struct sip_msg*, trace_info_p);
 static int trace_dialog(struct sip_msg*, trace_info_p);
 static int trace_transaction(struct sip_msg* msg, trace_info_p info, int reverte_dir);
 
@@ -1448,8 +1447,9 @@ static int trace_b2b_transaction(struct sip_msg* msg, void *trans, void* param)
 		return 0;
 	}
 
-	/* for UAS transactions, do direct trace of the incoming request */
-	if ( (t && (t->flags&T_IS_LOCAL_FLAG)==0) )
+	/* trace() already handled the initial INVITE that armed B2B tracing. */
+	if (!(t->flags & T_IS_LOCAL_FLAG) &&
+			!(msg->msg_flags & FL_USE_SIPTRACE_B2B))
 		sip_trace_instance( msg, info->instances, info->conn_id, 0);
 
 	/* arm transaction callbacks for futher tracing*/
@@ -1490,18 +1490,6 @@ static struct b2b_tracer* b2b_set_tracer_cb(void)
 	}
 
 	return &tracer;
-}
-
-
-static int trace_b2b(struct sip_msg *msg, trace_info_p info)
-{
-	/* mark the initial request with the tracing flag, so the
-	 * B2B logic, via the "creating new session" callback, will
-	 * install the tracing callback into the B2B logic
-	 */
-	msg->msg_flags |= FL_USE_SIPTRACE_B2B;
-
-	return 0;
 }
 
 
@@ -1933,11 +1921,6 @@ static int sip_trace_handle(struct sip_msg *msg, tlist_elem_p el,
 		 * All the tracing callbacks are already present (set when the first
 		 * tracing instance was created), so nothing to do from this
 		 * perspective */
-	} else if (trace_flags==TRACE_B2B) {
-		if (trace_b2b(msg, info) < 0) {
-			LM_ERR("trace b2b failed!\n");
-			return -1;
-		}
 	} else if (trace_flags==TRACE_DIALOG) {
 		if (trace_dialog(msg, info) < 0) {
 			LM_ERR("trace dialog failed!\n");
@@ -1960,7 +1943,18 @@ static int sip_trace_handle(struct sip_msg *msg, tlist_elem_p el,
 	}
 
 	/* should we trace the current message ? */
-	if (trace_flags!=TRACE_B2B) {
+	if (trace_flags == TRACE_B2B) {
+		if (route_type != LOCAL_ROUTE &&
+				msg->first_line.type == SIP_REQUEST &&
+				msg->REQ_METHOD == METHOD_INVITE && !has_totag(msg)) {
+			if (sip_trace_instance(msg, instance, info->conn_id,
+					TRACE_C_CALLER) < 0) {
+				LM_ERR("sip trace failed!\n");
+				return -1;
+			}
+			msg->msg_flags |= FL_USE_SIPTRACE_B2B;
+		}
+	} else {
 		/* if per-message from local route -> trace it as an out REQ !! */
 		if (trace_flags == TRACE_MESSAGE && route_type == LOCAL_ROUTE) {
 			s.s = msg->buf;
