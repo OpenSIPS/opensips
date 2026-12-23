@@ -32,6 +32,7 @@
 #include "../../receive.h"
 #include "../../dprint.h"
 #include "../../tsend.h"
+#include "../../net/tcp_takeover.h"
 #include "../../timer.h"
 #include "../../ut.h"
 #include "../../pt.h"
@@ -266,9 +267,27 @@ static inline int ws_send(struct tcp_connection *con, int fd, int op,
 	return _ws_common_writev(con, fd, v, 2, _ws_common_write_tout);
 }
 
+/* the largest payload of a control frame (RFC 6455, section 5.5) */
+#define WS_MAX_CTL_LEN	125
+
 static inline int ws_send_pong(struct tcp_connection *con, struct ws_req *req)
 {
+	char buf[1 + WS_MAX_CTL_LEN];
 	int ret;
+
+	if (con->tko) {
+		/* everything has to be queued, see tcp_tko_queue_write() */
+		if (req->tcp.content_len > WS_MAX_CTL_LEN)
+			return -1;
+		buf[0] = WS_OP_PONG;
+		memcpy(buf + 1, req->tcp.body, req->tcp.content_len);
+		lock_get(&con->write_lock);
+		ret = tcp_async_add_chunk(con, buf, 1 + req->tcp.content_len, 0);
+		if (ret == 0)
+			con->async->chunks[con->async->pending - 1]->ctl = 1;
+		lock_release(&con->write_lock);
+		return ret < 0 ? ret : tcp_tko_queue_write(con);
+	}
 
 	lock_get(&con->write_lock);
 	ret = ws_send(con, con->fd, WS_OP_PONG,
@@ -282,6 +301,12 @@ static inline int ws_send_crlf_pong(struct tcp_connection *con)
 {
 	static char crlf[] = "\r\n";
 	int ret;
+
+	if (con->tko) {
+		/* the frame is built when it is written */
+		ret = tcp_async_add_chunk(con, crlf, sizeof(crlf) - 1, 1);
+		return ret < 0 ? ret : tcp_tko_queue_write(con);
+	}
 
 	lock_get(&con->write_lock);
 	ret = ws_send(con, con->fd, WS_OP_TEXT, crlf, sizeof(crlf) - 1);
@@ -317,6 +342,30 @@ static inline int ws_send_close(struct tcp_connection *con)
 static int ws_req_write(struct tcp_connection *con, int fd, char *buf, int len)
 {
 	return ws_send(con, fd, WS_OP_TEXT, buf, len);
+}
+
+/* Nothing but the handshake may be sent until it is over. Whatever is waiting to be
+ * written was meant for a previous connection from the same address. Returns 1 if
+ * there is nothing left to write. The write lock must be held. */
+static int ws_drop_early_chunks(struct tcp_connection *con)
+{
+	if (!(con->flags & F_CONN_ACCEPTED) || WS_STATE(con) == WS_CON_HANDSHAKE_DONE)
+		return 0;
+	if (con->async && con->async->pending)
+		LM_INFO("dropping %d messages, as connection %u did not finish its "
+			"handshake\n", con->async->pending, con->id);
+	while (con->async && con->async->pending)
+		tcp_async_update_write(con, con->async->chunks[0]->len);
+	return 1;
+}
+
+static int ws_chunk_write(struct tcp_connection *con, int fd,
+		struct tcp_async_chunk *chunk)
+{
+	/* control frames start with their type */
+	if (chunk->ctl)
+		return ws_send(con, fd, chunk->buf[0], chunk->buf + 1, chunk->len - 1);
+	return ws_req_write(con, fd, chunk->buf, chunk->len);
 }
 
 static enum ws_close_code inline ws_parse(struct ws_req *req)
@@ -613,6 +662,49 @@ error:
 		WS_CODE(con) = WS_ERR_NOSEND;
 	}
 	return -1;
+}
+
+/* connection takeover: only for the connections accepted by us */
+static int ws_tko_export(struct tcp_connection *c, str *partial, int what)
+{
+	struct ws_req *req = (struct ws_req *)c->proto_req;
+
+	if (c->pp_out.flags || (c->rcv.bind_address->flags & SI_PROXY))
+		return -1;
+	if (!c->proto_data || WS_STATE(c) != WS_CON_HANDSHAKE_DONE)
+		return 0;
+	if (WS_TYPE(c) != WS_SERVER)
+		return -1;
+	if ((what & TCP_TKO_RX) && req) {
+		/* the frame is only altered (unmasked) when complete */
+		partial->s = req->tcp.buf;
+		partial->len = req->tcp.pos - req->tcp.buf;
+	}
+	return 1;
+}
+
+static int ws_tko_import(struct tcp_connection *c, const str *partial)
+{
+	struct ws_req *req;
+
+	WS_STATE(c) = WS_CON_HANDSHAKE_DONE;
+	WS_TYPE(c) = WS_SERVER;
+
+	if (partial->len == 0)
+		return 0;
+	if (partial->len > TCP_BUF_SIZE) {
+		LM_ERR("incomplete frame too large (%d)\n", partial->len);
+		return -1;
+	}
+	req = thread_malloc(sizeof *req);
+	if (!req) {
+		LM_ERR("oom for the WS request\n");
+		return -1;
+	}
+	memcpy(req->tcp.buf, partial->s, partial->len);
+	init_ws_req(req, partial->len);
+	c->proto_req = req;
+	return 0;
 }
 
 static void ws_close(struct tcp_connection *c)

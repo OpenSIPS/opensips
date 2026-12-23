@@ -193,6 +193,25 @@ modparam("proto_wss", "cert_check_on_conn_reusage", 1)
 ```
 
 
+#### wss_async_max_postponed_chunks (integer)
+
+
+The maximum number of messages which may wait to be written on a
+connection. When the limit is reached, the connection is closed. Raise it
+if single connections carry a lot of traffic, as the replies to everything
+a peer sent during a network interruption are written at once.
+
+
+*Default value is 32.*
+
+
+```opensips title="Set wss_async_max_postponed_chunks parameter"
+...
+modparam("proto_wss", "wss_async_max_postponed_chunks", 1024)
+...
+```
+
+
 #### trace_destination (string)
 
 

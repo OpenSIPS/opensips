@@ -2112,6 +2112,28 @@ int tls_conn_extra_match(struct tcp_connection *c, void *id)
 	}
 }
 
+int tls_tko_export(struct tcp_connection *c, int what, struct tcp_tko_proto *p)
+{
+	/* handshake still in progress */
+	if (tls_hs_active(c))
+		return 0;
+
+	if (tls_library == TLS_LIB_WOLFSSL && wolfssl_api.tls_tko_export)
+		return wolfssl_api.tls_tko_export(c, what, p);
+
+	LM_DBG("TLS library without support for connection takeover\n");
+	return -1;
+}
+
+int tls_tko_import(struct tcp_connection *c, const struct tcp_tko_proto *p)
+{
+	if (tls_library != TLS_LIB_WOLFSSL || !wolfssl_api.tls_tko_import) {
+		LM_ERR("TLS library without support for connection takeover\n");
+		return -1;
+	}
+	return wolfssl_api.tls_tko_import(c, p);
+}
+
 int get_tls_library_used(void)
 {
 	return tls_library;
@@ -2133,6 +2155,8 @@ static int load_tls_mgm(struct tls_mgm_binds *binds)
 	binds->tls_fix_read_conn = tls_fix_read_conn;
 	binds->tls_read = tls_read;
 	binds->tls_conn_extra_match = tls_conn_extra_match;
+	binds->tls_tko_export = tls_tko_export;
+	binds->tls_tko_import = tls_tko_import;
 
 	binds->get_tls_library_used = get_tls_library_used;
 

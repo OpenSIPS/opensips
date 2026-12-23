@@ -30,6 +30,7 @@
 #include "../../pt.h"
 #include "../../receive.h"
 
+#include "../tcp_takeover.h"
 #include "tcp_common_defs.h"
 
 /*! \brief
@@ -400,7 +401,9 @@ static inline int tcp_handle_req(struct tcp_req *req,
 
 		if (req->state==H_PING_CRLFCRLF) {
 			/* we send the reply */
-			if (_tcp_common_write( con, con->fd, CRLF, CRLF_LEN) < 0) {
+			if ((con->tko ? (tcp_async_add_chunk(con, CRLF, CRLF_LEN, 1) < 0 ?
+			-1 : tcp_tko_queue_write(con)) :
+			_tcp_common_write( con, con->fd, CRLF, CRLF_LEN)) < 0) {
 				LM_ERR("CRLF pong - _tcp_common_write() failed\n");
 			}
 		} else if (req->state!=H_SKIP_EMPTY) {

@@ -39,6 +39,7 @@
 
 #include "../../trace_api.h"
 #include "../../net/trans_trace.h"
+#include "../../net/tcp_takeover.h"
 
 #include "tls_helper.h"
 
@@ -64,6 +65,10 @@ typedef int (*tls_fix_read_conn_f)(struct tcp_connection *c, int fd,
     int async_timeout, trace_dest t_dst, int lock);
 typedef int (*tls_read_f)(struct tcp_connection * c,struct tcp_req *r);
 typedef int (*tls_conn_extra_match_f)(struct tcp_connection *c, void *id);
+typedef int (*tls_tko_export_f)(struct tcp_connection *c, int what,
+    struct tcp_tko_proto *p);
+typedef int (*tls_tko_import_f)(struct tcp_connection *c,
+    const struct tcp_tko_proto *p);
 
 enum os_tls_library {
     TLS_LIB_NONE,
@@ -88,6 +93,8 @@ struct tls_mgm_binds {
     tls_fix_read_conn_f tls_fix_read_conn;
     tls_read_f tls_read;
     tls_conn_extra_match_f tls_conn_extra_match;
+    tls_tko_export_f tls_tko_export;
+    tls_tko_import_f tls_tko_import;
 
     get_tls_library_used_f get_tls_library_used;
 };

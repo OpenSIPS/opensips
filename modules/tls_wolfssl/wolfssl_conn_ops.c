@@ -171,7 +171,7 @@ static void tls_dump_verification_failure(long verification_result)
 	}
 }
 
-static void wolfssl_cache_tls_info(struct tcp_connection *c, WOLFSSL *ssl)
+void wolfssl_cache_tls_info(struct tcp_connection *c, WOLFSSL *ssl)
 {
 	WOLFSSL_CIPHER *cipher;
 	WOLFSSL_X509 *cert = NULL;
@@ -397,6 +397,9 @@ static int _wolfssl_enable_ktls_tx(struct tcp_connection *c, WOLFSSL *ssl)
 
 int _wolfssl_tls_update_fd(struct tcp_connection *c, int fd)
 {
+	if (_wolfssl_tko_ready(c) < 0)
+		return -1;
+
 	if (wolfSSL_set_fd(_WOLFSSL_READ_SSL(c->extra_data), fd) !=
 		SSL_SUCCESS) {
 		LM_ERR("failed to assign socket to ssl\n");
@@ -427,6 +430,13 @@ int _wolfssl_tls_conn_init(struct tcp_connection* c,
 	}
 	memset(c->extra_data, 0, sizeof(struct _WOLFSSL));
 
+	if (c->flags & F_CONN_TAKEOVER) {
+		/* the handshake was done by somebody else */
+		c->proto_flags = 0;
+		((struct _WOLFSSL *)c->extra_data)->tko_dom = tls_dom;
+		return 0;
+	}
+
 	if ( c->flags&F_CONN_ACCEPTED )
 		/* connection created as a result of an accept -> server */
 		c->proto_flags = F_TLS_DO_ACCEPT;
@@ -434,6 +444,11 @@ int _wolfssl_tls_conn_init(struct tcp_connection* c,
 		/* connection created as a result of a connect -> client */
 		c->proto_flags = F_TLS_DO_CONNECT;
 
+	return _wolfssl_create_ssl(c, tls_dom);
+}
+
+int _wolfssl_create_ssl(struct tcp_connection *c, struct tls_domain *tls_dom)
+{
 	_WOLFSSL_READ_SSL(c->extra_data) = wolfSSL_new(tls_dom->ctx);
 	if (!_WOLFSSL_READ_SSL(c->extra_data)) {
 		LM_ERR("failed to create SSL structure (%d:%s)\n",
@@ -462,7 +477,7 @@ int _wolfssl_tls_conn_init(struct tcp_connection* c,
 		return -1;
 	}
 
-	if ( c->proto_flags & F_TLS_DO_ACCEPT ) {
+	if (c->flags & F_CONN_ACCEPTED) {
 		LM_DBG("Setting in ACCEPT mode (server)\n");
 		wolfSSL_set_accept_state(_WOLFSSL_READ_SSL(c->extra_data));
 	} else {
@@ -686,12 +701,19 @@ static int _wolfssl_enable_ktls_rx(struct tcp_connection *c, WOLFSSL *ssl)
 void _wolfssl_tls_conn_clean(struct tcp_connection* c,
 	struct tls_domain **tls_dom)
 {
+	struct _WOLFSSL *w = c->extra_data;
 	void *d = NULL;
 
 	if (c->extra_data) {
-		d = wolfSSL_get_ex_data(_WOLFSSL_READ_SSL(c->extra_data), SSL_EX_DOM_IDX);
+		/* a session which was not used so far is not worth importing just for
+		 * saying goodbye */
+		if (w->tko_later)
+			d = w->tko_dom;
+		else
+			d = wolfSSL_get_ex_data(_WOLFSSL_READ_SSL(c->extra_data),
+				SSL_EX_DOM_IDX);
 
-		if (c->fd != -1) {
+		if (c->fd != -1 && !w->tko_later) {
 			_wolfssl_tls_update_fd(c,c->fd);
 			_wolfssl_tls_conn_shutdown(c);
 		}
@@ -700,6 +722,7 @@ void _wolfssl_tls_conn_clean(struct tcp_connection* c,
 		if (_WOLFSSL_WRITE_SSL(c->extra_data))
 			wolfSSL_free(_WOLFSSL_WRITE_SSL(c->extra_data));
 
+		_wolfssl_tko_free(c->extra_data);
 		thread_free(c->extra_data);
 		c->extra_data = 0;
 	}
@@ -914,6 +937,11 @@ int _wolfssl_tls_write(struct tcp_connection *c, int fd, const void *buf,
 	WOLFSSL *ssl;
 	struct _WOLFSSL *w;
 
+	if (_wolfssl_tko_ready(c) < 0) {
+		c->state = S_CONN_BAD;
+		return -1;
+	}
+
 	w = (struct _WOLFSSL *)c->extra_data;
 	ssl = _WOLFSSL_WRITE_SSL(c->extra_data);
 
@@ -1006,6 +1034,9 @@ static int _wolfssl_tls_accept(struct tcp_connection *c, short *poll_events)
 		/* TLS accept done, reset the flag */
 		c->proto_flags &= ~F_TLS_DO_ACCEPT;
 
+		if (tcp_tko_enabled())
+			_wolfssl_tko_save(c, ssl);
+
 		_WOLFSSL_WRITE_SSL(c->extra_data) = wolfSSL_write_dup(ssl);
 		if (!_WOLFSSL_WRITE_SSL(c->extra_data)) {
 			LM_ERR("failed to create duplicate write SSL structure (%d:%s)\n",
@@ -1016,6 +1047,7 @@ static int _wolfssl_tls_accept(struct tcp_connection *c, short *poll_events)
 		_wolfssl_enforce_max_version(c);
 		_wolfssl_enable_ktls_tx(c, ssl);
 		_wolfssl_enable_ktls_rx(c, ssl);
+		_wolfssl_tko_track(c);
 
 		LM_DBG("new TLS connection from %s:%d using %s\n",
 			ip_addr2a(&c->rcv.src_ip), c->rcv.src_port,
@@ -1445,8 +1477,13 @@ int _wolfssl_tls_read(struct tcp_connection * c,struct tcp_req *r)
 	* protect each access and modification by a lock
 	*/
 	lock_get(&c->write_lock);
-	_wolfssl_tls_update_fd(c, fd);
-	read = _wolfssl_read(c, r->pos, bytes_free);
+	if (_wolfssl_tko_ready(c) < 0) {
+		c->state = S_CONN_BAD;
+		read = -1;
+	} else {
+		_wolfssl_tls_update_fd(c, fd);
+		read = _wolfssl_read(c, r->pos, bytes_free);
+	}
 	lock_release(&c->write_lock);
 	if (read > 0)
 		r->pos += read;

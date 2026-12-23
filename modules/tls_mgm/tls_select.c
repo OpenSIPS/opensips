@@ -87,6 +87,21 @@ struct tls_query_req {
 
 static char tls_query_res_buf[TLS_QUERY_STR_BUF_SIZE];
 
+int tls_update_fd(struct tcp_connection *c, int fd); /* tls_mgm.c */
+
+/* a connection taken over from another node may not have its session yet */
+static int tls_query_prepare(struct tcp_connection *c)
+{
+	int ret;
+
+	if (!(c->flags & F_CONN_TAKEOVER))
+		return 0;
+	lock_get(&c->write_lock);
+	ret = tls_update_fd(c, c->fd);
+	lock_release(&c->write_lock);
+	return ret;
+}
+
 static void *get_ssl(struct sip_msg *msg, struct tcp_connection **c)
 {
 	if (msg->rcv.proto != PROTO_TLS && msg->rcv.proto != PROTO_WSS) {
@@ -110,7 +125,7 @@ static void *get_ssl(struct sip_msg *msg, struct tcp_connection **c)
 		goto err;
 	}
 
-	if (!(*c)->extra_data) {
+	if (!(*c)->extra_data || tls_query_prepare(*c) < 0) {
 		LM_ERR("failed to extract SSL data from TLS connection\n");
 		goto err;
 	}
@@ -286,7 +301,7 @@ static int tls_query_run(void *data)
 	if (c->type != PROTO_TLS && c->type != PROTO_WSS)
 		goto release;
 
-	if (!c->extra_data)
+	if (!c->extra_data || tls_query_prepare(c) < 0)
 		goto release;
 
 	req->rc = tls_query_fill(c->extra_data, req);

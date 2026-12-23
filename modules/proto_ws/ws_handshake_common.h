@@ -1101,7 +1101,13 @@ static int ws_complete_handshake(struct tcp_connection *c)
 	/* compute the ws_key in accept_buf */
 	ws_compute_key(&WS_KEY(c), accept_buf);
 
+	/* other processes may already have something to write here, e.g. the late
+	 * replies for a previous connection from the same address */
+	lock_get(&c->write_lock);
 	n = _ws_common_writev(c, c->fd, iov, 3, _ws_common_write_tout);
+	if (n >= 0)
+		WS_STATE(c) = WS_CON_HANDSHAKE_DONE;
+	lock_release(&c->write_lock);
 	stop_expire_timer(get, c->profile.send_threshold,
 			_ws_common_module " handshake", "", 0, 1);
 
@@ -1137,7 +1143,9 @@ static int ws_bad_handshake(struct tcp_connection *c)
 
 	reset_tcp_vars(c->profile.send_threshold);
 	start_expire_timer(get, c->profile.send_threshold);
+	lock_get(&c->write_lock);
 	n = _ws_common_writev(c, c->fd, iov, 1, _ws_common_write_tout);
+	lock_release(&c->write_lock);
 	stop_expire_timer(get, c->profile.send_threshold,
 			_ws_common_module " handshake", "", 0, 1);
 

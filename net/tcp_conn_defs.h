@@ -86,6 +86,7 @@
 #define F_CONN_PROXY_OUT_SENT	(1<<7) /*!< outbound PROXY header already sent */
 #define F_CONN_HASHED			(1<<9) /*!< the connection is linked in the shared hashes */
 #define F_CONN_FORCE_CLOSED		(1<<10) /*!< closed explicitly by admin/script */
+#define F_CONN_TAKEOVER			(1<<11) /*!< continued from another node, see tcp_takeover.h */
 
 /* Reactor state is owned and modified exclusively by TCP main. */
 #define F_TCP_MAIN_REMOVED_READ		(1<<0) /*!< no reader in main reactor */
@@ -139,6 +140,7 @@ struct tcp_async_chunk {
 	int len;   /* length of the buffer */
 	int ticks; /* time at which this chunk was initially
 				  attempted to be written */
+	int ctl;   /* not a message, but something else specific to the protocol */
 };
 
 struct tcp_async_data {
@@ -215,6 +217,11 @@ struct tcp_connection{
 	struct proxy_protocol pp_out;
 	/* protocol specific data attached to this connection, in TCP-main-private memory */
 	void *proto_data;
+	/* connection takeover: data attached by the module which registered the
+	 * hooks and, if not 0, one more than how many of the pending chunks may
+	 * be written; the latter is protected by the write_lock */
+	void *tko;
+	unsigned int tko_chunks;
 };
 
 

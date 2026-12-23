@@ -65,6 +65,7 @@
 #include "tcp_common.h"
 #include "tcp_conn.h"
 #include "tcp_conn_profile.h"
+#include "tcp_takeover.h"
 #include "trans.h"
 #include "proxy_protocol.h"
 #include "net_tcp_dbg.h"
@@ -200,6 +201,32 @@ static int tcp_set_nonblocking(int fd)
 		return -1;
 	}
 	return 0;
+}
+
+/* bytes; about 2700 messages, as the kernel needs several hundreds for each */
+#define TCP_DISPATCH_BUF	(1024 * 1024)
+
+/*
+ * After a takeover, many phones send at once whatever they could not send in the
+ * meantime. A message which does not fit in the queue of a worker closes its
+ * connection, and the default size is only enough for less than 300 of them. The IO
+ * threads must never wait for the workers instead, as the workers may be waiting for
+ * them (e.g. for a TLS variable). Needs CAP_NET_ADMIN, which TCP main has if the
+ * takeover is enabled.
+ */
+static void tcp_enlarge_dispatch(void)
+{
+#ifdef SO_SNDBUFFORCE
+	int r, fd, size = TCP_DISPATCH_BUF;
+
+	for (r = -1; r < (tcp_worker_dispatch ? tcp_workers_max_no : 0); r++) {
+		fd = r < 0 ? tcp_dispatch_sock[1] : tcp_worker_dispatch[r][1];
+		if (fd >= 0 && setsockopt(fd, SOL_SOCKET, SO_SNDBUFFORCE, &size,
+		sizeof size) < 0)
+			LM_WARN("cannot enlarge the queue of the TCP workers: %s\n",
+				strerror(errno));
+	}
+#endif
 }
 
 static int tcp_create_worker_dispatch(void)
@@ -487,6 +514,7 @@ struct tcp_job {
 	struct tcp_connection *conn;
 	int op;
 	tcp_thread_job_f run;
+	void (*done)(void *data);	/* runs in TCP main, after run() */
 	void *data;
 	long resp;
 	int ret;
@@ -810,6 +838,8 @@ int tcp_conn_fcntl(struct receive_info *rcv, int attr, void *value)
 				rcv->proto_reserved1);
 		} else {
 			tcp_conn_set_lifetime( con, (int)(long)(value));
+			if (con->tko && tcp_tko->attrs)
+				tcp_tko->attrs(con);
 		}
 		TCPCONN_UNLOCK(rcv->proto_reserved1);
 		return 0;
@@ -1058,6 +1088,8 @@ int tcpconn_add_alias(struct sip_msg *msg, unsigned int id, int port, int proto)
 		tcpconn_listadd(TCP_PART(id).tcpconn_aliases_hash[hash],
 								&c->con_aliases[c->aliases], next, prev);
 		c->aliases++;
+		if (c->tko && tcp_tko->attrs)
+			tcp_tko->attrs(c);
 	}else goto error_not_found;
 ok:
 	TCPCONN_UNLOCK(id);
@@ -1143,6 +1175,78 @@ static inline unsigned int tcpconn_next_id(void)
 }
 
 
+/*
+ * Empty connections, kept ready for a takeover: that one creates thousands of them
+ * at once, from all the IO threads, which would spend most of the time waiting for
+ * each other to allocate shared memory. Private to TCP main.
+ */
+static struct tcp_spares {
+	struct tcp_connection *first;	/* linked by id_next */
+	int no;
+} tcp_spares[PROTO_LAST];
+static pthread_mutex_t tcp_spares_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct tcp_connection *tcpconn_alloc(int proto)
+{
+	struct tcp_connection *c;
+	int chunks = protos[proto].net.stream.async_chunks;
+
+	c = shm_malloc(sizeof *c);
+	if (!c)
+		return NULL;
+	memset(c, 0, sizeof *c);
+	if (chunks) {
+		c->async = shm_malloc(sizeof(struct tcp_async_data) +
+			chunks * sizeof(struct tcp_async_chunk *));
+		if (!c->async) {
+			shm_free(c);
+			return NULL;
+		}
+		c->async->allocated = chunks;
+		c->async->oldest = 0;
+		c->async->pending = 0;
+	}
+	return c;
+}
+
+static struct tcp_connection *tcp_spare_get(int proto)
+{
+	struct tcp_connection *c;
+
+	pthread_mutex_lock(&tcp_spares_lock);
+	c = tcp_spares[proto].first;
+	if (c) {
+		tcp_spares[proto].first = c->id_next;
+		tcp_spares[proto].no--;
+		c->id_next = NULL;
+	}
+	pthread_mutex_unlock(&tcp_spares_lock);
+	return c;
+}
+
+int tcp_tko_reserve(int proto, int no, volatile int *stop)
+{
+	struct tcp_connection *c;
+
+	while (tcp_spares[proto].no > no && !*stop &&
+	(c = tcp_spare_get(proto)) != NULL) {
+		if (c->async)
+			shm_free(c->async);
+		shm_free(c);
+	}
+	while (tcp_spares[proto].no < no && !*stop) {
+		c = tcpconn_alloc(proto);
+		if (!c)
+			return -1;
+		pthread_mutex_lock(&tcp_spares_lock);
+		c->id_next = tcp_spares[proto].first;
+		tcp_spares[proto].first = c;
+		tcp_spares[proto].no++;
+		pthread_mutex_unlock(&tcp_spares_lock);
+	}
+	return 0;
+}
+
 static struct tcp_connection* tcpconn_new(int sock, const union sockaddr_union* su,
                     const struct socket_info* si, const struct tcp_conn_profile *prof,
                     int state, int flags)
@@ -1163,12 +1267,13 @@ static struct tcp_connection* tcpconn_new(int sock, const union sockaddr_union* 
 	lock_release(tcp_connections_lock);
 	counted = 1;
 
-	c=(struct tcp_connection*)shm_malloc(sizeof(struct tcp_connection));
+	c = (flags & F_CONN_TAKEOVER) ? tcp_spare_get(si->proto) : NULL;
+	if (!c)
+		c = tcpconn_alloc(si->proto);
 	if (c==0){
 		LM_ERR("shared memory allocation failure\n");
 		goto error_count;
 	}
-	memset(c, 0, sizeof(struct tcp_connection)); /* zero init */
 	c->fd=sock;
 	if (lock_init(&c->write_lock)==0){
 		LM_ERR("init lock failed\n");
@@ -1216,19 +1321,6 @@ static struct tcp_connection* tcpconn_new(int sock, const union sockaddr_union* 
 	c->hist = sh_push(c, con_hist);
 #endif
 
-	if (protos[si->proto].net.stream.async_chunks) {
-		c->async = shm_malloc(sizeof(struct tcp_async_data) +
-				protos[si->proto].net.stream.async_chunks *
-				sizeof(struct tcp_async_chunk));
-		if (c->async) {
-			c->async->allocated = protos[si->proto].net.stream.async_chunks;
-			c->async->oldest = 0;
-			c->async->pending = 0;
-		} else {
-			LM_ERR("could not allocate async data for con!\n");
-			goto error;
-		}
-	}
 	if (sock >= 0) {
 		if (protos[si->proto].net.stream.conn.init &&
 				protos[si->proto].net.stream.conn.init(c) < 0) {
@@ -1243,6 +1335,8 @@ static struct tcp_connection* tcpconn_new(int sock, const union sockaddr_union* 
 error:
 	lock_destroy(&c->write_lock);
 error0:
+	if (c->async)
+		shm_free(c->async);
 	shm_free(c);
 error_count:
 	if (counted) {
@@ -1286,6 +1380,13 @@ struct tcp_connection* tcp_conn_create(const union sockaddr_union* su,
 }
 
 
+/* must be called before closing the fd of a connection, by TCP main */
+static inline void tcp_tko_closing(struct tcp_connection *c)
+{
+	if (c->tko && is_tcp_main && tcp_tko->closing)
+		tcp_tko->closing(c);
+}
+
 static inline void tcpconn_destroy(struct tcp_connection* tcpconn)
 {
 	int fd;
@@ -1302,6 +1403,7 @@ static inline void tcpconn_destroy(struct tcp_connection* tcpconn)
 		 * from the TCP_MAIN reactor when handling connectioned received
 		 * from a worker; and we generate the CLOSE reports from WORKERs */
 		hashed = (tcpconn->flags & F_CONN_HASHED);
+		tcp_tko_closing(tcpconn);
 		_tcpconn_rm(tcpconn, hashed ? 0 : 1);
 		if (fd >= 0)
 			close(fd);
@@ -1362,6 +1464,9 @@ static inline int tcp_set_nonblock(int fd)
 
 	return 0;
 }
+
+/* result of a write job which was suspended by the takeover hooks */
+#define TCP_WRITE_HELD	2
 
 static void tcp_push_done_job(struct tcp_job *job)
 {
@@ -1472,6 +1577,8 @@ static void *tcp_thread_routine(void *arg)
 				job->resp = -2;
 			} else if (protos[conn->type].net.stream.read) {
 				job->resp = protos[conn->type].net.stream.read(conn, &job->ret);
+				if (tcp_tko && job->resp >= 0 && conn->state == S_CONN_OK)
+					tcp_tko->progress(conn, TCP_TKO_RX);
 			} else {
 				LM_ERR("missing stream.read callback for proto %d\n", conn->type);
 				job->ret = -1;
@@ -1484,9 +1591,23 @@ static void *tcp_thread_routine(void *arg)
 					job->resp = -1;
 					goto done_job;
 				}
+				if (conn->tko && tcp_tko->hold) {
+					/* if suspended, the write keeps its reference and it may
+					 * be resumed and completed before this job is */
+					TCPCONN_LOCK(conn->id);
+					conn->refcnt++;
+					TCPCONN_UNLOCK(conn->id);
+					if (tcp_tko->hold(conn)) {
+						job->resp = TCP_WRITE_HELD;
+						goto done_job;
+					}
+					tcpconn_put(conn);
+				}
 				lock_get(&conn->write_lock);
 				job->resp = protos[conn->type].net.stream.write(conn, conn->fd);
 				lock_release(&conn->write_lock);
+				if (conn->tko && job->resp >= 0 && conn->state == S_CONN_OK)
+					tcp_tko->progress(conn, TCP_TKO_TX);
 				job->ret = (job->resp < 0) ? -1 : 0;
 			} else {
 				LM_ERR("missing stream.write callback for proto %d\n", conn->type);
@@ -1495,8 +1616,10 @@ static void *tcp_thread_routine(void *arg)
 			}
 		} else if (job->op == TCP_RUN_JOB) {
 			job->ret = job->run ? job->run(job->data) : -1;
-			thread_free(job);
-			continue;
+			if (!job->done) {
+				thread_free(job);
+				continue;
+			}
 		} else {
 			LM_ERR("unknown TCP job op %d\n", job->op);
 			job->ret = -1;
@@ -1714,7 +1837,8 @@ int tcp_async_write_job(struct tcp_connection *tcpconn)
 	return 0;
 }
 
-int tcp_run_task(tcp_thread_job_f run, void *data)
+static int tcp_queue_task(tcp_thread_job_f run, void (*done)(void *),
+		void *data)
 {
 	struct tcp_job *job;
 
@@ -1723,6 +1847,8 @@ int tcp_run_task(tcp_thread_job_f run, void *data)
 
 	if (!tcp_threads_active()) {
 		run(data);
+		if (done)
+			done(data);
 		return 0;
 	}
 
@@ -1735,6 +1861,7 @@ int tcp_run_task(tcp_thread_job_f run, void *data)
 	job->conn = NULL;
 	job->op = TCP_RUN_JOB;
 	job->run = run;
+	job->done = done;
 	job->data = data;
 	job->resp = 0;
 	job->ret = -1;
@@ -1750,6 +1877,11 @@ int tcp_run_task(tcp_thread_job_f run, void *data)
 	cond_unlock(&tcp_write_queue->cond);
 
 	return 0;
+}
+
+int tcp_run_task(tcp_thread_job_f run, void *data)
+{
+	return tcp_queue_task(run, NULL, data);
 }
 
 static inline int tcp_queue_write_job(struct tcp_connection *tcpconn)
@@ -1825,6 +1957,13 @@ static inline void tcp_complete_write(struct tcp_job *job)
 
 	tcpconn = job->conn;
 
+	/* the suspended write has its own reference: if the connection is broken,
+	 * it is cleaned up after the takeover hooks resume the write */
+	if (job->resp == TCP_WRITE_HELD && tcpconn->state != S_CONN_OK) {
+		tcpconn_put(tcpconn);
+		return;
+	}
+
 	if (job->resp < 0 || tcpconn->state == S_CONN_BAD) {
 		tcp_fail_conn(tcpconn, "Write error", 1);
 		return;
@@ -1840,6 +1979,12 @@ static inline void tcp_complete_write(struct tcp_job *job)
 			return;
 		}
 		tcpconn->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
+	}
+
+	/* still queued for writing, until the takeover hooks resume it */
+	if (job->resp == TCP_WRITE_HELD) {
+		tcpconn_put(tcpconn);
+		return;
 	}
 
 	if (job->resp == 1) {
@@ -1888,7 +2033,9 @@ static inline int handle_tcp_notify(int fd)
 		LM_ERR("failed to read TCP IO notify fd: %s\n", strerror(errno));
 
 	while ((job = tcp_pop_done_job()) != NULL) {
-		if (job->op == TCP_READ_JOB)
+		if (job->op == TCP_RUN_JOB)
+			job->done(job->data);
+		else if (job->op == TCP_READ_JOB)
 			tcp_complete_read(job);
 		else
 			tcp_complete_write(job);
@@ -2199,6 +2346,7 @@ static inline void __tcpconn_lifetime(int shutdown)
 							reactor_del_all( fd, -1, IO_FD_CLOSING);
 							c->main_flags |= F_TCP_MAIN_REMOVED;
 						}
+						tcp_tko_closing(c);
 						close(fd);
 						c->fd = -1;
 						}
@@ -2259,6 +2407,13 @@ static void tcp_main_server(void)
 		goto error;
 	}
 
+	if (tcp_tko && tcp_tko->main_init && tcp_tko->main_init() < 0) {
+		LM_ERR("failed to initialize connection takeover\n");
+		goto error;
+	}
+	if (tcp_tko)
+		tcp_enlarge_dispatch();
+
 	if (tcp_pool_init() < 0)
 		goto error;
 
@@ -2275,6 +2430,193 @@ error:
 	exit(-1);
 }
 
+
+
+/************************ TCP connection takeover ***************************/
+
+/* continue with an incomplete message, read by somebody else */
+int tcp_tko_set_partial(struct tcp_connection *c, const str *data)
+{
+	struct tcp_req *req;
+
+	if (data->len == 0)
+		return 0;
+	if (data->len > TCP_BUF_SIZE) {
+		LM_ERR("incomplete message too large (%d)\n", data->len);
+		return -1;
+	}
+	req = tcp_conn_get_req(c);
+	if (!req)
+		return -1;
+	memcpy(req->buf, data->s, data->len);
+	init_tcp_req(req, data->len);
+	c->msg_attempts = 1;
+	tcp_conn_set_msg_read_timeout(c);
+	return 0;
+}
+
+struct tcp_connection *tcp_tko_adopt(int fd, const union sockaddr_union *remote,
+		const struct socket_info *si, const struct tcp_tko_proto *p,
+		unsigned int lifetime)
+{
+	struct tcp_connection *c;
+	struct tcp_conn_profile prof;
+	int sndbuf;
+	socklen_t len = sizeof sndbuf;
+
+	if (!protos[si->proto].net.stream.conn.tko_import) {
+		LM_ERR("%s connections cannot be taken over\n", protos[si->proto].name);
+		return NULL;
+	}
+
+	/* an accepted socket gets this from its listener; without it, looking for the
+	 * largest buffer takes tens of system calls (the kernel doubles the value) */
+	if (getsockopt(si->socket, SOL_SOCKET, SO_SNDBUF, &sndbuf, &len) == 0) {
+		sndbuf /= 2;
+		setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
+	}
+
+	tcp_con_get_profile(remote, &si->su, si->proto, &prof);
+	if (tcp_init_sock_opt(fd, &prof, si->flags, si->tos) < 0) {
+		LM_ERR("tcp_init_sock_opt failed\n");
+		return NULL;
+	}
+
+	/* as if it was accepted by us */
+	c = tcpconn_new(fd, remote, si, &prof, S_CONN_OK,
+		F_CONN_ACCEPTED|F_CONN_TAKEOVER);
+	if (!c) {
+		LM_ERR("tcpconn_new failed\n");
+		return NULL;
+	}
+
+	if (protos[c->type].net.stream.conn.tko_import(c, p) < 0) {
+		LM_ERR("failed to import the %s state\n", protos[si->proto].name);
+		c->fd = -1; /* do not touch the peer; still belongs to the caller */
+		_tcpconn_rm(c, 1);
+		return NULL;
+	}
+
+	tcp_conn_set_lifetime(c, lifetime);
+	if (!c->msg_attempts)
+		c->timeout = c->lifetime;
+	c->refcnt++; /* released by tcp_tko_start() */
+	return c;
+}
+
+int tcp_tko_run(int (*run)(void *data), void (*done)(void *data), void *data)
+{
+	return tcp_queue_task(run, done, data);
+}
+
+int tcp_tko_threads(void)
+{
+	return tcp_threads_active() ? tcp_pool.threads_no : 1;
+}
+
+int tcp_tko_start(struct tcp_connection *c, const unsigned short *aliases,
+		int aliases_no)
+{
+	int i;
+
+	/* the others can use it from now on */
+	tcpconn_add(c);
+	for (i = 0; i < aliases_no; i++)
+		if (tcpconn_add_alias(NULL, c->id, aliases[i], c->type) < 0)
+			LM_ERR("failed to restore alias port %d\n", aliases[i]);
+
+	if (reactor_add_reader(c->fd, F_TCPCONN, RCT_PRIO_NET, c) < 0) {
+		LM_ERR("failed to add TCP conn to reactor\n");
+		tcp_fail_conn(c, "Failed to arm read", 0);
+		return -1;
+	}
+	c->main_flags &= ~F_TCP_MAIN_REMOVED_READ;
+	/* messages waiting to be written; it takes over our reference */
+	if (c->async && c->async->pending && tcp_async_write_job(c) == 0)
+		return 0;
+	tcpconn_put(c);
+	return 0;
+}
+
+int tcp_tko_detach(struct tcp_connection *c)
+{
+	int r;
+
+	TCPCONN_LOCK(c->id);
+	if (c->refcnt != 0 || c->state != S_CONN_OK || c->write_queued ||
+	(c->main_flags & F_TCP_MAIN_READ_QUEUED) ||
+	(c->async && c->async->pending) || !(c->flags & F_CONN_HASHED)) {
+		TCPCONN_UNLOCK(c->id);
+		return -1;
+	}
+
+	/* nobody can get to it from now on */
+	tcpconn_listrm(TCP_PART(c->id).tcpconn_id_hash[c->id_hash], c,
+		id_next, id_prev);
+	for (r = 0; r < c->aliases; r++)
+		tcpconn_listrm(TCP_PART(c->id).tcpconn_aliases_hash[
+			c->con_aliases[r].hash], &c->con_aliases[r], next, prev);
+	c->flags &= ~F_CONN_HASHED;
+	TCPCONN_UNLOCK(c->id);
+
+	if ((c->main_flags & F_TCP_MAIN_REMOVED) != F_TCP_MAIN_REMOVED) {
+		reactor_del_all(c->fd, -1, IO_FD_CLOSING);
+		c->main_flags |= F_TCP_MAIN_REMOVED;
+	}
+	return 0;
+}
+
+int tcp_tko_broken(struct tcp_connection *c)
+{
+	return c->state != S_CONN_OK;
+}
+
+void tcp_tko_abandon(struct tcp_connection *c, int mark)
+{
+	struct sockaddr sa = {.sa_family = AF_UNSPEC};
+
+	TCPCONN_LOCK(c->id);
+	/* tells the peer about it; from now on, reading and writing fail */
+	tcp_tko_set_mark(c->fd, mark);
+	if (connect(c->fd, &sa, sizeof sa) < 0) {
+		LM_ERR("cannot reset connection %u: %s (%d)\n", c->id,
+			strerror(errno), errno);
+		tcp_tko_disable(c->fd);
+	}
+	c->lifetime = 0;
+	c->timeout = 0;
+	c->state = S_CONN_BAD;
+	TCPCONN_UNLOCK(c->id);
+}
+
+void tcp_tko_drop(struct tcp_connection *c)
+{
+	if (c->fd >= 0)
+		close(c->fd);
+	/* without a socket, the protocols do not try to notify the peer */
+	c->fd = -1;
+	_tcpconn_rm(c, 1);
+}
+
+int tcp_tko_queue_write(struct tcp_connection *c)
+{
+	TCPCONN_LOCK(c->id);
+	c->refcnt++;
+	TCPCONN_UNLOCK(c->id);
+	/* takes over the reference */
+	if (tcp_async_write_job(c) < 0) {
+		tcpconn_put(c);
+		return -1;
+	}
+	return 0;
+}
+
+void tcp_tko_resume(struct tcp_connection *c)
+{
+	cond_lock(&tcp_write_queue->cond);
+	tcp_push_shared_write_conn_locked(c);
+	cond_unlock(&tcp_write_queue->cond);
+}
 
 
 /**************************** Control functions ******************************/

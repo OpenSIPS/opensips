@@ -27,6 +27,7 @@
 #define _API_PROTO_NET_H_
 
 #include "tcp_conn_defs.h"
+#include "tcp_takeover.h"
 
 /* api_proto_net flags */
 #define PROTO_NET_USE_TCP	(1<<0) /* set by proto's that are based on TCP */
@@ -86,6 +87,9 @@ struct api_proto_net {
 				proto_net_stream_conn_clean_f  clean;
 				proto_net_stream_extra_match_f match;
 				proto_net_stream_conn_dump_f dump;
+				/* connection takeover, see tcp_takeover.h */
+				proto_net_stream_tko_export_f tko_export;
+				proto_net_stream_tko_import_f tko_import;
 			} conn;
 		} stream;
 	};

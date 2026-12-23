@@ -75,7 +75,7 @@ struct sip_msg;
 	}while(0)
 
 #define trim_r( _mystr ) \
-	do{	static char _c; \
+	do{	char _c; \
 		while( ((_mystr).len) && ( ((_c=(_mystr).s[(_mystr).len-1]))==0 ||\
 									_c=='\r' || _c=='\n' ) \
 				) \

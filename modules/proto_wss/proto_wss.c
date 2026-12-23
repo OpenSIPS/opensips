@@ -57,6 +57,9 @@ struct tls_mgm_binds tls_mgm_api;
 /* parameters*/
 int wss_max_msg_chunks = TCP_CHILD_MAX_MSG_CHUNK;
 
+/* how many writes may be pending on a connection, 0 for the default */
+static int wss_async_max_postponed_chunks;
+
 static int wss_hs_read_tout = 100;
 static int wss_hs_tls_tout = 100;
 static int wss_send_tout = 100;
@@ -136,6 +139,8 @@ static const param_export_t params[] = {
 	/* XXX: should we drop the ws prefix? */
 	{ "wss_port",           INT_PARAM, &wss_port           },
 	{ "wss_max_msg_chunks", INT_PARAM, &wss_max_msg_chunks },
+	{ "wss_async_max_postponed_chunks", INT_PARAM,
+		&wss_async_max_postponed_chunks },
 	{ "wss_resource",       STR_PARAM, &wss_resource.s     },
 	{ "wss_send_timeout",   INT_PARAM, &wss_send_tout      },
 	{ "require_origin",     INT_PARAM, &wss_require_origin },
@@ -192,6 +197,25 @@ struct module_exports exports = {
 
 
 
+static int proto_wss_tko_export(struct tcp_connection *c, int what,
+		struct tcp_tko_proto *p)
+{
+	int ret;
+
+	ret = ws_tko_export(c, &p->plain, what);
+	if (ret != 1)
+		return ret;
+	return tls_mgm_api.tls_tko_export(c, what, p);
+}
+
+static int proto_wss_tko_import(struct tcp_connection *c,
+		const struct tcp_tko_proto *p)
+{
+	if (tls_mgm_api.tls_tko_import(c, p) < 0)
+		return -1;
+	return ws_tko_import(c, &p->plain);
+}
+
 static int proto_wss_init(struct proto_info *pi)
 {
 	pi->id					= PROTO_WSS;
@@ -206,10 +230,14 @@ static int proto_wss_init(struct proto_info *pi)
 	pi->net.flags			= PROTO_NET_USE_TCP | PROTO_NET_SUPPORTS_PROXY;
 	pi->net.stream.read		= wss_read_req;
 	pi->net.stream.write		= wss_async_write;
+	if (wss_async_max_postponed_chunks > 0)
+		pi->net.stream.async_chunks = wss_async_max_postponed_chunks;
 
 	pi->net.stream.conn.init	= wss_conn_init;
 	pi->net.stream.conn.connect	= wss_conn_connect;
 	pi->net.stream.conn.clean	= ws_conn_clean;
+	pi->net.stream.conn.tko_export	= proto_wss_tko_export;
+	pi->net.stream.conn.tko_import	= proto_wss_tko_import;
 	pi->net.stream.conn.dump	= tls_shared_info_dump;
 	if (cert_check_on_conn_reusage)
 		pi->net.stream.conn.match	= tls_conn_extra_match;
@@ -656,6 +684,9 @@ static int wss_async_write(struct tcp_connection* con, int fd)
 	int n;
 	struct tcp_async_chunk *chunk;
 
+	if (ws_drop_early_chunks(con))
+		return 0;
+
 	n = tls_mgm_api.tls_fix_read_conn(con, fd, wss_hs_tls_tout, t_dst, 0);
 	if (n < 0) {
 		LM_ERR("failed to do pre-tls handshake!\n");
@@ -671,7 +702,7 @@ static int wss_async_write(struct tcp_connection* con, int fd)
 		LM_DBG("Trying to send %d bytes from chunk %p in conn %p - %d %d \n",
 				chunk->len, chunk, con, chunk->ticks, get_ticks());
 
-		n = ws_req_write(con, fd, chunk->buf, chunk->len);
+		n = ws_chunk_write(con, fd, chunk);
 		if (n < 0) {
 			return -1;
 		}
