@@ -406,6 +406,7 @@ int main(int argc, char** argv)
 	unsigned int seed;
 	int rfd;
 	int procs_no;
+	struct passwd *pw;
 
 	/*init*/
 	ret=-1;
@@ -810,6 +811,24 @@ try_again:
 	if (create_status_pipe() < 0) {
 		LM_ERR("failed to create status pipe\n");
 		goto error;
+	}
+
+	/* Resolve memberships before daemonize() can enter a chroot. */
+	if (user_id && (uid_t)user_id != getuid()) {
+		pw = getpwuid(user_id);
+		if (!group_id) {
+			if (!pw) {
+				LM_CRIT("cannot determine primary group for uid %d; specify -g\n",
+					user_id);
+				goto error;
+			}
+			group_id = pw->pw_gid;
+		}
+		if (pw ? initgroups(pw->pw_name, group_id) : setgroups(0, NULL)) {
+			LM_CRIT("cannot set supplementary groups for uid %d: %s\n",
+				user_id, strerror(errno));
+			goto error;
+		}
 	}
 
 	if (testing_framework)
