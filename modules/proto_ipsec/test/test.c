@@ -202,6 +202,51 @@ static struct ipsec_ctx *test_ipsec_ctx(struct ipsec_user **user,
 	return ctx;
 }
 
+/* a restored association names the SPIs it was given: they have to stay
+ * inside the SPI map, whose entries are the [min_spi, max_spi] range */
+static void test_ipsec_spi_range(void)
+{
+	str ck = str_init("0123456789abcdef0123456789abcdef");
+	str ik = str_init("fedcba9876543210fedcba9876543210");
+	struct socket_info *ss, *sc;
+	struct ipsec_ctx *ctx;
+	sec_agree_body_t sa;
+	struct ip_addr ip;
+
+	ss = test_ipsec_socket(5100);
+	sc = test_ipsec_socket(5101);
+	if (!ss || !sc || test_ip("127.0.0.1", &ip) < 0) {
+		ok(0, "no IPSec listeners for the SPI range test");
+		return;
+	}
+
+	memset(&sa, 0, sizeof sa);
+	sa.mechanism = SEC_AGREE_MECHANISM_IPSEC_3GPP;
+	sa.ts3gpp.alg_str = str_init("hmac-sha-1-96");
+
+	/* both ends of the map are usable */
+	ctx = ipsec_ctx_new(&sa, &ip, ss, sc, &ck, &ik,
+			ipsec_min_spi, ipsec_max_spi);
+	ok(ctx != NULL, "the first and the last SPI of the map are accepted");
+	if (ctx) {
+		ok(ctx->me.spi_c == ipsec_min_spi && ctx->me.spi_s == ipsec_max_spi,
+				"the association keeps the SPIs it was given");
+		IPSEC_CTX_UNREF(ctx);
+	}
+
+	/* one past either end is outside the map; the SPI next to it is in range,
+	 * so only the out-of-range one can refuse the association */
+	ctx = ipsec_ctx_new(&sa, &ip, ss, sc, &ck, &ik,
+			ipsec_max_spi + 1, ipsec_min_spi);
+	ok(ctx == NULL, "an SPI past the end of the map is refused");
+	IPSEC_CTX_UNREF(ctx);
+
+	ctx = ipsec_ctx_new(&sa, &ip, ss, sc, &ck, &ik,
+			ipsec_min_spi, ipsec_min_spi - 1);
+	ok(ctx == NULL, "an SPI below the start of the map is refused");
+	IPSEC_CTX_UNREF(ctx);
+}
+
 /* every ctx lookup hands a reference to the caller: releasing it must leave
  * the references of the user list and of the tmp list in place */
 static void test_ipsec_ctx_lookup_ref(void)
@@ -373,6 +418,7 @@ void mod_tests(void)
 	test_ipsec_middle("2001:db8::10", "2001:db8:1::10", "2001:db8:2::10");
 	test_ipsec_same_ip("192.0.2.10");
 	test_ipsec_same_ip("2001:db8::10");
+	test_ipsec_spi_range();
 	test_ipsec_ctx_lookup_ref();
 	test_ipsec_ctx_release_tmp();
 	test_ipsec_ctx_confirmed_tmp();
