@@ -22,6 +22,7 @@
 
 #include "../parse_uri.h"
 #include "../parse_via.h"
+#include "../parse_call_info.h"
 #include "../../mem/mem.h"
 
 #include "test_parse_qop.h"
@@ -359,12 +360,50 @@ void test_parse_via_quoted_comma(void)
 }
 
 
+/* a ',' inside a quoted param value or a <URI> does not split Call-Info */
+void test_parse_call_info_quoted_comma(void)
+{
+	char buf[] = "INVITE sip:a@example.com SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 10.0.0.1;branch=z9hG4bKx\r\n"
+		"Call-Info: <sip:info@example.com>;purpose=icon;"
+		"x-meta=\"one,two\", <sip:b@example.com>\r\n"
+		"Call-Info: <http://example.com/a,b>;x=\"q\\\",r\";purpose=info\r\n"
+		"\r\n";
+	struct sip_msg msg;
+	struct call_info_body *ci, *ci2;
+
+	memset(&msg, 0, sizeof msg);
+	msg.buf = buf;
+	msg.len = sizeof buf - 1;
+
+	ok(parse_msg(msg.buf, msg.len, &msg) == 0, "callinfo-quoted-comma-0");
+	ok(parse_call_info_header(&msg) == 0, "callinfo-quoted-comma-1");
+
+	ci = msg.call_info ? msg.call_info->parsed : NULL;
+	ok(ci && ci->next && !ci->next->next, "callinfo-quoted-comma-2");
+	ok(ci && ci->call_info_body.last_param &&
+		str_match(&ci->call_info_body.last_param->value,
+		const_str("one,two")), "callinfo-quoted-comma-3");
+
+	ci2 = msg.call_info && msg.call_info->sibling ?
+		msg.call_info->sibling->parsed : NULL;
+	ok(ci2 && !ci2->next && str_match(&ci2->call_info_body.uri,
+		const_str("http://example.com/a,b")), "callinfo-quoted-comma-4");
+	ok(ci2 && ci2->call_info_body.last_param &&
+		str_match(&ci2->call_info_body.last_param->name,
+		const_str("purpose")), "callinfo-quoted-comma-5");
+
+	free_sip_msg(&msg);
+}
+
+
 void test_parser(void)
 {
 	test_parse_uri();
 	test_trim_user_params();
 	test_parse_msg();
 	test_parse_via_quoted_comma();
+	test_parse_call_info_quoted_comma();
 	test_parse_qop_val();
 	test_parse_fcaps();
 	test_parse_sst();
