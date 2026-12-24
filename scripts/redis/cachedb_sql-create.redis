@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:cachedb __idxok "keyname"
+HSET schema:cachedb __format 2 __cols "id keyname value counter expires" __pk id id int,auto,unsigned keyname string value string counter int expires int,unsigned __default:counter "0" __default:expires "0" __index "keyname"
+HSET version:cachedb table_name cachedb table_version 2

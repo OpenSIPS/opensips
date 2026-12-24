@@ -55,8 +55,10 @@
 # distributions ship: they are built only "--with nats", and are never part
 # of opensips-modules-contrib.
 %global NATS_CONTRIB_MODULES nats event_nats cachedb_nats cachedb_nats_fts nats_consumer
-%global STANDALONE_CONTRIB_MODULES http_health %{?_with_nats:%{NATS_CONTRIB_MODULES}}
-%global SKIP_CONTRIB_MODULES %{!?_with_nats:%{NATS_CONTRIB_MODULES}}
+#
+# db_redis needs hiredis, like cachedb_redis: it is built whenever that module is.
+%global STANDALONE_CONTRIB_MODULES http_health %{?_with_cachedb_redis:db_redis} %{?_with_nats:%{NATS_CONTRIB_MODULES}}
+%global SKIP_CONTRIB_MODULES %{!?_with_cachedb_redis:db_redis} %{!?_with_nats:%{NATS_CONTRIB_MODULES}}
 
 # Database backends shipped as opensips-dbschema-<backend> packages.
 %global DBSCHEMA_MODULES berkeley mysql postgres sqlite
@@ -229,6 +231,29 @@ Requires: %{name}-module-contrib-nats = %{version}-%{release}
 
 %description -n %{name}-module-contrib-nats-consumer
 This package contains only the nats_consumer contrib module for OpenSIPS.
+%endif
+
+%if 0%{?_with_cachedb_redis:1}
+%package -n %{name}-module-contrib-db-redis
+Summary: OpenSIPS db_redis contrib module
+Group: System Environment/Daemons
+Requires: %{name} = %{version}-%{release}
+
+%description -n %{name}-module-contrib-db-redis
+This package contains only the db_redis contrib module for OpenSIPS: a DB
+backend that stores tables in a Redis server or Redis Cluster.
+
+%package -n %{name}-dbschema-redis
+Summary:  Redis database schema for OpenSIPS
+Group:    System Environment/Daemons
+
+%description -n %{name}-dbschema-redis
+OpenSIPS is a very fast and flexible SIP (RFC3261)
+server. Written entirely in C, OpenSIPS can handle thousands calls
+per second even on low-budget hardware.
+.
+This package provides the db_redis table schema files for OpenSIPS, to be
+loaded with redis-cli.
 %endif
 
 %if 0%{?_with_auth_jwt:1}
@@ -2128,6 +2153,13 @@ LOCALBASE=/usr NICER=0 CFLAGS="%{optflags}" LDFLAGS="%{?__global_ldflags}" %{__m
   modules_dir=%{_lib}/%{name}/modules \
   doc_dir=share/doc/%{name}
 
+%if 0%{?_with_cachedb_redis:1}
+%{__make} install-modules-dbschema LIBDIR=%{_lib} \
+  modules="modules-contrib/db_redis" \
+  basedir=%{buildroot} prefix=%{_prefix} \
+  cfg_prefix=%{buildroot} cfg_target=%{_sysconfdir}/opensips/
+%endif
+
 # Generate the dependency-free contrib package manifest. Modules listed in
 # STANDALONE_CONTRIB_MODULES must have opensips-module-contrib-<module>
 # declarations and explicit package file lists below.
@@ -2493,6 +2525,17 @@ fi
 %files -n %{name}-module-contrib-nats-consumer
 %{_libdir}/opensips/modules/nats_consumer.so
 %doc docdir/README.nats_consumer
+%endif
+
+%if 0%{?_with_cachedb_redis:1}
+%files -n %{name}-module-contrib-db-redis
+%{_libdir}/opensips/modules/db_redis.so
+%doc docdir/README.db_redis
+
+%files -n %{name}-dbschema-redis
+%dir %{_datadir}/opensips/redis
+%{_datadir}/opensips/redis/*.redis
+%{_datadir}/opensips/redis/README
 %endif
 
 %if 0%{?_with_auth_jwt:1}

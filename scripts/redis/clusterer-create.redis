@@ -1,0 +1,7 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:clusterer __idxok "cluster_id"
+HSET schema:clusterer __format 2 __cols "id cluster_id node_id url state no_ping_retries priority sip_addr flags description" __pk id id int,auto cluster_id int node_id int url string state int no_ping_retries int priority int sip_addr string,null flags string,null description string,null __default:state "1" __default:no_ping_retries "3" __default:priority "50" __index "cluster_id"
+HSET version:clusterer table_name clusterer table_version 4
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:clusterer_bridge __idxok "cluster_a"
+HSET schema:clusterer_bridge __format 2 __cols "id cluster_a cluster_b send_shtag dst_node_csv" __pk id id int,auto cluster_a int cluster_b int send_shtag string dst_node_csv string,null __index "cluster_a"
+HSET version:clusterer_bridge table_name clusterer_bridge table_version 1

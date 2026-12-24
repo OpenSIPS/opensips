@@ -1,0 +1,4 @@
+HSET schema:version __format 2 __cols "table_name table_version" __pk table_name table_name string table_version int,unsigned __default:table_version "0"
+EVAL "if redis.call('EXISTS',KEYS[1])==0 then redis.call('HSET',KEYS[1],unpack(ARGV)) end return 1" 1 schema:closeddial __idxok "username cd_username group_id"
+HSET schema:closeddial __format 2 __cols "id username domain cd_username cd_domain group_id new_uri" __pk id id int,auto,unsigned username string domain string cd_username string cd_domain string group_id string new_uri string __default:username "" __default:domain "" __default:cd_username "" __default:cd_domain "" __default:group_id "" __default:new_uri "" __index "username cd_username group_id"
+HSET version:closeddial table_name closeddial table_version 1
