@@ -50,6 +50,7 @@ int parse_call_info_header( struct sip_msg *msg )
     void **parsed;
     char *tmp, *end, *start;
     unsigned int len;
+    int quoted, in_uri;
 
     if ( !msg->call_info &&
 	 (parse_headers(msg, HDR_CALL_INFO_F,0)==-1 || !msg->call_info)) {
@@ -71,8 +72,28 @@ int parse_call_info_header( struct sip_msg *msg )
     start = call_info->body.s;
     end = start + len;
     LM_DBG("parsing the whole body [%.*s]\n", len, call_info->body.s);
+    quoted = in_uri = 0;
 
     for( tmp=call_info->body.s; tmp<=end; tmp++) {
+	/* a ',' inside a <URI> or a quoted-string does not separate values */
+	if (tmp < end) {
+	    if (in_uri) {
+		if (*tmp == '>')
+		    in_uri = 0;
+		continue;
+	    }
+	    if (quoted) {
+		if (*tmp == '\\' && tmp + 1 < end)
+		    tmp++;
+		else if (*tmp == '"')
+		    quoted = 0;
+		continue;
+	    }
+	    if (*tmp == '"')
+		quoted = 1;
+	    else if (*tmp == '<')
+		in_uri = 1;
+	}
         if (*tmp == ',' || tmp==end) {
 	    LM_DBG("[%.*s]\n",(int)(tmp-start),start);
 
