@@ -258,7 +258,7 @@ str* _client_new(client_info_t* ci,b2b_notify_t b2b_cback,
 	 * the reply may have already been handled by another process, which
 	 * replaces (and frees) the dlg, so look up the current record */
 	B2BE_LOCK_GET(client_htable, hash_index);
-	dlg = b2b_search_htable(client_htable, hash_index, local_index);
+	dlg = b2b_search_htable_key(client_htable, hash_index, local_index, callid);
 	if (dlg)
 		dlg->send_sock = td.send_sock;
 	B2BE_LOCK_RELEASE(client_htable, hash_index);
