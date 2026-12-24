@@ -138,9 +138,11 @@
 			lock_stop_read(rtpe_lock); \
 	} while (0)
 
-#define RTPE_IO_ERROR_CLOSE(_fd) \
+/* _err is the errno of the failed call, saved before any logging, which
+ * may change errno */
+#define RTPE_IO_ERROR_CLOSE(_fd, _err) \
 	do { \
-		if (errno == EPIPE || errno == EBADF) { \
+		if ((_err) == EPIPE || (_err) == EBADF) { \
 			LM_INFO("Closing rtpengine socket %d\n", (_fd)); \
 			close((_fd)); \
 			(_fd) = -1; \
@@ -2880,7 +2882,14 @@ static bencode_item_t *rtpe_function_call(bencode_buffer_t *bencbuf, struct sip_
 		 */
 		if (spvar && (socket_val.rs.len > 0)) {
 			LM_DBG("Sending command [%d] to RTPEngine socket: [%.*s] set id: [%d]\n", op, (int)(socket_val.rs.len), (char *)(socket_val.rs.s), set->id_set);
-			node = lookup_rtpe_node(set, &socket_val.rs);
+			/* the node may come from a reload this process has not applied yet,
+			 * with no socket of its own in rtpe_socks[] */
+			if (my_version != *list_version && update_rtpengines(0) < 0) {
+				LM_ERR("cannot update rtpengines list\n");
+				node = NULL;
+			} else {
+				node = lookup_rtpe_node(set, &socket_val.rs);
+			}
 			socket_val.rs.s = NULL;
 			socket_val.rs.len = 0;
 			if (node && ((node->rn_disabled = rtpe_test(node, node->rn_disabled, 0)) ||
@@ -3138,7 +3147,7 @@ static char *
 send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 {
 	struct sockaddr_un addr;
-	int fd, len, i, vcnt;
+	int fd, len, i, vcnt, err;
 	int max_vcnt=OSIP_IOV_MAX;
 	char *cp;
 	static char buf[RTPENGINE_BUF_SIZE];
@@ -3227,15 +3236,16 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 			while ((poll(fds, 1, 0) == 1) &&
 				((fds[0].revents & POLLIN) != 0)) {
 				if (fds[0].revents & (POLLERR|POLLNVAL|POLLHUP)) {
+					err = errno;
 					LM_WARN("error on rtpengine socket %d!\n", rtpe_socks[node->idx]);
-					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 					break;
 				}
 				fds[0].revents = 0;
 				if (recv(rtpe_socks[node->idx], buf, sizeof(buf) - 1, 0) < 0 &&
-						errno != EINTR) {
-					LM_WARN("error while draining rtpengine %d!\n", errno);
-					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+						(err = errno) != EINTR) {
+					LM_WARN("error while draining rtpengine %d!\n", err);
+					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 					break;
 				}
 			}
@@ -3257,9 +3267,10 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 				len = writev(rtpe_socks[node->idx], v, vcnt);
 			} while (len == -1 && (errno == EINTR || errno == ENOBUFS || errno == EMSGSIZE));
 			if (len <= 0) {
+				err = errno;
 				LM_ERR("can't send (#%d iovec buffers) command to a RTP proxy (%d:%s)\n",
-						vcnt, errno, strerror(errno));
-				RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+						vcnt, err, strerror(err));
+				RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 				continue;
 			}
 			while ((poll(fds, 1, rtpengine_tout * 1000) == 1) &&
@@ -3268,8 +3279,9 @@ send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, int *outlen)
 					len = recv(rtpe_socks[node->idx], buf, sizeof(buf)-1, 0);
 				} while (len == -1 && errno == EINTR);
 				if (len <= 0) {
+					err = errno;
 					LM_ERR("can't read reply from a RTP proxy\n");
-					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 					continue;
 				}
 				node->rn_last_ticks = get_ticks();
@@ -3642,7 +3654,7 @@ enum async_ret_code timeout_async_send_rtpe_command(int fd, struct sip_msg *msg,
 static int start_async_send_rtpe_command(struct rtpe_node *node, bencode_item_t *dict, char* cookie, enum async_ret_code *out_fd)
 {
 	struct sockaddr_un addr;
-	int fd=-1, len, vcnt;
+	int fd=-1, len, vcnt, err;
 	char buf[0x10000];
 	struct pollfd fds[1];
 	struct iovec *v;
@@ -3693,14 +3705,15 @@ static int start_async_send_rtpe_command(struct rtpe_node *node, bencode_item_t 
 			while ((poll(fds, 1, 0) == 1) &&
 			((fds[0].revents & POLLIN) != 0)) {
 				if (fds[0].revents & (POLLERR|POLLNVAL|POLLHUP)) {
+					err = errno;
 					LM_WARN("error on rtpengine socket %d!\n", rtpe_socks[node->idx]);
-					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 					break;
 				}
 				fds[0].revents = 0;
-				if (recv(rtpe_socks[node->idx], buf, sizeof(buf) - 1, 0) < 0 &&	errno != EINTR) {
-					LM_WARN("error while draining rtpengine %d!\n", errno);
-					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx]);
+				if (recv(rtpe_socks[node->idx], buf, sizeof(buf) - 1, 0) < 0 &&	(err = errno) != EINTR) {
+					LM_WARN("error while draining rtpengine %d!\n", err);
+					RTPE_IO_ERROR_CLOSE(rtpe_socks[node->idx], err);
 					break;
 				}
 			}
@@ -3728,10 +3741,11 @@ static int start_async_send_rtpe_command(struct rtpe_node *node, bencode_item_t 
 		} while (len == -1 && (errno == EINTR || errno == ENOBUFS || errno == EMSGSIZE));
 
 		if (len <= 0) {
+			err = errno;
 			LM_ERR("can't send command to RTP proxy %s (%d:%s)\n",node->rn_url.s,
-			errno, strerror(errno));
+			err, strerror(err));
 
-			RTPE_IO_ERROR_CLOSE(fd);
+			RTPE_IO_ERROR_CLOSE(fd, err);
 			goto badproxy;
 		}
 		*out_fd = fd;
