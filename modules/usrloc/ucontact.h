@@ -328,4 +328,8 @@ int_str_t *get_ucontact_key(ucontact_t* _ct, const str* _key);
 int_str_t *put_ucontact_key(ucontact_t* _ct, const str* _key,
                             const int_str_t* _val);
 
+/* Publish all keys under the caller's record lock. Return -1 on failure. */
+int put_ucontact_keys(ucontact_t *c, const str *keys,
+		const int_str_t *values, unsigned int count);
+
 #endif /* UCONTACT_H */

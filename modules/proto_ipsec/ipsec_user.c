@@ -250,7 +250,10 @@ static struct ipsec_user *ipsec_get_create_user(struct ipsec_map_node *node,
 	user->impu.len = impu->len;
 	memcpy(user->impu.s, impu->s, impu->len);
 	memcpy(&user->ip, ip, sizeof *ip);
-	lock_init(&user->lock);
+	if (!lock_init(&user->lock)) {
+		shm_free(user);
+		goto error;
+	}
 	user->ref = 1;
 	INIT_LIST_HEAD(&user->list);
 	INIT_LIST_HEAD(&user->sas);
@@ -462,7 +465,7 @@ struct ipsec_ctx *ipsec_get_ctx_user_port(struct ipsec_user *user, unsigned shor
 	lock_get(&user->lock);
 	list_for_each(it, &user->sas) {
 		ctx = list_entry(it, struct ipsec_ctx, list);
-		if (ctx->ue.port_s == port || ctx->ue.port_c)
+		if (ctx->ue.port_s == port || ctx->ue.port_c == port)
 			break;
 		ctx = NULL;
 	}
