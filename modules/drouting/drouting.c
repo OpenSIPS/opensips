@@ -3654,10 +3654,11 @@ no_gws:
 	/* prepare/update data for fallback */
 	if ( flags & DR_PARAM_RULE_FALLBACK ) {
 		if ( !(flags & DR_PARAM_INTERNAL_TRIGGERED) ) {
-			/* first time - we need to save some date, to be able to
-			 * do the rule fallback later in "next_gw" , but do it only if
-			 * there is room for fallback (more rules are available) */
-			if (rule_idx>0) {
+			/* first time - we need to save some data, to be able to
+			 * do the rule fallback later in "next_gw", but do it only if
+			 * there is room for fallback (more rules or a shorter prefix
+			 * are available) */
+			if (rule_idx>0 || prefix_len>0) {
 				LM_DBG("saving rule_idx %d, prefix '%.*s'\n",rule_idx,
 						prefix_len - (rule_idx?0:1), username.s);
 				val.n = rule_idx;
