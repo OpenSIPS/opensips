@@ -398,6 +398,10 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 	ctx = (*ps->param);
 	if (!rtp_relay_ctx_b2b(ctx))
 		return;
+	/* only INVITE and UPDATE negotiate media: the body of the reply to
+	 * any other request (e.g. an OPTIONS) is not an offer or an answer */
+	if (msg->REQ_METHOD != METHOD_INVITE && msg->REQ_METHOD != METHOD_UPDATE)
+		return;
 	if (parse_headers(msg, HDR_FROM_F, 0) < 0 || !msg->from ||
 			parse_from_header(msg) < 0 || !get_from(msg)->tag_value.len) {
 		LM_ERR("bad request or missing From header\n");
@@ -429,7 +433,10 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 			sess, rtp_sess_late(sess), rtp_sess_ongoing(sess), leg->index);
 
 	info.branch = sess->index;
-	if (rtp_sess_late(sess) || !rtp_sess_ongoing(sess))
+	/* once the offer was answered (e.g. in a provisional reply), the SDP
+	 * of a following reply updates that answer - it is not a new offer */
+	if (rtp_sess_late(sess) ||
+			(!rtp_sess_ongoing(sess) && !rtp_sess_pending(sess)))
 		ret = rtp_relay_offer(&info, ctx, sess, ltype, &new_body);
 	else
 		ret = rtp_relay_answer(&info, ctx, sess, ltype, &new_body);
@@ -752,6 +759,10 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		rtp_sess_set_late(sess);
 		return;
 	}
+	/* SDP in a request other than the ACK starts a new negotiation, even
+	 * after a late one */
+	if (p->req->REQ_METHOD != METHOD_ACK)
+		rtp_sess_reset_late(sess);
 	info.branch = sess->index;
 
 	LM_RTP_DBG("sess=%p late=%d ongoing=%d index=%d\n",
