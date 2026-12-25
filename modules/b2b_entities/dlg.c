@@ -27,6 +27,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <sched.h>
 #include "../../data_lump_rpl.h"
 #include "../../parser/parse_rr.h"
 #include "../../parser/contact/parse_contact.h"
@@ -75,6 +76,50 @@ static void b2b_dlg_unref(b2b_dlg_t *dlg, b2b_table htable,
 		return;
 
 	b2b_delete_record(dlg, htable, hash_index);
+}
+
+/* called with the entity hash lock held, and returns with it held.
+ * tm runs the request-in callbacks of other modules, which may enter
+ * b2b_logic and take its lock.  Drop the entity bucket first, while pinning
+ * the dialog until it is reacquired; other requests of the dialog wait in
+ * b2b_dlg_wait_newtran(), as they did for the bucket.
+ * Returns the code of t_newtran(); *deleted tells if the dialog is gone */
+static int b2b_newtran(struct sip_msg *msg, b2b_dlg_t *dlg, b2b_table htable,
+		unsigned int hash_index, int *deleted)
+{
+	int ret;
+
+	dlg->ref++;
+	dlg->newtran++;
+	B2BE_LOCK_RELEASE(htable, hash_index);
+	ret = tmb.t_newtran(msg);
+	B2BE_LOCK_GET(htable, hash_index);
+	dlg->newtran--;
+	*deleted = dlg->deleted;
+	b2b_dlg_unref(dlg, htable, hash_index);
+	return ret;
+}
+
+/* called with the entity hash lock held, and returns with it held: lets the
+ * request that is creating its transaction for this dialog go first.
+ * Returns 1 if the dialog was deleted meanwhile */
+static int b2b_dlg_wait_newtran(b2b_dlg_t *dlg, b2b_table htable,
+		unsigned int hash_index)
+{
+	int deleted;
+
+	if (!dlg->newtran)
+		return 0;
+
+	dlg->ref++;
+	do {
+		B2BE_LOCK_RELEASE(htable, hash_index);
+		sched_yield();
+		B2BE_LOCK_GET(htable, hash_index);
+	} while (dlg->newtran);
+	deleted = dlg->deleted;
+	b2b_dlg_unref(dlg, htable, hash_index);
+	return deleted;
 }
 
 #define B2BE_DLG_DELETED (-3)
@@ -1047,6 +1092,7 @@ int b2b_prescript_f(struct sip_msg *msg, void *uparam)
 	dlg_leg_t *leg = NULL;
 	int leg_idx = -1;
 	int dlg_ref = 0;
+	int dlg_deleted;
 
 	storage.buffer.s = NULL;
 
@@ -1194,6 +1240,8 @@ search_dialog:
 		*/
 		dlg = b2bl_search_iteratively(&callid, &from_tag, T_invite,
 			hash_index);
+		if(dlg && b2b_dlg_wait_newtran(dlg, server_htable, hash_index))
+			dlg = NULL;
 		if(dlg == NULL)
 		{
 			B2BE_LOCK_RELEASE(server_htable, hash_index);
@@ -1216,7 +1264,7 @@ search_dialog:
 
 		table = server_htable;
 		/* send 200 canceling */
-		ret = tmb.t_newtran(msg);
+		ret = b2b_newtran(msg, dlg, server_htable, hash_index, &dlg_deleted);
 		if(ret < 1)
 		{
 			if(ret== 0)
@@ -1226,6 +1274,16 @@ search_dialog:
 			else
 				LM_DBG("Error when creating tm transaction\n");
 			B2BE_LOCK_RELEASE(server_htable, hash_index);
+			goto scb_drop_msg;
+		}
+		if(dlg_deleted)
+		{
+			LM_DBG("Record deleted while creating the transaction\n");
+			B2BE_LOCK_RELEASE(server_htable, hash_index);
+			/* the INVITE got its final reply: nothing left to cancel */
+			if(run_tm_api(&tmb, t_reply, msg, 200, &reply_text) < 0)
+				LM_ERR("failed to send reply for CANCEL\n");
+			tmb.unref_cell(tmb.t_gett());
 			goto scb_drop_msg;
 		}
 
@@ -1298,6 +1356,8 @@ search_dialog:
 				hash_index = core_hash(&callid, &from_tag, server_hsize);
 				dlg = b2bl_search_iteratively(&callid, &from_tag, NULL,
 					hash_index);
+				if(dlg && b2b_dlg_wait_newtran(dlg, server_htable, hash_index))
+					dlg = NULL;
 				if(dlg == NULL)
 				{
 					B2BE_LOCK_RELEASE(server_htable, hash_index);
@@ -1313,6 +1373,8 @@ search_dialog:
 		B2BE_LOCK_GET(table, hash_index);
 		dlg = b2b_search_htable_dlg(table, hash_index, local_index,
 			&to_tag, &from_tag, &callid);
+		if(dlg && b2b_dlg_wait_newtran(dlg, table, hash_index))
+			dlg = NULL;
 		if(dlg== NULL)
 		{
 			/* this is a requests which is 100% for the B2B engine, but
@@ -1459,7 +1521,7 @@ logic_notify:
 	{
 		if(method_value != METHOD_ACK)
 		{
-			ret = tmb.t_newtran(msg);
+			ret = b2b_newtran(msg, dlg, table, hash_index, &dlg_deleted);
 			if (ret < 1)
 			{
 				if(ret== 0)
@@ -1472,6 +1534,23 @@ logic_notify:
 				goto scb_drop_msg;
 			}
 			tm_tran = tmb.t_gett();
+			if(dlg_deleted)
+			{
+				LM_DBG("Record deleted while creating the transaction\n");
+				B2BE_LOCK_RELEASE(table, hash_index);
+				/* same answers as for a request matching no dialog */
+				if(method_value == METHOD_BYE)
+				{
+					str ok = str_init("OK");
+					run_tm_api(&tmb, t_reply, msg, 200, &ok);
+				} else {
+					str ko = str_init("Call/Transaction Does Not Exist");
+					run_tm_api(&tmb, t_reply, msg, 481, &ko);
+				}
+				if (tm_tran && tm_tran!=T_UNDEFINED)
+					tmb.unref_cell(tm_tran);
+				goto scb_drop_msg;
+			}
 			if (tm_tran != T_UNDEFINED)
 				b2b_run_tracer(dlg, msg, tm_tran);
 			if (method_value == METHOD_PRACK)
