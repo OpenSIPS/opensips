@@ -2205,12 +2205,24 @@ int tr_eval_re(struct sip_msg *msg, tr_param_t *tp, int subtype,
 						goto error;
 					}
 				}
-				/* release the input buffer */
-				pkg_free(reg_input_buf);
-				reg_input_buf = result->s;
+				/* hand the result over in a chaining buffer, as every other
+				 * transformation does: the regex buffers above are written
+				 * again by the next re.subst, which may run on this very
+				 * value (a chain) or before this value is read (two
+				 * arguments of one function) */
+				if (result->len >= TR_BUFFER_SIZE) {
+					LM_ERR("subst result too long (%d)\n", result->len);
+					pkg_free(result->s);
+					pkg_free(result);
+					goto error;
+				}
+				buf = get_tr_buffer();
+				memcpy(buf, result->s, result->len);
+				buf[result->len] = '\0';
 				val->flags = PV_VAL_STR;
-				val->rs.s = result->s;
+				val->rs.s = buf;
 				val->rs.len = result->len;
+				pkg_free(result->s);
 				pkg_free(result);
 				return 0;
 		default:
