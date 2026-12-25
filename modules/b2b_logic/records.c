@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "../../mem/shm_mem.h"
 #include "../../ut.h"
@@ -186,6 +187,7 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 	str local_contact={0, 0};
 	struct sip_uri *ct_uri = NULL;
 	str *ct_user = NULL;
+	int locked = 0, linked = 0;
 
 	if (server_address.len > 0)
 	{
@@ -281,6 +283,7 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 
 	if (repl_flag != TUPLE_REPL_RECV) {
 		B2BL_LOCK_GET(hash_index);
+		locked = 1;
 	}
 
 	if(local_index>= 0) /* a local index specified */
@@ -338,6 +341,8 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 			tuple->id = prev_it->id +1;
 		}
 	}
+	linked = 1;
+
 	LM_DBG("hash index [%d]:\n", hash_index);
 	for(it = b2bl_htable[hash_index].first; it; it=it->next)
 	{
@@ -386,14 +391,30 @@ b2bl_tuple_t* b2bl_insert_new(struct sip_msg* msg, unsigned int hash_index,
 	return tuple;
 error:
 	if (tuple) {
+		/* once linked, the tuple must leave the table before it is freed */
+		if (linked) {
+			if (tuple->prev)
+				tuple->prev->next = tuple->next;
+			else
+				b2bl_htable[hash_index].first = tuple->next;
+			if (tuple->next)
+				tuple->next->prev = tuple->prev;
+		}
+		if(tuple->key)
+			shm_free(tuple->key);
 		if(tuple->req_route)
 			shm_free(tuple->req_route);
 		if(tuple->reply_route)
 			shm_free(tuple->reply_route);
+		if(tuple->extra_headers)
+			shm_free(tuple->extra_headers);
+		if(tuple->scenario_id && tuple->scenario_id != B2B_TOP_HIDING_ID_PTR &&
+			tuple->scenario_id != B2B_INTERNAL_ID_PTR)
+			shm_free(tuple->scenario_id);
 		shm_free(tuple);
 	}
 
-	if (repl_flag != TUPLE_REPL_RECV) {
+	if (locked) {
 		B2BL_LOCK_RELEASE(hash_index);
 	}
 	return 0;
@@ -761,33 +782,74 @@ void b2bl_delete(b2bl_tuple_t* tuple, unsigned int hash_index,
 /* key format : hash_index.local *
  */
 
+/* a key part is a plain run of at most 10 digits whose value is <= max:
+ * the keys come from the DB and from the cluster peers too.
+ * Returns -1 if it is malformed or above hard, -2 if it is well formed but
+ * above max (the value is stored all the same) */
+static int b2bl_parse_key_part(const char *s, int len, unsigned long long max,
+		unsigned long long hard, unsigned int *out)
+{
+	unsigned long long v = 0;
+	int i;
+
+	/* no leading zeros: the key must be the one b2bl_generate_key() builds */
+	if(len <= 0 || len > 10 || (len > 1 && s[0] == '0'))
+		return -1;
+	for(i = 0; i < len; i++)
+	{
+		if(s[i] < '0' || s[i] > '9')
+			return -1;
+		v = v * 10 + (s[i] - '0');
+	}
+	if(v > hard)
+		return -1;
+	*out = (unsigned int)v;
+	if(v > max)
+		return -2;
+	return 0;
+}
+
 int b2bl_parse_key(str* key, unsigned int* hash_index,
 		unsigned int* local_index)
 {
 	char* p;
-	int hi_len;
-	str s;
+	int hrc;
 
 	if(!key || !key->s || !key->len)
 		return -1;
 
-	p= strchr(key->s, '.');
+	/* keys come from the DB and from cluster peers too: they are not
+	 * NUL-terminated and their hash index indexes b2bl_htable */
+	p= q_memchr(key->s, '.', key->len);
 	if(p == NULL)
 	{
 		LM_ERR("Wrong b2b logic key\n");
 		return -1;
 	}
 
-	hi_len = p - key->s;
-	s.s = key->s;
-	s.len = hi_len;
-	if(str2int(&s, hash_index)< 0)
+	/* hash_size is at most 20: a larger index can never fit */
+	hrc = b2bl_parse_key_part(key->s, p - key->s, b2bl_hsize - 1,
+		(1ULL << 20) - 1, hash_index);
+	if(hrc == -1)
+	{
+		LM_ERR("b2b logic key [%.*s] has a bad hash index\n",
+			key->len, key->s);
 		return -1;
+	}
 
-	s.s = p+1;
-	s.len = key->s + key->len - s.s;
-	if(str2int(&s, local_index)< 0)
+	if(b2bl_parse_key_part(p + 1, key->s + key->len - (p + 1), INT_MAX,
+		INT_MAX, local_index) < 0)
+	{
+		LM_ERR("b2b logic key [%.*s] has a bad local index\n",
+			key->len, key->s);
 		return -1;
+	}
+
+	/* a well formed key whose hash index is not below the current table
+	 * size (hash_size was lowered): not an error of the key, the caller
+	 * decides; *hash_index is set */
+	if(hrc == -2)
+		return -2;
 
 	LM_DBG("hash_index = [%d]  - local_index= [%d]\n", *hash_index, *local_index);
 	return 0;
@@ -800,7 +862,7 @@ str* b2bl_generate_key(unsigned int hash_index, unsigned int local_index)
 	str* b2b_key;
 	int len;
 
-	len = sprintf(buf, "%d.%d", hash_index, local_index);
+	len = snprintf(buf, sizeof buf, "%u.%u", hash_index, local_index);
 
 	b2b_key = (str*)shm_malloc(sizeof(str)+ len);
 	if(b2b_key== NULL)
