@@ -301,6 +301,9 @@ mi_response_t *mi_usrloc_rm_contact(const mi_params_t *params,
 	if ( mi_fix_aor(&aor)!=0 )
 		return init_mi_error(400, MI_SSTR("Domain missing in AOR"));
 
+	if (get_mi_string_param(params, "contact", &contact.s, &contact.len) < 0)
+		return init_mi_param_error();
+
 	lock_udomain( dom, &aor);
 
 	ret = get_urecord( dom, &aor, &rec);
@@ -309,8 +312,6 @@ mi_response_t *mi_usrloc_rm_contact(const mi_params_t *params,
 		return init_mi_error(404, MI_SSTR("AOR not found"));
 	}
 
-	if (get_mi_string_param(params, "contact", &contact.s, &contact.len) < 0)
-		return init_mi_param_error();
 	ret = get_simple_ucontact( rec, &contact, &con);
 	if (ret < 0) {
 		unlock_udomain( dom, &aor);
