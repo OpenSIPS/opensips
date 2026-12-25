@@ -748,6 +748,8 @@ void b2b_delete_legs(dlg_leg_t** legs)
 			b2b_end_pending_tran(leg->update_tran);
 		if (leg->prack_headers.s)
 			shm_free(leg->prack_headers.s);
+		if (leg->contact_own)
+			shm_free(leg->contact_own);
 		shm_free(leg);
 		leg = aux_leg;
 	}
@@ -813,6 +815,69 @@ static b2b_dlg_t* b2bl_search_iteratively(str* callid, str* from_tag,
 		dlg = dlg->next;
 	}
 	return dlg;
+}
+
+/* RFC 3261, 12.2.1.2 and 12.2.2: the Contact of a re-INVITE or of an UPDATE
+ * inside the dialog is the peer's address from then on (target refresh).
+ * The entity used to keep the Contact of the first INVITE, or of its answer,
+ * for the whole call: a phone that came back on a new TCP/TLS connection
+ * after a restart of ours, or a provider whose signalling moved to another
+ * node, could not be reached again, whatever it sent. The new Contact goes
+ * into the entity's record with the next write, as the first one does.
+ * Called with the entity's lock held. */
+static void b2b_refresh_target(b2b_dlg_t *dlg, int etype, struct sip_msg *msg)
+{
+	contact_body_t *b;
+	struct to_body *from;
+	dlg_leg_t *leg;
+	str uri, *cur;
+	char **own, *buf;
+
+	if (!msg->contact &&
+		(parse_headers(msg, HDR_CONTACT_F, 0) < 0 || !msg->contact))
+		return;
+	if (!msg->contact->parsed && parse_contact(msg->contact) < 0)
+		return;
+	b = (contact_body_t *)msg->contact->parsed;
+	if (!b || b->star || !b->contacts || b->contacts->uri.len <= 0)
+		return;
+	uri = b->contacts->uri;
+
+	if (etype == B2B_SERVER) {
+		cur = &dlg->contact[CALLER_LEG];
+		own = &dlg->contact_own;
+	} else {
+		/* a client entity keeps its peer's Contact in the leg, and the
+		 * peer's tag is the From tag of what the peer sends */
+		if (parse_from_header(msg) < 0 || !(from = get_from(msg)) ||
+			from->tag_value.len <= 0)
+			return;
+		for (leg = dlg->legs; leg; leg = leg->next)
+			if (leg->tag.len == from->tag_value.len &&
+				!memcmp(leg->tag.s, from->tag_value.s, leg->tag.len))
+				break;
+		if (!leg)
+			return;
+		cur = &leg->contact;
+		own = &leg->contact_own;
+	}
+
+	if (cur->s && cur->len == uri.len && !memcmp(cur->s, uri.s, uri.len))
+		return;
+
+	buf = shm_malloc(uri.len);
+	if (!buf) {
+		LM_ERR("no more shared memory for the peer's new Contact\n");
+		return;
+	}
+	memcpy(buf, uri.s, uri.len);
+	LM_DBG("target refresh: [%.*s] -> [%.*s]\n", cur->len, cur->s ? cur->s : "",
+		uri.len, uri.s);
+	cur->s = buf;
+	cur->len = uri.len;
+	if (*own)
+		shm_free(*own);
+	*own = buf;
 }
 
 int b2b_run_cb(b2b_dlg_t *dlg, unsigned int hash_index, int entity_type,
@@ -1686,6 +1751,10 @@ run_cb:
 		logic_key.len = dlg->logic_key.len;
 	}
 
+	if ((method_value == METHOD_INVITE || method_value == METHOD_UPDATE) &&
+		dlg->state >= B2B_CONFIRMED)
+		b2b_refresh_target(dlg, etype, msg);
+
 	set_dlg_state( dlg, method_value);
 
 	UPDATE_DBFLAG(dlg);
@@ -1883,6 +1952,8 @@ void destroy_b2b_htables(void)
 					shm_free(dlg->tag[CALLEE_LEG].s);
 				if (b2be_db_mode == WRITE_BACK && dlg->storage.s)
 					shm_free(dlg->storage.s);
+				if (dlg->contact_own)
+					shm_free(dlg->contact_own);
 				if(dlg->ack_sdp.s)
 					shm_free(dlg->ack_sdp.s);
 				if (dlg->logic_key.s)
@@ -1906,6 +1977,8 @@ void destroy_b2b_htables(void)
 			{
 				aux = dlg->next;
 				b2b_delete_legs(&dlg->legs);
+				if (dlg->contact_own)
+					shm_free(dlg->contact_own);
 				if(dlg->ack_sdp.s)
 					shm_free(dlg->ack_sdp.s);
 				if (dlg->logic_key.s)
@@ -2500,6 +2573,8 @@ static void b2b_free_record(b2b_dlg_t *dlg, b2b_table htable)
 
 	if (b2be_db_mode == WRITE_BACK && dlg->storage.s)
 		shm_free(dlg->storage.s);
+	if (dlg->contact_own)
+		shm_free(dlg->contact_own);
 
 	if(dlg->uac_tran)
 		tmb.unref_cell(dlg->uac_tran);
