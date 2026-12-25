@@ -1530,7 +1530,27 @@ int b2b_logic_notify_reply(int src, struct sip_msg* msg, str* key, str* body, st
 		entity->last_rcv_code = msg->first_line.u.reply.statuscode;
 	}
 
-	/* if a disconnected entity -> do nothing */
+	/* if a disconnected entity -> do nothing
+	 *
+	 * An entity is marked disconnected when we ended it (BYE or CANCEL sent
+	 * to it), and then its reply is the last we hear of it. It is marked
+	 * the same way when the BYE came from it. In that case a reply it still
+	 * owes us for another request (an in-dialog OPTIONS ping that crossed its
+	 * BYE, an INFO) says nothing about the BYE: deleting the entity on it
+	 * frees the BYE's transaction unanswered, so whoever hung up gets a 408
+	 * and the rest of the record waits for the clean-up timer. Only a reply
+	 * to BYE, INVITE or CANCEL ends a disconnected entity; any other reply
+	 * goes to the peer as usual. */
+	if(entity->disconnected && msg->cseq && msg->cseq->parsed &&
+	get_cseq(msg)->method_id != METHOD_BYE &&
+	get_cseq(msg)->method_id != METHOD_INVITE &&
+	get_cseq(msg)->method_id != METHOD_CANCEL)
+	{
+		LM_DBG("entity [%.*s] is disconnected, reply to [%.*s] is passed on\n",
+			key->len, key->s,
+			get_cseq(msg)->method.len, get_cseq(msg)->method.s);
+	}
+	else
 	if(entity->disconnected)
 	{
 		LM_DBG("entity [%.*s] is disconnected\n", key->len, key->s);
@@ -1869,6 +1889,15 @@ int b2b_logic_notify_request(int src, struct sip_msg* msg, str* key, str* body, 
 				rpl_data.code =400;
 				rpl_data.text =&notAcceptable;
 				run_b2be_api(&b2b_api, send_reply, &rpl_data);
+				/* A request that crosses the BYE (an in-dialog OPTIONS ping,
+				 * an INFO, a re-INVITE) is refused, but the record must
+				 * stay: the BYE was passed to the peer and its reply is
+				 * still to come. Deleting the record here frees the entity
+				 * the BYE came in on with that transaction unanswered, so
+				 * whoever hung up gets a 408 for the BYE. The BYE's reply
+				 * deletes the record, and the lifetime b2b_mark_todel() set
+				 * does it if no reply comes. */
+				goto done;
 		}
 		b2bl_delete(tuple, hash_index, 1, 1);
 		tuple = 0;
