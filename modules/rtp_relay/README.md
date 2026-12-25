@@ -811,7 +811,9 @@ The following settings can be used:
 
 - *callid* - The callid
 to be used for all communication with the rtp server.
-If not specified, it is taken from the message/dialog.
+If not specified, it is taken from the message/dialog. For calls handled
+by *B2B Logic*, it is the Call-ID of the first request the B2B sends
+in the call, which is unique to the call.
 - *from_tag* - The from-tag
 to be used for all communication with the rtp server.
 If not specified, it is taken from the message/dialog.
