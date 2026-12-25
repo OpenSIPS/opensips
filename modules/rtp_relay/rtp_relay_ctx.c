@@ -56,7 +56,8 @@ static struct list_head *rtp_relay_contexts;
 #define RTP_RELAY_PUT_DLG_CTX(_d, _p) \
 	rtp_relay_dlg.dlg_ctx_put_ptr(_d, rtp_relay_dlg_ctx_idx, _p)
 
-#define RTP_RELAY_GET_B2B_CTX(_k) (rtp_relay_b2b.ctx_get_ptr(_k, rtp_relay_b2b_ctx_idx))
+#define RTP_RELAY_GET_B2B_CTX(_k) (rtp_relay_b2b.ctx_get_ptr_load(_k, \
+		rtp_relay_b2b_ctx_idx, &rtp_relay_dlg_name, rtp_relay_b2b_load))
 #define RTP_RELAY_PUT_B2B_CTX(_k, _p) \
 	rtp_relay_b2b.ctx_put_ptr(_k, rtp_relay_b2b_ctx_idx, _p)
 
@@ -65,6 +66,8 @@ static struct list_head *rtp_relay_contexts;
 
 
 static str rtp_relay_dlg_name = str_init("_rtp_relay_ctx_");
+static void *rtp_relay_b2b_load(str *key, str *buffer);
+static void rtp_relay_b2b_store(struct rtp_relay_ctx *ctx);
 static int rtp_relay_dlg_callbacks(struct dlg_cell *dlg, struct rtp_relay_ctx *ctx);
 static void rtp_relay_dlg_req_callbacks(struct dlg_cell *dlg, struct rtp_relay_ctx *ctx);
 static void rtp_relay_ctx_release(void *param);
@@ -274,6 +277,8 @@ static void rtp_relay_ctx_free(struct rtp_relay_ctx *ctx)
 		shm_free(ctx->to_tag.s);
 	if (ctx->dlg_callid.s)
 		shm_free(ctx->dlg_callid.s);
+	if (ctx->b2b_key.s)
+		shm_free(ctx->b2b_key.s);
 	if (ctx->flags.s)
 		shm_free(ctx->flags.s);
 	if (ctx->delete.s)
@@ -444,6 +449,12 @@ static void rtp_relay_b2b_local_reply(struct cell* t, int type,
 	}
 release:
 	RTP_RELAY_CTX_UNLOCK(ctx);
+	/* whatever established or changed the session on the way here, the
+	 * copy stored with the B2B call is brought up to date */
+	if (ps->code >= 200 && ps->code < 300 &&
+			(msg->REQ_METHOD == METHOD_INVITE ||
+			msg->REQ_METHOD == METHOD_UPDATE))
+		rtp_relay_b2b_store(ctx);
 }
 
 static void rtp_relay_reqin(struct cell* t, int type, struct tmcb_params *ps)
@@ -671,6 +682,14 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 		return;
 	}
 	peer_leg = rtp_relay_get_peer_leg_ctx(ctx, p->req);
+	if (!peer_leg && get_to(p->req)->tag_value.len) {
+		/* the entities of a call restored from the database carry no dialog
+		 * info - the peer is the other leg of the session */
+		leg = rtp_relay_get_leg(ctx, &get_to(p->req)->tag_value,
+				RTP_RELAY_ALL_BRANCHES);
+		if (leg)
+			peer_leg = leg->peer;
+	}
 	if (!peer_leg) {
 		LM_ERR("could not find a pending peer leg!\n");
 		return;
@@ -758,8 +777,8 @@ static void rtp_relay_b2b_tm_req(struct cell* t, int type, struct tmcb_params *p
 			sess, rtp_sess_late(sess), rtp_sess_ongoing(sess), sess->index);
 	if (!rtp_sess_late(sess) && !rtp_sess_ongoing(sess))
 		rtp_relay_offer(&info, ctx, sess, ltype, NULL);
-	else
-		rtp_relay_answer(&info, ctx, sess, ltype, NULL);
+	else if (rtp_relay_answer(&info, ctx, sess, ltype, NULL) > 0)
+		rtp_relay_b2b_store(ctx);
 }
 
 static void rtp_relay_b2b_new_local(struct cell* t, int type, struct tmcb_params *ps)
@@ -786,10 +805,9 @@ static void rtp_relay_b2b_new_local(struct cell* t, int type, struct tmcb_params
 #define RTP_RELAY_CTX_VERSION 4
 #define RTP_RELAY_BIN_PUSH(_type, _value) \
 	do { \
-		if (bin_push_##_type(&packet, _value) < 0) { \
+		if (bin_push_##_type(packet, _value) < 0) { \
 			LM_ERR("cannot push '" #_value "' in bin packet!\n"); \
-			bin_free_packet(&packet); \
-			return; \
+			goto error; \
 		} \
 	} while (0)
 
@@ -821,36 +839,32 @@ rtp_copy_ctx *rtp_copy_ctx_new(struct rtp_relay_ctx *ctx, struct rtp_relay *rela
 	return copy_ctx;
 };
 
-static void rtp_relay_store_callback(struct dlg_cell *dlg, int type,
-		struct dlg_cb_params *params)
+/* packs the context, with its established session (or the last one), in a
+ * new bin packet; @callid is the call-id stored with it */
+static int rtp_relay_ctx_pack(struct rtp_relay_ctx *ctx, str *callid,
+		bin_packet_t *packet)
 {
-	int_str buffer;
 	str str_empty = str_init("");
-	bin_packet_t packet;
 	struct list_head *it;
 	enum rtp_relay_var_flags flag;
 	int leg;
 	struct rtp_relay_sess *sess;
 	rtp_copy_ctx *copy_ctx;
 	str name = str_init("rtp_relay_ctx");
-	struct rtp_relay_ctx *ctx = RTP_RELAY_GET_DLG_CTX(dlg);
 
-	if (!ctx)
-		return;
-
-	if (bin_init(&packet, &name, 0, RTP_RELAY_CTX_VERSION, 0) < 0) {
-		LM_ERR("cannot initialize bin packet!\n");
-		return;
-	}
 	if (!ctx->established) {
 		if (list_empty(&ctx->sessions)) {
 			LM_WARN("no rtp relay session!\n");
-			return;
+			return -1;
 		}
 		LM_WARN("rtp relay session not established - storing last session!\n");
 		sess = list_last_entry(&ctx->sessions, struct rtp_relay_sess, list);
 	} else {
 		sess = ctx->established;
+	}
+	if (bin_init(packet, &name, 0, RTP_RELAY_CTX_VERSION, 0) < 0) {
+		LM_ERR("cannot initialize bin packet!\n");
+		return -1;
 	}
 	RTP_RELAY_BIN_PUSH(str, &sess->relay->name);
 	RTP_RELAY_BIN_PUSH(int, ctx->state);
@@ -875,25 +889,58 @@ static void rtp_relay_store_callback(struct dlg_cell *dlg, int type,
 		list_for_each(it, &ctx->copy_contexts) {
 			copy_ctx = list_entry(it, rtp_copy_ctx, list);
 			RTP_RELAY_BIN_PUSH(str, &copy_ctx->id);
-			sess->relay->funcs.copy_serialize(copy_ctx->ctx, &packet);
+			sess->relay->funcs.copy_serialize(copy_ctx->ctx, packet);
 		}
 	} else {
 		RTP_RELAY_BIN_PUSH(int, 0);
 	}
 
-	RTP_RELAY_BIN_PUSH(str, &ctx->callid);
+	RTP_RELAY_BIN_PUSH(str, callid);
 	RTP_RELAY_BIN_PUSH(str, &ctx->from_tag);
 	RTP_RELAY_BIN_PUSH(str, &ctx->to_tag);
 	RTP_RELAY_BIN_PUSH(str, &ctx->flags);
 	RTP_RELAY_BIN_PUSH(str, &ctx->delete);
-	bin_get_buffer(&packet, &buffer.s);
-	bin_free_packet(&packet);
+	return 0;
+error:
+	bin_free_packet(packet);
+	return -1;
+}
+#undef RTP_RELAY_BIN_PUSH
 
+static void rtp_relay_store_callback(struct dlg_cell *dlg, int type,
+		struct dlg_cb_params *params)
+{
+	int_str buffer;
+	bin_packet_t packet;
+	struct rtp_relay_ctx *ctx = RTP_RELAY_GET_DLG_CTX(dlg);
+
+	if (!ctx || rtp_relay_ctx_pack(ctx, &ctx->callid, &packet) < 0)
+		return;
+	bin_get_buffer(&packet, &buffer.s);
 	if (rtp_relay_dlg.store_dlg_value(dlg, &rtp_relay_dlg_name, &buffer,
 		DLG_VAL_TYPE_STR) < 0)
 		LM_WARN("rtp relay ctx was not saved in dialog\n");
+	bin_free_packet(&packet);
 }
-#undef RTP_RELAY_BIN_PUSH
+
+/* stores the context of a B2B call in the B2B logic context values, which
+ * are persisted and replicated along with the B2B entities */
+static void rtp_relay_b2b_store(struct rtp_relay_ctx *ctx)
+{
+	str buffer;
+	bin_packet_t packet;
+
+	if (!ctx->b2b_key.len || !ctx->established)
+		return;
+	/* keep the call-id used so far, so a restored call carries on with it */
+	if (rtp_relay_ctx_pack(ctx, ctx->callid.len ? &ctx->callid : &ctx->dlg_callid,
+			&packet) < 0)
+		return;
+	bin_get_buffer(&packet, &buffer);
+	if (rtp_relay_b2b.ctx_put_val(&ctx->b2b_key, &rtp_relay_dlg_name, &buffer) < 0)
+		LM_WARN("rtp relay ctx was not saved in the B2B context\n");
+	bin_free_packet(&packet);
+}
 
 #define RTP_RELAY_BIN_POP(_type, _value) \
 	do { \
@@ -903,12 +950,11 @@ static void rtp_relay_store_callback(struct dlg_cell *dlg, int type,
 		} \
 	} while (0)
 
-static void rtp_relay_loaded_callback(struct dlg_cell *dlg, int type,
-		struct dlg_cb_params *params)
+/* builds a new context (and its session) out of a packed one */
+static struct rtp_relay_ctx *rtp_relay_ctx_unpack(str *buffer)
 {
 	str tag;
 	str tmp;
-	int_str buffer;
 	unsigned int state;
 	int index, set, ltype;
 	bin_packet_t packet;
@@ -918,35 +964,24 @@ static void rtp_relay_loaded_callback(struct dlg_cell *dlg, int type,
 	struct rtp_relay_ctx *ctx = NULL;
 	struct rtp_relay_leg *leg = NULL;
 	rtp_copy_ctx *copy_ctx;
-	int val_type;
 
-	if (!dlg) {
-		LM_ERR("null dialog - cannot fetch rtp relay info!\n");
-		return;
-	}
-
-	if (rtp_relay_dlg.fetch_dlg_value(dlg, &rtp_relay_dlg_name, &val_type,
-		&buffer, 0) < 0) {
-		LM_DBG("no rtp relay context in dialog\n");
-		return;
-	}
-	bin_init_buffer(&packet, buffer.s.s, buffer.s.len);
+	bin_init_buffer(&packet, buffer->s, buffer->len);
 
 	if (get_bin_pkg_version(&packet) != RTP_RELAY_CTX_VERSION) {
 		LM_ERR("invalid serialization version (%d != %d)\n",
 			get_bin_pkg_version(&packet), RTP_RELAY_CTX_VERSION);
-		return;
+		return NULL;
 	}
 	RTP_RELAY_BIN_POP(str, &tmp);
 	relay = rtp_relay_get(&tmp);
 	if (!relay) {
 		LM_ERR("no registered '%.*s' relay module\n", tmp.len, tmp.s);
-		return;
+		return NULL;
 	}
 
 	ctx = rtp_relay_new_ctx();
 	if (!ctx)
-		return;
+		return NULL;
 	RTP_RELAY_BIN_POP(int, &ctx->state);
 
 	RTP_RELAY_BIN_POP(int, &index);
@@ -1000,11 +1035,39 @@ static void rtp_relay_loaded_callback(struct dlg_cell *dlg, int type,
 	if (tmp.len)
 		shm_str_dup(&ctx->delete, &tmp);
 
+	ctx->established = sess;
+	return ctx;
+error:
+	rtp_relay_ctx_release(ctx);
+	return NULL;
+}
+#undef RTP_RELAY_BIN_POP
+
+static void rtp_relay_loaded_callback(struct dlg_cell *dlg, int type,
+		struct dlg_cb_params *params)
+{
+	int_str buffer;
+	struct rtp_relay_ctx *ctx;
+	int val_type;
+
+	if (!dlg) {
+		LM_ERR("null dialog - cannot fetch rtp relay info!\n");
+		return;
+	}
+
+	if (rtp_relay_dlg.fetch_dlg_value(dlg, &rtp_relay_dlg_name, &val_type,
+		&buffer, 0) < 0) {
+		LM_DBG("no rtp relay context in dialog\n");
+		return;
+	}
+	ctx = rtp_relay_ctx_unpack(&buffer.s);
+	if (!ctx)
+		return;
+
 	/* all good now - delete the dialog variable as it is useless */
 	rtp_relay_dlg.store_dlg_value(dlg, &rtp_relay_dlg_name, NULL,
 		DLG_VAL_TYPE_NONE);
 
-	ctx->established = sess;
 	rtp_relay_fill_dlg(ctx, &dlg->callid, dlg->h_id, dlg->h_entry,
 			NULL, &dlg->legs[DLG_CALLER_LEG].tag,
 			dlg->legs_no[DLG_LEG_200OK] ?
@@ -1019,7 +1082,39 @@ static void rtp_relay_loaded_callback(struct dlg_cell *dlg, int type,
 error:
 	rtp_relay_ctx_release(ctx);
 }
-#undef RTP_RELAY_BIN_POP
+
+/* rebuilds the context of a B2B call restored from the database or received
+ * from a cluster node, out of the value stored by rtp_relay_b2b_store(); runs
+ * with the B2B tuple locked, the first time the call needs its context */
+static void *rtp_relay_b2b_load(str *key, str *buffer)
+{
+	struct rtp_relay_ctx *ctx;
+
+	/* the value is also within reach of the script */
+	if (!buffer->s || buffer->len < MIN_BIN_PACKET_SIZE ||
+			!is_valid_bin_packet(buffer->s)) {
+		LM_ERR("the rtp relay context stored for B2B call %.*s "
+				"is not valid\n", key->len, key->s);
+		return NULL;
+	}
+	ctx = rtp_relay_ctx_unpack(buffer);
+	if (!ctx)
+		return NULL;
+	if (shm_str_sync(&ctx->b2b_key, key) < 0) {
+		LM_ERR("oom for B2B key\n");
+		rtp_relay_ctx_release(ctx);
+		return NULL;
+	}
+	rtp_relay_ctx_set_b2b(ctx);
+	rtp_relay_ctx_set_established(ctx);
+	lock_start_write(rtp_relay_contexts_lock);
+	list_add(&ctx->list, rtp_relay_contexts);
+	lock_stop_write(rtp_relay_contexts_lock);
+	LM_DBG("restored rtp relay context %p for B2B call %.*s\n",
+			ctx, key->len, key->s);
+	/* the reference we have belongs to the B2B context */
+	return ctx;
+}
 
 static int rtp_relay_b2b_new_tuple(struct b2bl_cb_params *p, unsigned int m)
 {
@@ -1034,6 +1129,10 @@ static int rtp_relay_b2b_new_tuple(struct b2bl_cb_params *p, unsigned int m)
 	if (!ctx) {
 		LM_DBG("no ongoing contexts!\n");
 		return 0;
+	}
+	if (shm_str_sync(&ctx->b2b_key, p->key) < 0) {
+		LM_ERR("oom for B2B key\n");
+		return -1;
 	}
 	rtp_relay_ctx_set_b2b(ctx);
 	RTP_RELAY_CTX_REF(ctx);

@@ -108,7 +108,10 @@ The following modules must be loaded before this module:
 - *Dialog* module or *B2B Logic* module - used to keep track of
 in-dialog requests. If only *B2B Logic* is loaded, the features that
 rely on the dialog module, such as [rtp_relay:update](#rtp_relayupdate),
-are not available.
+are not available. The RTP relay context of a call is stored along with
+the call, in a dialog value or in a *B2B Logic* context value. A call
+that is restored with that value after a restart, or that reaches another
+node of a cluster with it, keeps using its RTP relay session.
 - *RTP Relay* module(s) - such *rtpproxy*, or
 *rtpengine*, or any module that implements the
 *rtp_relay* interface.
