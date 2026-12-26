@@ -463,8 +463,14 @@ int t_handle_async(struct sip_msg *msg, struct action* a,
 	} else {
 		/* update the cloned UAS (from transaction)
 		 * with data from current msg */
-		if ((t->uas.request) && (route_type==REQUEST_ROUTE))
+		if ((t->uas.request) && (route_type==REQUEST_ROUTE)) {
+			/* lock as t_relay() does: from a resume route "msg" is a faked
+			 * request that shares the lumps of t->uas.request, and a failure
+			 * route in another process may be using them right now */
+			LOCK_REPLIES(t);
 			update_cloned_msg_from_msg( t->uas.request, msg);
+			UNLOCK_REPLIES(t);
+		}
 	}
 
 	/* run the function (the action) and get back from it the FD,
