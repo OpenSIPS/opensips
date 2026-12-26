@@ -46,6 +46,7 @@
 #include "server.h"
 #include "dlg.h"
 #include "b2be_clustering.h"
+#include "early.h"
 #include "ua_api.h"
 
 #define TABLE_VERSION 2
@@ -127,6 +128,8 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_STR|CMD_PARAM_OPT, 0, 0},
 		{0,0,0}},
 		REQUEST_ROUTE},
+	{"b2b_handle_orphan_reply", (cmd_function)b2b_handle_orphan_reply,
+		{{0,0,0}}, ONREPLY_ROUTE},
 	{"load_b2b",  (cmd_function)b2b_entities_bind, {{0,0,0}}, 0},
 	{0,0,{{0,0,0}},0}
 };
@@ -528,6 +531,11 @@ static int mod_init(void)
 
 	if (b2be_init_clustering() < 0) {
 		LM_ERR("Failed to init clustering support\n");
+		return -1;
+	}
+
+	if (b2be_cluster && b2b_early_init() < 0) {
+		LM_ERR("Failed to init the early entities support\n");
 		return -1;
 	}
 

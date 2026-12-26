@@ -94,6 +94,8 @@ struct b2bl_new_entity {
 #define B2BL_RT_RPL_CTX 2
 #define B2BL_RT_DO_UPDATE 4
 #define B2BL_RT_ENTITY_TERM 8
+/* the reply has no transaction on this node (replicated entity) */
+#define B2BL_RT_NO_TRANS 16
 
 struct b2b_ctx_val {
 	unsigned int id;
