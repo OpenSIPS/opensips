@@ -128,7 +128,11 @@ xode xode_from_strx(char *str, int len, int *err, int *pos)
 	if(err != NULL)
 		*err = XML_GetErrorCode(p);
 	if(pos != NULL)
+#if (XML_MAJOR_VERSION > 2) || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 2)
+		*pos = XML_GetCurrentByteIndex64(p);
+#else
 		*pos = XML_GetCurrentByteIndex(p);
+#endif
     node = *x;
     free(x);
     XML_ParserFree(p);
