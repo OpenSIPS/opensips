@@ -1199,6 +1199,20 @@ struct sip_msg*  sip_msg_cloner( struct sip_msg *org_msg, int *sip_msg_len,
 	}while(0)
 
 
+/* Tells if a chunk of lumps (given by its first lump) is still linked into the
+ * list. It is not enough to look at the head of the list only: the lumps are
+ * sorted by their position in the message, so new ones may be placed in front
+ * of the chunk */
+static inline int is_lump_chunk_in_list(struct lump *chunk, struct lump *list)
+{
+	for ( ; list; list = list->next)
+		if (list == chunk)
+			return 1;
+
+	return 0;
+}
+
+
 /**
  * Parameters:
  *		c_msg - Currently saved SIP request in its initial form (Shared memory)
@@ -1331,10 +1345,12 @@ int update_cloned_msg_from_msg(struct sip_msg *c_msg, struct sip_msg *msg)
 	 * the lump chunk from the old cloned request ONLY if they are not shared
 	 * with the "msg", otherwise just let them attached to the "msg" and
 	 * the "free_faked_req) will take care of them */
-	if (add_rm_aux && add_rm_aux != msg->add_rm)
+	if (add_rm_aux && !is_lump_chunk_in_list(add_rm_aux, msg->add_rm))
 		shm_free(add_rm_aux);
-	if (body_lumps_aux && body_lumps_aux != msg->body_lumps)
+	if (body_lumps_aux &&
+	!is_lump_chunk_in_list(body_lumps_aux, msg->body_lumps))
 		shm_free(body_lumps_aux);
+	/* the reply lumps are always added at the end of the list */
 	if (reply_lump_aux && reply_lump_aux != msg->reply_lump)
 		shm_free(reply_lump_aux);
 
