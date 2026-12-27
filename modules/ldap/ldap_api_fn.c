@@ -42,6 +42,9 @@
 
 extern int max_async_connections;
 
+/* RFC 4516 default for LDAP URLs without a filter. */
+#define LDAP_URL_DEFAULT_FILTER "(objectClass=*)"
+
 static LDAP* last_ldap_handle = NULL;
 static LDAPMessage* last_ldap_result = NULL;
 
@@ -420,7 +423,7 @@ int ldap_url_search_async(
 		ludp->lud_scope,
 		ludp->lud_attrs,
 		conn,
-		ludp->lud_filter);
+		"%s", ludp->lud_filter ? ludp->lud_filter : LDAP_URL_DEFAULT_FILTER);
 	if ((rc == 0 && *_msgidp >= 0) || rc == 1) {
 		if (get_connected_ldap_session(ludp->lud_host, ldsp)) {
 			LM_ERR("[%s]: couldn't get ldap session\n", ludp->lud_host);
@@ -484,7 +487,7 @@ int ldap_url_search(
 		ludp->lud_dn,
 		ludp->lud_scope,
 		ludp->lud_attrs,
-		ludp->lud_filter);
+		"%s", ludp->lud_filter ? ludp->lud_filter : LDAP_URL_DEFAULT_FILTER);
 	ldap_free_urldesc(ludp);
 	return rc;
 }

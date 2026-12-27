@@ -826,8 +826,9 @@ if ( is_method("INVITE") && !has_totag()) {
 
 #### $identity(field)
 
-Without an index, select the first usable SHAKEN PASSporT regardless of header
-position. Use the extended PV syntax to inspect a particular received header:
+Without an index, select the first decodable PASSporT with the SIP
+`ppt=shaken` parameter, regardless of header position. Use the extended PV
+syntax to inspect a particular received header:
 
 ```opensips
 $identity(count)                       # number of received Identity fields
@@ -843,8 +844,10 @@ $identity(chain_attest)
 Additional indexed fields are `ppt`, `status`, `raw` (the complete Identity
 body), `div`, `orig_type`, `dest_type`, and `div_type`. Existing fields also
 support indexing; `dest` returns the first destination TN or SOS URI. A
-malformed header remains in the count, with `raw` and `status` available.
-Unsupported types are exposed for diagnostics but cannot pass full verification.
+header that fails to decode remains in the count, with indexed `raw` and
+`status` available. Decoded fields remain available for inspection when a
+PASSporT fails profile validation. Consult the verification result before
+trusting any claim.
 Negative and `[*]` indices are not supported.
 
 Per-token `status` is `unverified`, `verified`, `malformed`, `unsupported`, or

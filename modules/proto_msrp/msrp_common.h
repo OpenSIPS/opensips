@@ -90,7 +90,7 @@ int msrp_dispatch_msg(char *buf, int len, struct receive_info *rcv,
 int proto_msrp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len,
 		const union sockaddr_union* to, unsigned int id,
-		struct sip_msg *msg);
+		const struct receive_info *ri);
 
 int msrp_read_req(struct tcp_connection* con, int* bytes_read);
 

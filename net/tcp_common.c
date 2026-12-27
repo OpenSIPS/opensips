@@ -324,8 +324,7 @@ int tcp_async_write(struct tcp_connection* con,int fd)
 	int n;
 	struct tcp_async_chunk *chunk;
 
-	n = send_stream_proxy_protocol_v1(con, fd, 0,
-			0, NULL, "TCP");
+	n = send_stream_proxy_protocol_v1(con, fd, 0, 0, "TCP");
 	if (n < 0)
 		return -1;
 	if (n > 0)

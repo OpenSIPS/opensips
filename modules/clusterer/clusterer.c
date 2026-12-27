@@ -1458,18 +1458,31 @@ static void bin_rcv_mod_packets(bin_packet_t *packet, int packet_type,
 	get_su_info(&ri->src_su.s, ip, port);
 
 	/* pop the source and destination from the bin packet */
-	bin_pop_back_int(packet, &dest_id);
-	bin_pop_back_int(packet, &source_id);
-	bin_pop_back_int(packet, &cluster_id);
+	if (bin_pop_back_int(packet, &dest_id) < 0 ||
+			bin_pop_back_int(packet, &source_id) < 0 ||
+			bin_pop_back_int(packet, &cluster_id) < 0)
+		return;
 
 	if (dest_id != AGG_DST_ID) {
 		LM_DBG("received bin packet from: %s:%hu with source id: %d and cluster id: %d\n",
 				ip, port, source_id, cluster_id);
 	} else {
-		bin_pop_back_int(packet, &src_cluster_id);
+		if (bin_pop_back_int(packet, &src_cluster_id) < 0)
+			return;
+		if (src_cluster_id < 1 || cluster_id < 1) {
+			LM_ERR("Invalid bridge cluster ids: %d->%d\n",
+				src_cluster_id, cluster_id);
+			return;
+		}
 		agg_packet = 1;
 		LM_DBG("received bin agg-packet from: %s:%hu with source id: %d and "
 		    "cluster ids: %d->%d\n", ip, port, source_id, src_cluster_id, cluster_id);
+	}
+
+	/* The trailer must not overlap the variable-length BIN header. */
+	if (packet->front_pointer > packet->buffer.s + packet->buffer.len) {
+		LM_ERR("Incomplete module packet trailer\n");
+		return;
 	}
 
 	if (source_id == current_id) {
@@ -1501,8 +1514,11 @@ static void bin_rcv_mod_packets(bin_packet_t *packet, int packet_type,
 	}
 	lock_release(cl->current_node->lock);
 
-	if (agg_packet)
+	if (agg_packet) {
+		if (get_capability_status(cl, &cap->name) != CAP_ENABLED)
+			goto exit;
 		goto pass_message;
+	}
 
 	node = get_node_by_id(cl, source_id);
 	if (!node) {

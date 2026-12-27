@@ -139,7 +139,9 @@ to chroot after reading the config file.
 .BI \-u " uid"
 Changes the user id under which 
 .B opensips
-runs.
+runs. The user's supplementary groups are initialized, and the primary
+group defaults to the user's group unless overridden with
+.BR \-g .
 .TP 
 .BI \-g " gid"
 Changes the group id under which 

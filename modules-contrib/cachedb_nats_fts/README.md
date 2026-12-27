@@ -60,6 +60,10 @@ scan of the bucket instead (see the
 - There is no script interface.  `cache_store`, `cache_fetch` and
 `cache_raw_query` do not consult the index; only modules calling the
 CacheDB `query()` and `update()` API use it.
+- The index covers the *cachedb_nats*
+[kv_bucket](../cachedb_nats/README.md#kv_bucket-string) only.  A
+cachedb group whose URL names another bucket does not use it: its
+non-key queries scan its bucket and its non-key updates are refused.
 - Only keys that start with the *cachedb_nats*
 [fts_json_prefix](../cachedb_nats/README.md#fts_json_prefix-string) are indexed.
 - The index is kept per OpenSIPS instance.  Without a

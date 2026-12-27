@@ -493,6 +493,12 @@ int nats_registry_foreach(int (*cb)(nats_handle_t *h, void *user),
  * Context: any process; the real caller is the consumer process's
  * per-tick reconcile pass.
  */
+#ifdef UNIT_TESTS
+/* bucket locks nats_registry_foreach_unlocked() took (unit tests only) */
+extern int nc_ut_reg_walk_reads;
+/* the bucket a handle id hashes to */
+int nc_ut_reg_bucket_of(const str *id);
+#endif
 int nats_registry_foreach_unlocked(int (*cb)(nats_handle_t *h, void *user),
                                    void *user);
 

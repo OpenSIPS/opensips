@@ -143,6 +143,7 @@ void cn_ut_reject_nul_field(void)
 		memset(&con, 0, sizeof con);
 		memset(&ncon, 0, sizeof ncon);
 		ncon.kv = (kvStore *)cn_ut_fake_kv();
+		ncon.bucket_name = "unit_tests";
 		con.data = &ncon;
 		memset(&f, 0, sizeof f);
 		f.key.name.s = "aor";

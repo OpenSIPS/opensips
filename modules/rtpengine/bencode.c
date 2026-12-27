@@ -615,7 +615,8 @@ colon:
 		return NULL;
 	s++;
 
-	if (s + sl > end)
+	/* "s + sl" wraps around for a large enough length, so compare lengths */
+	if (sl > (unsigned long) (end - s))
 		return NULL;
 
 	ret = __bencode_item_alloc(buf, 0);

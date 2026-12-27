@@ -95,6 +95,9 @@ extern struct tm_binds tm_api;
 static thinfo_encoded_t encoded_uri_buf = { 0 };
 static thinfo_encoded_t decoded_uri_buf = { 0 };
 
+/* Contact has an explicit alias, but later Contacts still inherit U. */
+#define TH_CONTACT_USER_OVERRIDE (1U << 7)
+
 struct th_no_dlg_param {
 	str routes;
 	str username;
@@ -175,41 +178,30 @@ static thinfo_options_t *th_get_options(const str *);
 
 int topo_hiding_no_dlg(struct sip_msg *req, struct cell* t, unsigned int extra_flags, struct th_params *params) {
 	struct th_no_dlg_param *p = NULL;
-	str *username = NULL;
-	size_t param_size = 0;
+	str *callee_user = params ? &params->ct_callee_user : NULL;
+	size_t caller_len = params ? params->ct_caller_user.len : 0;
 
 	if (extra_flags & TOPOH_HIDE_CALLID)
 		LM_WARN("Cannot hide callid when dialog support is not engaged!\n");
 	if (extra_flags & TOPOH_DID_IN_USER)
 		LM_WARN("Cannot store DID in user when dialog support is not engaged!\n");
 
-	if (!(extra_flags & TOPOH_KEEP_USER) && params && params->ct_callee_user.len) {
-		param_size = sizeof *p + params->ct_callee_user.len;
-	} else {
-		param_size = sizeof *p;
-	}
-
-	p = shm_malloc(param_size);
+	p = shm_malloc(sizeof *p + caller_len);
 	if (p == NULL) {
 		LM_ERR("Failed to allocate params\n");
 		return -1;
 	}
 
 	memset(p, 0, sizeof *p);
-	
-	if (!(extra_flags & TOPOH_KEEP_USER)) {
-		if (params && params->ct_callee_user.len) {
-			p->username.s = (char *)(p + 1);
-			p->username.len =  params->ct_callee_user.len;
-			memcpy(p->username.s,  params->ct_callee_user.s,
-					params->ct_callee_user.len);
-			username = &params->ct_callee_user;
-		}
+	if (caller_len) {
+		p->username.s = (char *)(p + 1);
+		p->username.len = caller_len;
+		memcpy(p->username.s, params->ct_caller_user.s, caller_len);
 	}
 
 	p->flags = extra_flags;
 
-    if (th_no_dlg_onrequest(req, extra_flags, username) < 0) {
+    if (th_no_dlg_onrequest(req, extra_flags, callee_user) < 0) {
         LM_ERR("Failed to do topology_hiding on request\n");
         goto error;
     }
@@ -1139,6 +1131,9 @@ static int th_no_dlg_encode_contact(struct sip_msg *msg, uint16_t flags, str rou
 	prefix_len = 5; /* <sip: */
 
 	if (ct_user && ct_user->len) {
+		/* Preserve the original URI user in the encoded Contact. */
+		if (flags & TOPOH_KEEP_USER)
+			flags = (flags & ~TOPOH_KEEP_USER) | TH_CONTACT_USER_OVERRIDE;
 		ct_username = ct_user->s;
 		ct_username_len = ct_user->len;
 		prefix_len += 1 + /* @ */ + ct_username_len;
@@ -1580,7 +1575,11 @@ static int th_no_dlg_seq_handling(struct sip_msg *msg, str *info, decode_info_fn
 		return -1;
 	}
 
-	if (decoded_buffer.flags & TOPOH_KEEP_USER) {
+	if (decoded_buffer.flags & TH_CONTACT_USER_OVERRIDE) {
+		/* Restore U for later Contacts. The current URI came from the token. */
+		decoded_buffer.flags = (decoded_buffer.flags & ~TH_CONTACT_USER_OVERRIDE)
+			| TOPOH_KEEP_USER;
+	} else if (decoded_buffer.flags & TOPOH_KEEP_USER) {
 		if (parse_sip_msg_uri(msg) < 0) {
 			LM_ERR("Failed to parse request URI\n");
 			return -1;

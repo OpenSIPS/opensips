@@ -120,7 +120,7 @@ static int proto_tls_init(struct proto_info *pi);
 static int proto_tls_init_listener(struct socket_info *si);
 static int proto_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 static void tls_report(int type, unsigned long long conn_id, int conn_flags,
 		void *extra);
 static mi_response_t *tls_trace_mi(const mi_params_t *params,
@@ -130,6 +130,8 @@ static mi_response_t *tls_trace_mi_1(const mi_params_t *params,
 
 
 trace_dest t_dst;
+
+extern int is_tcp_main;
 
 struct tls_proto_data {
 	struct tls_data trace;
@@ -145,8 +147,7 @@ static inline int should_send_tls_async_proxy_protocol(
 		(c->flags & F_CONN_PROXY_OUT_SENT) == 0;
 }
 
-static int tls_async_queue_proxy_header(struct tcp_connection *c,
-		const struct sip_msg *msg)
+static int tls_async_queue_proxy_header(struct tcp_connection *c)
 {
 	struct tls_proto_data *data;
 	int dbg_len;
@@ -155,8 +156,12 @@ static int tls_async_queue_proxy_header(struct tcp_connection *c,
 	if (!should_send_tls_async_proxy_protocol(c))
 		return 0;
 
-	if ((c->flags & F_CONN_INIT) == 0 || !c->proto_data)
+	if (!is_tcp_main || (c->flags & F_CONN_INIT) == 0 || !c->proto_data) {
+		/* not connected yet - the header will be built at write time;
+		 * also, never touch the proto_data from other processes, as it
+		 * is private to TCP main */
 		return 0;
+	}
 	data = c->proto_data;
 	if (!data->pp_hdr) {
 		LM_ERR("missing TLS PROXY header buffer on conn %u\n", c->id);
@@ -165,10 +170,8 @@ static int tls_async_queue_proxy_header(struct tcp_connection *c,
 	if (data->pp_hdr->len > 0)
 		return 0;
 
-	pp_len = build_outbound_proxy_protocol_v1_hdr(msg ? &msg->rcv : NULL,
-			&c->rcv.dst_ip, c->rcv.dst_port,
-			&c->rcv.src_ip, c->rcv.src_port,
-			data->pp_hdr->s, PROXY_PROTOCOL_BUF_MAX);
+	pp_len = build_stream_proxy_protocol_v1_hdr(c, data->pp_hdr->s,
+			PROXY_PROTOCOL_BUF_MAX);
 	if (pp_len < 0) {
 		LM_ERR("failed to build outbound PROXY header\n");
 		return -1;
@@ -206,7 +209,7 @@ static int tls_async_send_proxy_header(struct tcp_connection *c, int fd)
 	if (data->pp_hdr->len <= 0) {
 		/* fallback for cases where no per-message context was available */
 		return send_stream_proxy_protocol_v1(c, fd, tls_send_tout, 0,
-				NULL, "TLS");
+				"TLS");
 	}
 
 	dbg_len = data->pp_hdr->len;
@@ -596,7 +599,7 @@ static void tls_report(int type, unsigned long long conn_id, int conn_flags,
 
 static int proto_tls_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	struct tcp_connection *c;
 	struct tls_domain *dom;
@@ -611,12 +614,13 @@ static int proto_tls_send(const struct socket_info* send_sock,
 		dom = (cert_check_on_conn_reusage==0)?
 			NULL : tls_mgm_api.find_client_domain( &ip, port);
 		fd = -1;
-		n = tcp_conn_get(id, &ip, port, PROTO_TLS, dom, &c, send_sock);
+		n = tcp_conn_get(id, &ip, port, PROTO_TLS, dom,
+				ri, &c, send_sock);
 		if (dom)
 			tls_mgm_api.release_domain(dom);
 	}else if (id){
 		fd = -1;
-		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, &c, NULL);
+		n = tcp_conn_get(id, 0, 0, PROTO_NONE, NULL, NULL, &c, NULL);
 	}else{
 		LM_CRIT("prot_tls_send called with null id & to\n");
 		return -1;
@@ -648,8 +652,9 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("async TCP connect failed\n");
 				return -1;
 			}
+			save_stream_proxy_protocol_origin(c, ri);
 			rlen = len;
-			if (tls_async_queue_proxy_header(c, msg) < 0) {
+			if (tls_async_queue_proxy_header(c) < 0) {
 				rlen = -1;
 				goto con_release;
 			}
@@ -668,6 +673,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 				LM_ERR("connect failed\n");
 				return -1;
 			}
+			save_stream_proxy_protocol_origin(c, ri);
 		}
 
 		goto send_it;
@@ -684,7 +690,7 @@ static int proto_tls_send(const struct socket_info* send_sock,
 
 send_it:
 	LM_DBG("sending on conn %p...\n", c);
-	if (tls_async_queue_proxy_header(c, msg) < 0) {
+	if (tls_async_queue_proxy_header(c) < 0) {
 		LM_ERR("failed to send outbound PROXY header\n");
 		rlen = -1;
 		goto con_release;

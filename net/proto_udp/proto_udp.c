@@ -48,7 +48,7 @@ static int proto_udp_init_listener(struct socket_info *si);
 static int proto_udp_bind_listener(struct socket_info *si);
 static int proto_udp_send(const struct socket_info* send_sock,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg);
+		unsigned int id, const struct receive_info *ri);
 
 static int udp_read_req(const struct socket_info *src, int* bytes_read);
 
@@ -211,7 +211,7 @@ static int udp_read_req(const struct socket_info *si, int* bytes_read)
  */
 static int proto_udp_send(const struct socket_info* source,
 		char* buf, unsigned int len, const union sockaddr_union* to,
-		unsigned int id, struct sip_msg *msg)
+		unsigned int id, const struct receive_info *ri)
 {
 	int n, tolen, pp_len = 0;
 	int dst_port, dbg_len;
@@ -223,7 +223,7 @@ static int proto_udp_send(const struct socket_info* source,
 	if ((source->flags & SI_PROXY_OUT) != 0) {
 		su2ip_addr(&dst_ip, to);
 		dst_port = su_getport(to);
-		pp_len = build_outbound_proxy_protocol_v1_hdr(msg ? &msg->rcv : NULL,
+		pp_len = build_outbound_proxy_protocol_v1_hdr(ri,
 				&source->address, source->port_no,
 				&dst_ip, dst_port, pp_hdr, sizeof(pp_hdr));
 		if (pp_len < 0) {

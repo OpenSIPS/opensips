@@ -414,6 +414,17 @@ static const cmd_export_t cmds[] = {
 	{0, 0, {{0, 0, 0}}, 0}
 };
 
+static const acmd_export_t acmds[] = {
+	/* the same read without blocking the worker (needs nats_consumer) */
+	{"nats_kv_get", (acmd_function)w_nats_kv_get_async, {
+		{CMD_PARAM_STR, 0, 0},
+		{CMD_PARAM_STR, 0, 0},
+		{CMD_PARAM_VAR, 0, 0},
+		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
+		{0, 0, 0}}},
+	{0, 0, {{0, 0, 0}}}
+};
+
 static const mi_export_t mi_cmds[] = {
 	{"nats_kv_status", 0, 0, 0, {
 		{mi_nats_kv_status, {0}},
@@ -522,7 +533,7 @@ struct module_exports exports = {
 	0,                          /* load function */
 	&deps,                      /* OpenSIPS module dependencies */
 	cmds,                       /* exported functions */
-	0,                          /* exported async functions */
+	acmds,                      /* exported async functions */
 	params,                     /* exported parameters */
 	0,                          /* exported statistics */
 	mi_cmds,                    /* exported MI functions */
@@ -857,6 +868,13 @@ static int mod_init(void)
 
 	if (nats_bind_api("cachedb_nats") < 0)
 		return -1;
+
+	/* async(nats_kv_get()) sends its read with nats_consumer, if loaded */
+	{
+		load_nats_consumer_f load_nc = (load_nats_consumer_f)
+			find_export("load_nats_consumer", 0);
+		cdbn_nc_bound = load_nc && load_nc(&cdbn_nc) == 0;
+	}
 
 	/* Capture our pid while we are still the MAIN process, pre-fork: the
 	 * dedicated watcher/reaper processes compare getppid() against this to

@@ -60,6 +60,7 @@
 #include "nats_rpc_slot.h"
 #include "nats_rpc_ipc.h"
 #include "nats_rpc_consumer.h"
+#include "nats_consumer_api.h"
 
 static int  mod_init(void);
 static int  child_init(int rank);
@@ -141,7 +142,17 @@ static int w_nats_consumer_bind(struct sip_msg *msg, str *config_str)
  * operator opts into worker-blocking sync calls from the SIP
  * worker contexts (REQUEST/FAILURE/BRANCH/ERROR routes).  See
  * nats_request_allow_sync_setter(). */
+static int load_nats_consumer(nats_consumer_api_t *api)
+{
+	api->request_async = w_nats_request_async;
+	api->reply_data = nats_rpc_cur_data;
+	api->reply_hdr = nats_rpc_cur_hdr;
+	return 0;
+}
+
 static cmd_export_t cmds[] = {
+	{ "load_nats_consumer", (cmd_function)load_nats_consumer,
+		{{0, 0, 0}}, 0 },
 	{ "nats_fetch", (cmd_function)w_nats_fetch, {
 		{CMD_PARAM_STR, 0, 0},
 		{CMD_PARAM_INT|CMD_PARAM_OPT, 0, 0},

@@ -10,3 +10,7 @@ LIBS+=-ljwt
 
 include ../../Makefile.modules
 include ../../Makefile.openssl
+
+ifeq ($(shell pkg-config --atleast-version=1.16.0 libjwt && echo yes),yes)
+	DEFS += -DHAVE_JWT_ALG_PS256
+endif

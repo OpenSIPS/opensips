@@ -683,16 +683,27 @@ out:
  * availability of the reconcile pass beats the lock-hold optimisation
  * on a box that is out of pkg memory.
  */
+#ifdef UNIT_TESTS
+int nc_ut_reg_walk_reads;
+int nc_ut_reg_bucket_of(const str *id) { return bucket_index(id); }
+#endif
+
 int nats_registry_foreach_unlocked(int (*cb)(nats_handle_t *h, void *user),
                                    void *user)
 {
 	nats_handle_t **snap, *cur;
-	int i, n = 0, cap, rc = 0;
+	int i, n = 0, want, cap, rc = 0;
 
 	if (!g_registry || !cb)
 		return 0;
 
-	cap = nats_registry_count() + 8;   /* races with bind: see below */
+	/* the count lags a bind (raised after the link) and an unbind
+	 * (dropped after the unlink): a handle it misses is visited on the
+	 * next pass, like the overflow below */
+	want = nats_registry_count();
+	if (want <= 0)
+		return 0;
+	cap = want + 8;   /* races with bind: see below */
 	snap = pkg_malloc((size_t)cap * sizeof(*snap));
 	if (!snap) {
 		LM_WARN("foreach_unlocked: snapshot alloc (%d slots) failed; "
@@ -701,9 +712,12 @@ int nats_registry_foreach_unlocked(int (*cb)(nats_handle_t *h, void *user),
 	}
 
 	lock_start_read(g_registry->global_lock);
-	for (i = 0; i < g_registry->bucket_count; i++) {
+	for (i = 0; i < g_registry->bucket_count && n < want; i++) {
 		nats_bucket_t *b = &g_registry->buckets[i];
 		lock_start_read(b->lock);
+#ifdef UNIT_TESTS
+		nc_ut_reg_walk_reads++;
+#endif
 		for (cur = b->head; cur; cur = cur->next) {
 			if (n >= cap) {
 				/* a bind raced the count snapshot; the overflow

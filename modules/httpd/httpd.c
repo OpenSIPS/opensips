@@ -50,6 +50,7 @@
 #define DEFAULT_POST_BUF_SIZE 1024
 #define DEFAULT_TLS_CIPHERS "SECURE256:+SECURE192:-VERS-ALL:+VERS-TLS1.2"
 #define DEFAULT_CONN_TIMEOUT 30
+#define HTTPD_DEFAULT_IP "127.0.0.1"
 
 /* module functions */
 static int mod_init();
@@ -59,7 +60,6 @@ static mi_response_t *mi_list_root_path(const mi_params_t *params,
 						struct mi_handler *async_hdl);
 
 int port = 8888;
-str ip = {"127.0.0.1", 9};
 str buffer = {NULL, 0};
 unsigned int hd_conn_timeout_s = DEFAULT_CONN_TIMEOUT;
 str tls_cert_file = {NULL, 0};
@@ -337,6 +337,8 @@ static int mod_init(void)
 					s->ip.len, s->ip.s, s->name.len, s->name.s);
 				return -1;
 			}
+		} else {
+			s->ip = str_init(HTTPD_DEFAULT_IP);
 		}
 
 		if (s->workers < 1)

@@ -125,6 +125,7 @@ static unsigned long get_registrant_count(enum reg_stat_filter filter)
 		return 0;
 	}
 
+	lock_start_read(reg_reload_lock);
 	for (i = 0; i < reg_hsize; i++) {
 		lock_get(&reg_htable[i].lock);
 		ret = slinkedl_traverse(reg_htable[i].p_list,
@@ -137,6 +138,7 @@ static unsigned long get_registrant_count(enum reg_stat_filter filter)
 		}
 	}
 
+	lock_stop_read(reg_reload_lock);
 	return count;
 }
 

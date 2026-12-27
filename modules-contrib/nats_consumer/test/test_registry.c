@@ -370,6 +370,31 @@ static int walk_cb(nats_handle_t *h, void *arg)
 	return 0;
 }
 
+static int count_cb(nats_handle_t *h, void *arg)
+{
+	(void)h; (void)arg;
+	return 0;
+}
+
+/* the reconcile walk runs on every pass of the consumer loop: with no
+ * handle bound it takes no bucket lock, and it stops at the last handle */
+static void walk_cost(void)
+{
+	str id = str_init("ut_bind");   /* the one handle test/opensips.cfg binds */
+	int r0;
+
+	ok(nats_registry_count() == 1 && nats_registry_lookup_weak(&id),
+		"registry: walk cost starts with the cfg's one handle");
+	r0 = nc_ut_reg_walk_reads;
+	(void)nats_registry_foreach_unlocked(count_cb, NULL);
+	diag("walk over 1 handle (bucket %d): %d bucket locks",
+		nc_ut_reg_bucket_of(&id), nc_ut_reg_walk_reads - r0);
+	r0 = nc_ut_reg_walk_reads;
+	ok(nats_registry_foreach_unlocked(count_cb, NULL) == 0 &&
+		nc_ut_reg_walk_reads - r0 == nc_ut_reg_bucket_of(&id) + 1,
+		"registry: the walk stops at the bucket of the last handle");
+}
+
 static void walk_unlocked(void)
 {
 	nats_handle_t *a = NULL, *b = NULL, *c = NULL;
@@ -439,6 +464,7 @@ static void ring_order(void)
 
 void nc_ut_registry(void)
 {
+	walk_cost();
 	walk_unlocked();
 	ring_order();
 	bind_lookup();

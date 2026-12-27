@@ -135,6 +135,7 @@ static inline char *decode_mail_url(char *p, char *p_end, char *url,
 	status = EMAIL_TO;
 	(*nr_attr) ++;
 	set_attr_type(p, TO_ATTR, p_end, error); /* attr type */
+	check_overflow(p, 2, p_end, error);
 	len = ((unsigned short*)(p));  /* attr val's len */
 	*len = 0; /* init the len */
 	p += 2;
@@ -203,6 +204,7 @@ static inline char *decode_mail_url(char *p, char *p_end, char *url,
 							break;
 						}
 						(*nr_attr) ++;
+						check_overflow(p, 2, p_end, error);
 						len = ((unsigned short*)(p));  /* attr val's len */
 						*len = 0; /* init the len */
 						p += 2;
@@ -244,6 +246,7 @@ static inline char *decode_mail_url(char *p, char *p_end, char *url,
 			default:
 				switch (status) {
 					case EMAIL_TO:
+						check_overflow(p, 1, p_end, error);
 						(*len)++;
 						*(p++) = c;
 						if (*len==URL_MAILTO_LEN &&
@@ -255,8 +258,12 @@ static inline char *decode_mail_url(char *p, char *p_end, char *url,
 						}
 						break;
 					case EMAIL_KNOWN_HDR_BODY:
-						if ((*len)<max_len) (*len)++;
-						*(p++) = c;
+						/* keep only the first max_len chars */
+						if ((*len)<max_len) {
+							check_overflow(p, 1, p_end, error);
+							(*len)++;
+							*(p++) = c;
+						}
 						break;
 					case EMAIL_HDR_NAME:
 						if (hdr_len<MAX_EMAIL_HDR_SIZE) hdr_len++;

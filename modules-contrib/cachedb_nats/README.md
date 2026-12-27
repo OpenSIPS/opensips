@@ -300,6 +300,27 @@ its group membership; *map_remove(NULL, group)* deletes every map of the
 group.  Removing what does not exist succeeds.
 
 
+*map_get* and *map_remove* find the entries of a map by reading the
+bucket's stream with direct gets: one request to
+`$JS.API.DIRECT.GET.KV_<bucket>` (with `next_by_subj`) per stored
+message under the map, a read like the one a KV get makes on
+`$JS.API.DIRECT.GET.KV_<bucket>.>`; *map_get* takes each field's value
+from that read, so it reads nothing twice.  They create no consumer, so a NATS
+user limited to its own bucket needs no `$JS.API.CONSUMER.CREATE`
+permission, which would also let it have the bucket's messages
+delivered to any subject.  A
+bucket whose stream does not allow direct gets (created without
+`allow_direct`, as before nats-server 2.9) is listed through an ordered
+consumer, which needs that permission.
+
+
+The listing reads every message the stream keeps under the map, old
+revisions included, so its cost grows with
+[kv_history](#kv_history-integer): with the default of 1 a b2b restore
+makes as many requests as the bucket holds fields, plus one; with a
+history of 5 a full bucket takes about five times as many.
+
+
 > [!NOTE]
 > b2b loads its state in `mod_init`, before OpenSIPS forks its
 > processes.  The NATS connection made for that is closed before the
@@ -380,6 +401,97 @@ during the outage is reported once, with its latest value.  If the
 bucket was deleted and recreated meanwhile, the watcher logs a warning
 and starts at the new bucket's end.  With the index loaded, the watcher
 also rebuilds it after a reconnect.
+
+
+### Blocking and async reads
+
+
+Every CacheDB call and every *nats_kv_\** function waits for the
+broker's answer: the process that runs it does nothing else for one
+round trip (two for a usrloc update).  A SIP worker therefore serves at
+most about *1 / round trip* requests per second, and all the workers
+together about *workers / round trip*.  Above that, requests queue in
+the socket and the kernel drops them once its buffer is full.  For
+example, with 4 UDP workers and a 22 ms round trip to the broker, a
+script that reads one key per request serves about 180 requests per
+second; offered 800 per second, it dropped about 970 of 3 200 requests
+and answered 560 more only after 5 seconds.
+
+
+To read a key without blocking the worker, call *nats_kv_get()* inside
+*async()*: the worker serves other requests until the broker answers,
+and the resume route gets the value and the return code.  The read is
+a JetStream direct get sent by the asynchronous request machinery of
+[nats_consumer](../nats_consumer/README.md), which must be loaded.  In
+the example above, the same reads served 800 requests per second
+without a loss, 99% of them within 23 ms.
+
+
+```opensips title="Asynchronous KV read"
+loadmodule "nats_consumer.so"
+modparam("nats_consumer", "nats_url", "nats://127.0.0.1:4222")
+
+route {
+    route(kv_read);
+}
+
+route[kv_read] {
+    async(nats_kv_get("", $hdr(X-Key), $var(val)), kv_got);
+}
+
+route[kv_got] {
+    $var(rc) = $retcode;    # the next test would overwrite $retcode
+    if ($var(rc) == -2) {
+        t_reply(404, "Not Found");          # no such key, or deleted
+        exit;
+    }
+    if ($var(rc) != 1) {
+        t_reply(500, "KV Read Failed");    # timeout, broker down, ...
+        exit;
+    }
+    xlog("value: $var(val)\n");
+    t_reply(200, "OK");
+}
+```
+
+
+A request can also wait until a key is created, without holding a
+worker: with [kv_watch](#kv_watch-string) covering the key, the
+*E_NATS_KV_CHANGE* event announces it, and the asynchronous
+*wait_for_event()* of *event_routing* resumes the request when it
+does.  Wait in short slices and read the key again after each one, so
+a key created between the read and the start of the wait is not missed.
+The filter is a shell pattern: a `\` in a key must be doubled.
+
+
+```opensips title="Wait until a key is created"
+loadmodule "event_routing.so"
+modparam("cachedb_nats", "kv_watch", ">")
+
+route[kv_got] {
+    # ... as above, but on -2 (no such key):
+    $avp(filter) = "key=" + $hdr(X-Key);
+    async(wait_for_event("E_NATS_KV_CHANGE", $avp(filter), 1), kv_event);
+}
+
+route[kv_event] {
+    if ($retcode > 0 && $avp(operation) == "put") {
+        xlog("created: $avp(value)\n");
+        t_reply(200, "OK");
+        exit;
+    }
+    # one second without the key: read it again, then wait again
+    # (count the slices to give up at some point)
+    route(kv_read);
+}
+```
+
+
+A script that keeps the blocking functions can raise its capacity only
+with more workers (*udp_workers*, *tcp_workers*) or a broker closer to
+OpenSIPS.  [kv_op_timeout_ms](#kv_op_timeout_ms-integer) bounds how
+long a worker waits for a broker that does not answer; it does not help
+when every answer is merely slow.
 
 
 ### Cluster Configuration
@@ -844,7 +956,8 @@ key, so separate trust domains need separate buckets (and NATS
 accounts).
 - **Latency:** each REGISTER makes two synchronous round trips to the
 broker; one bucket shared across data centres is recommended only
-below about 50 ms round-trip time.
+below about 50 ms round-trip time.  The script functions block their
+worker too (see [Blocking and async reads](#blocking-and-async-reads)).
 
 
 ### Dependencies
@@ -927,6 +1040,14 @@ The name is read from the URL text itself, from the first `/` after the
 last `@` (before any `?`), so a user name, password or token may contain
 a raw `/` (`nats://svc:pa/ss@h:4222/`) as well as `%2F`.  The group
 and bucket each connection uses are logged once at INFO level.
+
+
+The search index ([cachedb_nats_fts](../cachedb_nats_fts/README.md))
+describes kv_bucket only, so a group on another bucket never uses it,
+even when cachedb_nats_fts is loaded: a query on a field other than the
+primary key is served by one pass over the group's bucket, and an update
+selected by such a field is refused (only primary-key updates are
+accepted), as without cachedb_nats_fts.
 
 
 This parameter may be set more than once to register multiple cache
@@ -1950,7 +2071,17 @@ Return values:
 - **-2** - key not found.
 
 
-This function can be used from any route.
+This function can be used from any route.  It blocks the worker for a
+round trip to the broker.
+
+
+Called inside *async()*, it does not: the read is sent by
+[nats_consumer](../nats_consumer/README.md), which must be loaded, and
+the resume route gets the same return values (see
+[Blocking and async reads](#blocking-and-async-reads)).  The
+asynchronous read does not create a missing bucket: it fails with
+**-1**.  It waits at most [kv_op_timeout_ms](#kv_op_timeout_ms-integer)
+(5 seconds, the library default, when that is 0 or less).
 
 
 ```opensips title="nats_kv_get usage"

@@ -258,7 +258,7 @@ int pv_get_nats_request_id(struct sip_msg *msg, pv_param_t *param,
 int pv_get_nats_hdr(struct sip_msg *msg, pv_param_t *param,
                     pv_value_t *res)
 {
-	const nats_cur_msg_t *cur = nats_fetch_current();
+	nats_cur_msg_t *cur = nats_fetch_current();
 	str                   name = {0, 0};
 	str                   value = {0, 0};
 
@@ -277,6 +277,23 @@ int pv_get_nats_hdr(struct sip_msg *msg, pv_param_t *param,
 		return pv_get_null(msg, param, res);
 
 	return pv_get_strval(msg, param, res, &value);
+}
+
+/* the current reply for nats_consumer_api_t (nats_consumer_api.h) */
+int nats_rpc_cur_data(str *data)
+{
+	nats_cur_msg_t *cur = nats_fetch_current();
+
+	if (!cur || !cur->has_message)
+		return -1;
+	data->s = cur->slot.data;
+	data->len = (int)cur->slot.data_len;
+	return 0;
+}
+
+int nats_rpc_cur_hdr(const str *name, str *value)
+{
+	return hdr_stream_find(nats_fetch_current(), name, value);
 }
 
 /* ── per-worker outbound header staging ──────────────────────── */
@@ -607,7 +624,7 @@ const char *nats_rpc_cstr_buf(char *buf, size_t cap, const char *src, int len)
 
 int w_nats_reply(struct sip_msg *msg, str *payload)
 {
-	const nats_cur_msg_t *cur = nats_fetch_current();
+	nats_cur_msg_t *cur = nats_fetch_current();
 	natsConnection       *nc;
 	natsMsg              *out = NULL;
 	natsStatus            s;

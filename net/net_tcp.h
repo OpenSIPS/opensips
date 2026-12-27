@@ -86,9 +86,17 @@ int tcp_init_sock_opt(int s, const struct tcp_conn_profile *prof, enum si_flags 
 
 /********************** TCP conn management functions ************************/
 
-/* returns the shared connection identified by either the id or destination */
+/* tcp_conn_get() PROXY endpoints matching any connection */
+extern const struct receive_info tcp_conn_pp_any;
+#define TCP_CONN_PP_ANY (&tcp_conn_pp_any)
+
+/* returns the shared connection identified by either the id or destination;
+ * when searched by destination, outbound send_proxy_protocol connections
+ * only match if they advertise the original endpoints of @pp_ri (the receive
+ * info of the message to be sent, NULL if none), unless TCP_CONN_PP_ANY */
 int tcp_conn_get(int unsigned id, struct ip_addr* ip, int port,
 		enum sip_protos proto, void *proto_extra_id,
+		const struct receive_info *pp_ri,
 		struct tcp_connection** conn, const struct socket_info* send_sock);
 
 /* creates a new tcp conn around a newly connected socket */
