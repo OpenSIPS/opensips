@@ -1,5 +1,5 @@
 /*
- * Unit tests for graceful drain admission policy.
+ * Unit tests for graceful drain admission and remaining work.
  *
  * Copyright (C) 2026 OpenSIPS Project
  *
@@ -25,6 +25,7 @@
 
 #include "../../../parser/msg_parser.h"
 
+void drain_test_remaining(void);
 int drain_test_should_reject(struct sip_msg *msg, int draining,
 	int reject_invites, int reject_registers);
 
@@ -115,4 +116,5 @@ static void test_policy(void)
 void mod_tests(void)
 {
 	test_policy();
+	drain_test_remaining();
 }

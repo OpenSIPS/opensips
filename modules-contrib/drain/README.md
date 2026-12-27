@@ -54,13 +54,14 @@ Reject REGISTER requests while draining. Default: `1`.
 #### ignore_backup_dialogs (integer)
 
 Default: `0`. Set to `1` to exclude confirmed dialogs received through
-replication whose sharing tag is in backup state on this node. Calls created
-locally always count, including calls with a missing or misspelled tag.
-Untagged dialogs and copies whose tag is active here or cannot be read
-also count. Early dialogs and transactions follow their usual rules.
+replication whose sharing tag is in backup state on this node.
 
-With this option enabled, the drain monitor scans the dialog table once
-per second, even while the node is accepting new calls.
+Locally created calls always count, even if the tag is missing or misspelled.
+A replica with no tag also counts. If a replica has a tag name this node
+does not know, clusterer creates the tag in backup state. This excludes the
+replica, even if the peer misspelled the name. Replicas with an active tag
+or a tag whose state cannot be read still count. Early dialogs and
+transactions follow their usual rules.
 
 After a restart, a dialog received through cluster sync follows the same
 rule as any other replica. A dialog loaded from the database counts until
@@ -131,9 +132,12 @@ plus `tm:inuse_transactions` when `wait_transactions` is enabled. Dialogs
 which have not yet received any provisional reply are not visible in the
 dialog gauges and are only covered through the transaction count.
 
-With `ignore_backup_dialogs=1`, the drain monitor samples the filtered
-`drain:remaining` statistic once per second. Before its first sample this
-statistic includes all active dialogs. Use MI `drain:status` for a fresh read.
+With `ignore_backup_dialogs=1`, the monitor scans the dialog table once
+per second while drain mode is enabled. The `drain:remaining` statistic
+uses the latest sample from the current drain. While drain mode is off
+and until the first sample after enabling it, the statistic uses live
+counters that include backup copies. Use MI `drain:status` for a fresh
+filtered count at any time.
 It returns `active_dialogs` (all confirmed dialogs) and `counted_active_dialogs`
 (the confirmed dialogs included in `remaining`).
 
