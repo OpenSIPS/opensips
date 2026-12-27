@@ -38,6 +38,130 @@ running OpenSIPS with this module loaded:
 - *None*.
 
 
+### Exported Parameters
+
+
+#### require_ice (integer)
+
+
+Used by *media_security_check()*. Require valid effective
+`a=ice-ufrag` and `a=ice-pwd` credentials for every active RTP media
+section. Session-level credentials are inherited unless a media section
+supplies its own values. The values must follow the RFC 8839 grammar:
+4 to 256 (ufrag) and 22 to 256 (pwd) characters out of letters, digits,
+`+` and `/`.
+
+
+*Default value is "1".*
+
+
+```opensips title="Set require_ice parameter"
+...
+modparam("sipmsgops", "require_ice", 0)
+...
+```
+
+
+#### require_dtls_srtp (integer)
+
+
+Used by *media_security_check()*. Require a valid DTLS fingerprint, a
+valid `setup` role (`active`, `passive`, `actpass` or `holdconn`) and a
+DTLS-SRTP profile (`UDP/TLS/RTP/SAVP` or `UDP/TLS/RTP/SAVPF`) for every
+active RTP media section. Session-level fingerprint/setup values are
+inherited by media sections.
+
+
+A fingerprint is valid if its hash function is one of `sha-1`,
+`sha-224`, `sha-256`, `sha-384` or `sha-512` (case-insensitive) and its
+value consists of colon-separated hex byte pairs of exactly that
+digest's length. MD2, MD5 and unknown hash functions are not accepted.
+
+
+*Default value is "1".*
+
+
+```opensips title="Set require_dtls_srtp parameter"
+...
+modparam("sipmsgops", "require_dtls_srtp", 0)
+...
+```
+
+
+#### require_rtcp_mux (integer)
+
+
+Used by *media_security_check()*. Require `a=rtcp-mux` in every active
+RTP media section.
+
+
+*Default value is "1".*
+
+
+```opensips title="Set require_rtcp_mux parameter"
+...
+modparam("sipmsgops", "require_rtcp_mux", 0)
+...
+```
+
+
+#### require_turn_relay (integer)
+
+
+Used by *media_security_check()*. Require at least one ICE candidate
+with `typ relay` in an active media section. This is useful for
+deployments which must prove TURN reachability, but is disabled by
+default because a direct or server-reflexive path is normally valid.
+
+
+*Default value is "0".*
+
+
+```opensips title="Set require_turn_relay parameter"
+...
+modparam("sipmsgops", "require_turn_relay", 1)
+...
+```
+
+
+#### allow_sdes (integer)
+
+
+Used by *media_security_check()* and *media_security_profile("secure")*.
+Allow SDES-SRTP to satisfy the secure-media requirement when DTLS-SRTP
+is absent. With SDES allowed, each active RTP media section must be
+keyed either by DTLS-SRTP or by SDES, i.e. use `RTP/SAVP` or
+`RTP/SAVPF` with at least one `a=crypto:<tag> <suite> inline:<key>`
+attribute.
+
+
+*Default value is "0".*
+
+
+```opensips title="Set allow_sdes parameter"
+...
+modparam("sipmsgops", "allow_sdes", 1)
+...
+```
+
+
+#### emit_compliant (integer)
+
+
+Raise the *E_MEDIA_SECURITY_COMPLIANT* event for compliant SDP in
+addition to the violation events.
+
+
+*Default value is "0".*
+
+
+```opensips title="Set emit_compliant parameter"
+...
+modparam("sipmsgops", "emit_compliant", 1)
+...
+```
+
+
 ### Exported Functions
 
 
@@ -1187,6 +1311,113 @@ stream_delete("video");
 ```
 
 
+#### media_security_check()
+
+
+Validates the media-security negotiation carried in the SDP body
+against the policy configured through the *require_ice*,
+*require_dtls_srtp*, *require_rtcp_mux*, *require_turn_relay* and
+*allow_sdes* parameters. OpenSIPS remains the SIP signaling plane; ICE
+connectivity checks, STUN/TURN allocation and SRTP packet processing
+belong in the media endpoint/relay (for example RTPengine). This
+function makes those negotiations enforceable and observable at the
+SIP layer.
+
+
+Policy is evaluated per active RTP `m=` section. Session-level ICE,
+fingerprint and setup attributes are inherited by RTP media according
+to SDP rules, while media-level attributes do not leak into sibling
+media sections. Non-RTP sections such as WebRTC data channels, and
+rejected `m=` sections using port 0, do not make RTP security checks
+fail. The classification is fail-closed:
+
+
+- transport protocol tokens are matched case-insensitively, and every
+active `audio`/`video` section is treated as RTP media, even with a
+missing or non-RTP transport token;
+- port 0 sections carrying `a=bundle-only` (RFC 8843) are considered
+active;
+- `a=candidate` and `a=crypto` are only taken into account inside
+active media sections, as both are media-level attributes;
+- if the message carries several `application/sdp` body parts (e.g.
+`multipart/alternative`), every part must satisfy the policy. If there
+is no SDP body at all, the check fails.
+
+
+Returns *true* if the policy is satisfied. On violation it returns
+*false* and raises the *E_MEDIA_SECURITY_VIOLATION* event.
+
+
+This function can be used from any route.
+
+
+```opensips title="media_security_check usage"
+...
+if (has_body_part("application/sdp") && !media_security_check()) {
+    send_reply(488, "Media security policy failed");
+    exit;
+}
+...
+```
+
+
+#### media_security_profile(profile)
+
+
+Same as *media_security_check()*, but applying a predefined policy
+instead of the module parameters.
+
+
+Parameters:
+
+
+- *profile* (string) - one of:
+    - `webrtc` - ICE + DTLS-SRTP + RTCP mux;
+    - `webrtc-turn` - same as `webrtc`, plus a TURN relay candidate;
+    - `sdes` - secure RTP with SDES allowed;
+    - `secure` - DTLS-SRTP, optionally SDES if *allow_sdes* is set.
+
+
+This function can be used from any route.
+
+
+```opensips title="media_security_profile usage"
+...
+if (!media_security_profile("webrtc")) {
+    send_reply(488, "WebRTC media requirements not met");
+    exit;
+}
+...
+```
+
+
+#### media_security_has(feature)
+
+
+Probes one media-security capability of the SDP body, using the same
+classification as *media_security_check()*. If the message carries
+several `application/sdp` body parts, the feature is reported only if
+present in all of them.
+
+
+Parameters:
+
+
+- *feature* (string) - one of `ice`, `candidate`, `srflx`, `relay`,
+`dtls-srtp`, `sdes`, `rtcp-mux` or `srtp`.
+
+
+This function can be used from any route.
+
+
+```opensips title="media_security_has usage"
+...
+if (media_security_has("relay"))
+    xlog("caller offers a TURN relay candidate\n");
+...
+```
+
+
 #### list_hdr_has_option(hdr_name, option)
 
 
@@ -1359,6 +1590,103 @@ FAILURE_ROUTE, BRANCH_ROUTE and LOCAL_ROUTE.
        }
 ...
 ```
+
+
+### Exported Statistics
+
+
+#### media_security_checks
+
+
+Number of *media_security_check()* / *media_security_profile()*
+evaluations.
+
+
+#### media_security_violations
+
+
+Number of evaluations that failed the policy.
+
+
+#### media_security_ice_sdps
+
+
+Number of evaluated SDPs with ICE credentials on every active RTP
+media section.
+
+
+#### media_security_ice_candidate_sdps
+
+
+Number of evaluated SDPs carrying at least one ICE candidate.
+
+
+#### media_security_stun_srflx_sdps
+
+
+Number of evaluated SDPs carrying a server-reflexive (STUN) candidate.
+
+
+#### media_security_dtls_srtp_sdps
+
+
+Number of evaluated SDPs with DTLS-SRTP on every active RTP media
+section.
+
+
+#### media_security_turn_relay_sdps
+
+
+Number of evaluated SDPs carrying a relay (TURN) candidate.
+
+
+#### media_security_sdes_sdps
+
+
+Number of evaluated SDPs carrying an SDES `a=crypto` attribute.
+
+
+#### media_security_rtcp_mux_sdps
+
+
+Number of evaluated SDPs with `a=rtcp-mux` on every active RTP media
+section.
+
+
+### Exported Events
+
+
+#### E_MEDIA_SECURITY_VIOLATION
+
+
+This event is raised when *media_security_check()* or
+*media_security_profile()* rejects an SDP.
+
+
+Parameters:
+
+
+- *reason* - one of `no-sdp`, `ice-required`,
+`dtls-srtp-required`, `rtcp-mux-required` or
+`turn-relay-candidate-required`
+- *ice* - 1 if ICE credentials were found on every active RTP media
+section
+- *candidate* - 1 if any ICE candidate was found
+- *stun_srflx* - 1 if a server-reflexive candidate was found
+- *dtls_srtp* - 1 if DTLS-SRTP was found on every active RTP media
+section
+- *rtcp_mux* - 1 if `a=rtcp-mux` was found on every active RTP media
+section
+- *relay_candidate* - 1 if a relay candidate was found
+- *sdes* - 1 if an SDES `a=crypto` attribute was found
+
+
+#### E_MEDIA_SECURITY_COMPLIANT
+
+
+This event is raised for successful checks when the *emit_compliant*
+parameter is set. It carries the same parameters as
+*E_MEDIA_SECURITY_VIOLATION*, except *reason*.
 
 
 ### Known Limitations
