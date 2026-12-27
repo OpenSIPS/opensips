@@ -84,6 +84,7 @@
 #include "../tm/tm_load.h"
 #include "rtpengine.h"
 #include "rtpengine_funcs.h"
+#include "rtpengine_qoe.h"
 #include "bencode.h"
 #include "../../reactor_defs.h"
 #include "../../reactor_proc.h"
@@ -147,15 +148,6 @@
 			(_fd) = -1; \
 		} \
 	} while (0)
-
-enum rtpe_stat {
-	STAT_MOS_AVERAGE,	STAT_JITTER_AVERAGE,	STAT_ROUNDTRIP_AVERAGE,		STAT_PACKETLOSS_AVERAGE,
-	STAT_MOS_MIN,		STAT_JITTER_MIN,		STAT_ROUNDTRIP_MIN,			STAT_PACKETLOSS_MIN,
-	STAT_MOS_MIN_AT,	STAT_JITTER_MIN_AT,		STAT_ROUNDTRIP_MIN_AT,		STAT_PACKETLOSS_MIN_AT,
-	STAT_MOS_MAX,		STAT_JITTER_MAX,		STAT_ROUNDTRIP_MAX,			STAT_PACKETLOSS_MAX,
-	STAT_MOS_MAX_AT,	STAT_JITTER_MAX_AT,		STAT_ROUNDTRIP_MAX_AT,		STAT_PACKETLOSS_MAX_AT,
-	STAT_UNKNOWN /* always keep last */
-};
 
 enum rtpe_stat_type {
 	STAT_AVERAGE,
@@ -567,6 +559,10 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_VAR | CMD_PARAM_OPT, 0, 0},
 		{0,0,0}},
 		ALL_ROUTES},
+	{"rtpengine_qoe_report", (cmd_function)w_rtpe_qoe_report, {{0,0,0}},
+		ALL_ROUTES},
+	{"rtpengine_qoe_final", (cmd_function)w_rtpe_qoe_final, {{0,0,0}},
+		ALL_ROUTES},
 	{0,0,{{0,0,0}},0}
 };
 
@@ -765,6 +761,11 @@ static const param_export_t params[] = {
 	{"notification_sock",      STR_PARAM|USE_FUNC_PARAM,
 									(void *)rtpengine_set_notify},
 	{"ping_enabled",           INT_PARAM, &rtpengine_ping_enabled    },
+	{"qoe_min_mos",            INT_PARAM, &qoe_min_mos               },
+	{"qoe_max_jitter",         INT_PARAM, &qoe_max_jitter            },
+	{"qoe_max_packetloss",     INT_PARAM, &qoe_max_packetloss        },
+	{"qoe_max_roundtrip",      INT_PARAM, &qoe_max_roundtrip         },
+	{"qoe_emit_updates",       INT_PARAM, &qoe_emit_updates          },
 	{0, 0, 0}
 };
 
@@ -820,7 +821,7 @@ struct module_exports exports = {
 	cmds,
 	acmds,
 	params,
-	0,           /* exported statistics */
+	rtpe_qoe_stats, /* exported statistics */
 	mi_cmds,     /* exported MI functions */
 	mod_pvs,     /* exported pseudo-variables */
 	0,			 /* exported transformations */
@@ -1605,6 +1606,14 @@ mod_init(void)
 
 	rtpe_ctx_idx = context_register_ptr(CONTEXT_GLOBAL, rtpe_ctx_free);
 
+	/* the QoE functions read the stats of the call, which after a delete
+	 * only survive in the context; keep them there like $rtpstat does */
+	if (is_script_func_used("rtpengine_qoe_report", -1) ||
+			is_script_func_used("rtpengine_qoe_final", -1))
+		rtpengine_stats_used = 1;
+	if (rtpe_qoe_init() < 0)
+		return -1;
+
 	rtpe_no = (unsigned int*)shm_malloc(sizeof(unsigned int));
 	list_version = (unsigned int*)shm_malloc(sizeof(unsigned int));
 	child_versions=(unsigned int*)shm_malloc(count * sizeof(unsigned int));
@@ -2148,6 +2157,8 @@ static void disconnect_rtpe_socket(int idx)
 
 static void mod_destroy(void)
 {
+	rtpe_qoe_destroy();
+
 	if (default_rtpe_set)
 		shm_free(default_rtpe_set);
 
@@ -4238,7 +4249,7 @@ pause_recording_f(struct sip_msg* msg, str *flags, pv_spec_t *spvar)
  *   0: query ok, but didn't get to save the buffer in ctx
  *  -1: failure
  */
-static int rtpe_fetch_stats(struct sip_msg *msg, bencode_buffer_t *retbuf, bencode_item_t **retdict)
+int rtpe_fetch_stats(struct sip_msg *msg, bencode_buffer_t *retbuf, bencode_item_t **retdict)
 {
 	/* we need a ctx */
 	struct rtpe_ctx *ctx;
@@ -4402,7 +4413,7 @@ static bencode_item_t *bencode_dictionary_get_tag(bencode_item_t *dict, str *tag
 	return NULL;
 }
 
-static inline void pv_handle_rtpstat(enum rtpe_stat s, str *index,
+void pv_handle_rtpstat(enum rtpe_stat s, str *index,
 		  pv_value_t *res, bencode_item_t *dict)
 {
 
