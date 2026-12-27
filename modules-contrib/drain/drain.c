@@ -35,6 +35,7 @@
 #include "../../timer.h"
 #include "../../evi/evi_modules.h"
 #include "../../evi/evi_params.h"
+#include "../../modules/dialog/dlg_load.h"
 #include "../../modules/sl/sl_api.h"
 #include "../../modules/tm/tm_load.h"
 
@@ -56,6 +57,7 @@ static int drain_initial_state = 0;
 static int drain_auto_reject = 1;
 static int drain_reject_invites = 1;
 static int drain_reject_registers = 1;
+static int ignore_backup_dialogs;
 static int drain_wait_transactions = 1;
 static int drain_reply_code = 503;
 static str drain_reply_reason = str_init("Service Unavailable");
@@ -75,6 +77,12 @@ static stat_var *tm_inuse_stat;
 static str dialog_module_name = str_init("dialog");
 static str tm_module_name = str_init("tm");
 static str active_dialogs_name = str_init("active_dialogs");
+static struct dlg_binds dlg_api;
+static struct drain_sample {
+	atomic_t generation;
+	atomic_t valid;
+	atomic_t remaining;
+} *sample;
 static str early_dialogs_name = str_init("early_dialogs");
 static str inuse_transactions_name = str_init("inuse_transactions");
 
@@ -148,19 +156,27 @@ static unsigned long drain_stat_inuse_transactions(void *unused)
 	return tm_inuse_stat ? get_stat_val(tm_inuse_stat) : 0;
 }
 
+static unsigned long counted_active_dialogs(unsigned long total)
+{
+	return ignore_backup_dialogs ? dlg_api.non_backup_active_dialogs() : total;
+}
+
+static unsigned long remaining_work(unsigned long counted, unsigned long early,
+		unsigned long transactions)
+{
+	return counted + early + (drain_wait_transactions ? transactions : 0);
+}
+
 static unsigned long drain_stat_remaining(void *unused)
 {
-	/*
-	 * dialog:active_dialogs only counts confirmed dialogs; a dialog moves
-	 * from early_dialogs to active_dialogs when it gets answered, so both
-	 * gauges must be summed to cover every established or ringing call.
-	 */
-	unsigned long remaining = drain_stat_active_dialogs(NULL) +
-		drain_stat_early_dialogs(NULL);
+	unsigned long transactions, early;
 
-	if (drain_wait_transactions)
-		remaining += drain_stat_inuse_transactions(NULL);
-	return remaining;
+	if (sample && atomic_load(&sample->valid))
+		return atomic_load(&sample->remaining);
+
+	transactions = drain_stat_inuse_transactions(NULL);
+	early = drain_stat_early_dialogs(NULL);
+	return remaining_work(drain_stat_active_dialogs(NULL), early, transactions);
 }
 
 static const stat_export_t mod_stats[] = {
@@ -184,6 +200,7 @@ static const param_export_t params[] = {
 	{"auto_reject", INT_PARAM, &drain_auto_reject},
 	{"reject_invites", INT_PARAM, &drain_reject_invites},
 	{"reject_registers", INT_PARAM, &drain_reject_registers},
+	{"ignore_backup_dialogs", INT_PARAM, &ignore_backup_dialogs},
 	{"wait_transactions", INT_PARAM, &drain_wait_transactions},
 	{"reply_code", INT_PARAM, &drain_reply_code},
 	{"reply_reason", STR_PARAM, &drain_reply_reason.s},
@@ -263,6 +280,10 @@ static void drain_set_state(int enabled)
 		return;
 	}
 
+	if (sample) {
+		atomic_store(&sample->valid, 0);
+		atomic_fetch_add(&sample->generation, 1);
+	}
 	atomic_store(drain_state, new_state);
 	atomic_store(drain_complete_emitted, 0);
 
@@ -373,6 +394,10 @@ static mi_response_t *build_status_response(void)
 {
 	mi_response_t *resp;
 	mi_item_t *obj;
+	unsigned long transactions = drain_stat_inuse_transactions(NULL);
+	unsigned long early = drain_stat_early_dialogs(NULL);
+	unsigned long active = drain_stat_active_dialogs(NULL);
+	unsigned long counted = counted_active_dialogs(active);
 
 	resp = init_mi_result_object(&obj);
 	if (!resp)
@@ -380,13 +405,14 @@ static mi_response_t *build_status_response(void)
 
 	if (add_mi_number(obj, MI_SSTR("draining"), drain_stat_state(NULL)) < 0 ||
 		add_mi_number(obj, MI_SSTR("active_dialogs"),
-			drain_stat_active_dialogs(NULL)) < 0 ||
+			active) < 0 ||
+		add_mi_number(obj, MI_SSTR("counted_active_dialogs"), counted) < 0 ||
 		add_mi_number(obj, MI_SSTR("early_dialogs"),
-			drain_stat_early_dialogs(NULL)) < 0 ||
+			early) < 0 ||
 		add_mi_number(obj, MI_SSTR("inuse_transactions"),
-			drain_stat_inuse_transactions(NULL)) < 0 ||
+			transactions) < 0 ||
 		add_mi_number(obj, MI_SSTR("remaining"),
-			drain_stat_remaining(NULL)) < 0 ||
+			remaining_work(counted, early, transactions)) < 0 ||
 		add_mi_bool(obj, MI_SSTR("wait_transactions"),
 			drain_wait_transactions != 0) < 0 ||
 		add_mi_number(obj, MI_SSTR("rejected_requests"),
@@ -424,18 +450,39 @@ static void drain_timer(unsigned int ticks, void *param)
 	(void)param;
 
 	int complete = 0;
+	unsigned long remaining, transactions, early;
+	unsigned long generation = sample ? atomic_load(&sample->generation) : 0;
 
-	if (!drain_state || !atomic_load(drain_state) ||
-		atomic_load(drain_complete_emitted))
+	if (!drain_stat_state(NULL))
 		return;
 
-	if (drain_stat_remaining(NULL) != 0)
-		return;
+	if (sample) {
+		/* Read the earlier stages before walking the dialog table.
+		 * Keep the gauge current even after the one-shot event. */
+		transactions = drain_stat_inuse_transactions(NULL);
+		early = drain_stat_early_dialogs(NULL);
+		remaining = remaining_work(dlg_api.non_backup_active_dialogs(),
+			early, transactions);
+	} else {
+		if (atomic_load(drain_complete_emitted))
+			return;
+		remaining = drain_stat_remaining(NULL);
+		if (remaining)
+			return;
+	}
 
-	/* re-check under lock, so we never report the completion of a drain
-	 * which was meanwhile cancelled (or cancelled and restarted) over MI */
 	lock_get(drain_lock);
-	if (atomic_load(drain_state) && !atomic_load(drain_complete_emitted)) {
+	/* A scan started before a disable/enable cycle belongs to the old drain. */
+	if (!atomic_load(drain_state) ||
+			(sample && generation != atomic_load(&sample->generation))) {
+		lock_release(drain_lock);
+		return;
+	}
+	if (sample) {
+		atomic_store(&sample->remaining, remaining);
+		atomic_store(&sample->valid, 1);
+	}
+	if (!remaining && !atomic_load(drain_complete_emitted)) {
 		atomic_store(drain_complete_emitted, 1);
 		complete = 1;
 	}
@@ -449,6 +496,65 @@ static void drain_timer(unsigned int ticks, void *param)
 }
 
 #ifdef UNIT_TESTS
+#include <tap.h>
+
+static unsigned int test_scans;
+
+static unsigned long only_backup_dialogs(void)
+{
+	test_scans++;
+	return 0;
+}
+
+static unsigned long restart_during_scan(void)
+{
+	drain_set_state(0);
+	drain_set_state(1);
+	return 0;
+}
+
+void drain_test_remaining(void)
+{
+	unsigned long (*count_dialogs)(void) = dlg_api.non_backup_active_dialogs;
+	int old_wait_transactions = drain_wait_transactions;
+
+	/* Model one active dialog, excluded by the dialog module's filter. */
+	test_scans = 0;
+	dlg_api.non_backup_active_dialogs = only_backup_dialogs;
+	inc_stat(dialog_active_stat);
+	drain_timer(0, NULL);
+	ok(test_scans == 0, "idle timer skips the dialog table");
+	ok(drain_stat_remaining(NULL) == 1, "idle gauge includes all dialogs");
+	drain_set_state(1);
+	ok(drain_stat_remaining(NULL) == 1, "first read uses live counters");
+	drain_timer(0, NULL);
+	ok(drain_stat_remaining(NULL) == 0, "timer uses filtered dialogs");
+	drain_set_state(0);
+	ok(drain_stat_remaining(NULL) == 1, "disable discards the zero sample");
+	drain_set_state(1);
+	ok(drain_stat_remaining(NULL) == 1, "restart cannot reuse a previous zero");
+
+	dlg_api.non_backup_active_dialogs = restart_during_scan;
+	drain_timer(0, NULL);
+	dlg_api.non_backup_active_dialogs = only_backup_dialogs;
+	ok(drain_stat_remaining(NULL) == 1 && !atomic_load(drain_complete_emitted),
+		"an interrupted scan cannot publish or complete a new drain");
+
+	inc_stat(dialog_early_stat);
+	drain_timer(0, NULL);
+	ok(drain_stat_remaining(NULL) == 1, "early dialogs still count");
+	update_stat(dialog_early_stat, -1);
+	drain_set_state(0);
+	update_stat(dialog_active_stat, -1);
+	dlg_api.non_backup_active_dialogs = count_dialogs;
+
+	drain_wait_transactions = 1;
+	ok(remaining_work(2, 3, 4) == 9, "include transactions when enabled");
+	drain_wait_transactions = 0;
+	ok(remaining_work(2, 3, 4) == 5, "omit transactions when disabled");
+	drain_wait_transactions = old_wait_transactions;
+}
+
 int drain_test_should_reject(struct sip_msg *msg, int draining,
 	int reject_invites, int reject_registers)
 {
@@ -495,6 +601,17 @@ static int mod_init(void)
 
 	if (drain_resolve_stats() != 0)
 		return -1;
+
+	if (ignore_backup_dialogs) {
+		if (load_dlg_api(&dlg_api) != 0 || !dlg_api.non_backup_active_dialogs)
+			return -1;
+		sample = shm_malloc(sizeof(*sample));
+		if (!sample)
+			return -1;
+		atomic_init(&sample->generation, 0);
+		atomic_init(&sample->valid, 0);
+		atomic_init(&sample->remaining, 0);
+	}
 
 	drain_state = shm_malloc(sizeof(*drain_state));
 	drain_complete_emitted = shm_malloc(sizeof(*drain_complete_emitted));
@@ -555,6 +672,10 @@ static int mod_init(void)
 	return 0;
 
 error:
+	if (sample) {
+		shm_free(sample);
+		sample = NULL;
+	}
 	if (drain_lock) {
 		lock_dealloc(drain_lock);
 		drain_lock = NULL;
@@ -572,6 +693,10 @@ error:
 
 static void mod_destroy(void)
 {
+	if (sample) {
+		shm_free(sample);
+		sample = NULL;
+	}
 	if (drain_lock) {
 		lock_destroy(drain_lock);
 		lock_dealloc(drain_lock);

@@ -73,6 +73,12 @@ mi_response_t *mi_sync_cl_dlg(const mi_params_t *params,
 								struct mi_handler *async_hdl);
 
 int get_shtag_state(struct dlg_cell *dlg);
+static inline int dlg_is_backup_copy(struct dlg_cell *dlg)
+{
+	return dlg->received_replica && dlg->shtag.s &&
+		get_shtag_state(dlg) == SHTAG_STATE_BACKUP;
+}
+
 int set_dlg_shtag(struct dlg_cell *dlg, str *tag_name);
 
 #endif /* _DIALOG_DLG_REPLICATION_H_ */

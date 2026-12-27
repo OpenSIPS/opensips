@@ -145,6 +145,8 @@ struct dlg_cell
 	unsigned short       lifetime_dirty; /* 1 if lifetime timer should
 	                                      * be updated */
 
+	unsigned char        received_replica; /* created from cluster replication */
+
 	unsigned int         options_ping_interval; /* holds the OPTIONS
                                          * ping interval */
 	unsigned int         reinvite_ping_interval; /* holds the reINVITE

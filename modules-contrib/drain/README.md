@@ -20,7 +20,7 @@ existing transaction response instead of the drain module generating a new
 transition.
 
 The module also exposes the remaining work and raises `E_DRAIN_COMPLETE` once
-all active and early dialogs are gone and, by default, the TM in-use
+all counted active dialogs and all early dialogs are gone and, by default, the TM in-use
 transaction count also reaches zero.
 
 ### Dependencies
@@ -50,6 +50,27 @@ Reject initial INVITE requests while draining. Re-INVITEs with a To-tag are not 
 #### reject_registers (integer)
 
 Reject REGISTER requests while draining. Default: `1`.
+
+#### ignore_backup_dialogs (integer)
+
+Default: `0`. Set to `1` to exclude confirmed dialogs received through
+replication whose sharing tag is in backup state on this node.
+
+Locally created calls always count, even if the tag is missing or misspelled.
+A replica with no tag also counts. If a replica has a tag name this node
+does not know, clusterer creates the tag in backup state. This excludes the
+replica, even if the peer misspelled the name. Replicas with an active tag
+or a tag whose state cannot be read still count. Early dialogs and
+transactions follow their usual rules.
+
+After a restart, a dialog received through cluster sync follows the same
+rule as any other replica. A dialog loaded from the database counts until
+it ends, even if a peer later sends a sync message for that dialog.
+
+Configure the tags on all participating nodes and assign a tag after
+creating each dialog. The active role must match the node responsible for the
+call. Keep new responsibilities off a draining node: a promotion after
+`E_DRAIN_COMPLETE` does not retract the event.
 
 #### wait_transactions (integer)
 
@@ -106,10 +127,19 @@ route {
 
 `dialog:active_dialogs` only counts confirmed dialogs: a dialog is moved
 from `dialog:early_dialogs` to `dialog:active_dialogs` when it is answered.
-`remaining` is therefore the sum of `active_dialogs` and `early_dialogs`,
+By default, `remaining` is the sum of `active_dialogs` and `early_dialogs`,
 plus `tm:inuse_transactions` when `wait_transactions` is enabled. Dialogs
 which have not yet received any provisional reply are not visible in the
 dialog gauges and are only covered through the transaction count.
+
+With `ignore_backup_dialogs=1`, the monitor scans the dialog table once
+per second while drain mode is enabled. The `drain:remaining` statistic
+uses the latest sample from the current drain. While drain mode is off
+and until the first sample after enabling it, the statistic uses live
+counters that include backup copies. Use MI `drain:status` for a fresh
+filtered count at any time.
+It returns `active_dialogs` (all confirmed dialogs) and `counted_active_dialogs`
+(the confirmed dialogs included in `remaining`).
 
 The dialog and transaction gauges reuse the standard `dialog` and `tm` statistics through module-scoped lookups, so the exported drain gauges cannot accidentally resolve to themselves.
 
@@ -145,7 +175,7 @@ Raised whenever drain mode is enabled or disabled.
 Raised once drain mode is enabled and `drain:remaining` reaches zero. By
 default this means `dialog:active_dialogs == 0`,
 `dialog:early_dialogs == 0` and `tm:inuse_transactions == 0`. When
-`wait_transactions=0`, only the active and early dialog counts gate
+`wait_transactions=0`, only the counted active and early dialogs gate
 completion.
 
 ### Example

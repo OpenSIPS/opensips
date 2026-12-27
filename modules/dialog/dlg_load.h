@@ -83,6 +83,7 @@ struct dlg_binds {
 	dlg_ctx_get_int_f dlg_ctx_get_int;
 	dlg_ctx_get_str_f dlg_ctx_get_str;
 	dlg_ctx_get_ptr_f dlg_ctx_get_ptr;
+	unsigned long (*non_backup_active_dialogs)(void);
 };
 
 

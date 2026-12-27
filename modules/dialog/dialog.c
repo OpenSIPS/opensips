@@ -379,6 +379,31 @@ static const param_export_t mod_params[]={
 };
 
 
+/* Include untagged dialogs and lookup failures in the local workload. */
+static unsigned long non_backup_active_dialogs(void)
+{
+	unsigned int i;
+	unsigned long count = 0;
+	struct dlg_entry *entry;
+	struct dlg_cell *dlg;
+
+	if (!dialog_repl_cluster || !d_table)
+		return active_dlgs ? get_stat_val(active_dlgs) : 0;
+
+	for (i = 0; i < d_table->size; i++) {
+		entry = &d_table->entries[i];
+		dlg_lock(d_table, entry);
+		for (dlg = entry->first; dlg; dlg = dlg->next) {
+			if ((dlg->state == DLG_STATE_CONFIRMED_NA ||
+			     dlg->state == DLG_STATE_CONFIRMED) &&
+			    !dlg_is_backup_copy(dlg))
+				count++;
+		}
+		dlg_unlock(d_table, entry);
+	}
+	return count;
+}
+
 static const stat_export_t mod_stats[] = {
 	{"active_dialogs" ,     STAT_NO_RESET,  &active_dlgs       },
 	{"early_dialogs",       STAT_NO_RESET,  &early_dlgs        },
@@ -727,6 +752,7 @@ int load_dlg( struct dlg_binds *dlgb )
 	dlgb->send_indialog_request = send_indialog_request;
 
 	dlgb->get_rr_param = get_rr_param;
+	dlgb->non_backup_active_dialogs = non_backup_active_dialogs;
 
 	/* dlg context functions */
 	dlgb->dlg_ctx_register_int = dlg_ctx_register_int;
