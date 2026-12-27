@@ -1711,7 +1711,11 @@ static int smpp_build_uri(char *user, struct ip_addr *ip, int port, str *uri)
 
 	euser.s = p;
 	euser.len = len - 4;
-	escape_user(&suser, &euser);
+	if (escape_user(&suser, &euser) < 0) {
+		LM_ERR("cannot escape SMPP address %s\n", user);
+		pkg_free(uri->s);
+		return -1;
+	}
 	p += euser.len;
 
 	memcpy(p, "@", 1);
