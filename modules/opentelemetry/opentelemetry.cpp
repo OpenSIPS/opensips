@@ -31,6 +31,7 @@
 #include <string>
 #include <memory>
 #include <new>
+#include <type_traits>
 
 #include "opentelemetry/trace/provider.h"
 #include "opentelemetry/trace/scope.h"
@@ -41,6 +42,9 @@
 #include "opentelemetry/sdk/trace/batch_span_processor.h"
 #include "opentelemetry/sdk/trace/simple_processor.h"
 #include "opentelemetry/sdk/trace/tracer_provider.h"
+#include "opentelemetry/sdk/trace/id_generator.h"
+#include "opentelemetry/sdk/trace/random_id_generator_factory.h"
+#include "opentelemetry/sdk/trace/samplers/always_on_factory.h"
 #include "opentelemetry/exporters/otlp/otlp_http_exporter_factory.h"
 #include "opentelemetry/exporters/otlp/otlp_http_exporter_options.h"
 namespace oteltrace = opentelemetry::trace;
@@ -106,8 +110,9 @@ static __thread int otel_log_in_cb;
 
 static __thread profiling_ctx_t otel_parent_ctx;
 static __thread int otel_parent_ctx_set;
-/* parent is the synthetic SIP correlation one, not a real exported span */
-static __thread int otel_parent_ctx_synthetic;
+/* TraceId of the next root span, set while a SIP message span is started */
+static __thread uint8_t otel_sip_trace_id[16];
+static __thread int otel_sip_trace_id_set;
 static int otel_log_consumer_registered;
 
 static opentelemetry::nostd::shared_ptr<oteltrace::Tracer> otel_tracer;
@@ -135,7 +140,6 @@ static void otel_parent_ctx_clear(void)
 {
 	memset(&otel_parent_ctx, 0, sizeof(otel_parent_ctx));
 	otel_parent_ctx_set = 0;
-	otel_parent_ctx_synthetic = 0;
 }
 
 static int otel_get_cseq_method(struct sip_msg *msg, str *method)
@@ -359,7 +363,6 @@ static int otel_set_ctx(const profiling_ctx_t *ctx)
 		return 0;
 	memcpy(&otel_parent_ctx, ctx, sizeof(otel_parent_ctx));
 	otel_parent_ctx_set = 1;
-	otel_parent_ctx_synthetic = 0;
 	return 1;
 }
 
@@ -380,6 +383,47 @@ static void otel_span_reset(void)
 
 	otel_span_top = NULL;
 }
+
+/* IdGenerator takes an "is_random" argument only in newer SDK releases */
+struct OtelIdGeneratorProbe : otelsdktrace::IdGenerator {
+	opentelemetry::trace::SpanId GenerateSpanId() noexcept override;
+	opentelemetry::trace::TraceId GenerateTraceId() noexcept override;
+};
+
+template <class Base,
+	bool = std::is_default_constructible<OtelIdGeneratorProbe>::value>
+struct OtelIdGeneratorBase : Base {};
+
+template <class Base>
+struct OtelIdGeneratorBase<Base, false> : Base {
+	OtelIdGeneratorBase() : Base(false) {}
+};
+
+/*
+ * Random IDs, except for the TraceId of a correlated SIP message, so that its
+ * span is a real root: no made-up parent is needed to choose the trace.
+ */
+class OtelSipIdGenerator :
+	public OtelIdGeneratorBase<otelsdktrace::IdGenerator>
+{
+public:
+	opentelemetry::trace::SpanId GenerateSpanId() noexcept override
+	{
+		return random->GenerateSpanId();
+	}
+
+	opentelemetry::trace::TraceId GenerateTraceId() noexcept override
+	{
+		if (!otel_sip_trace_id_set)
+			return random->GenerateTraceId();
+		return opentelemetry::trace::TraceId(
+			opentelemetry::nostd::span<const uint8_t, 16>(otel_sip_trace_id, 16));
+	}
+
+private:
+	std::unique_ptr<otelsdktrace::IdGenerator> random =
+		otelsdktrace::RandomIdGeneratorFactory::Create();
+};
 
 static int otel_init_provider(void)
 {
@@ -407,8 +451,17 @@ static int otel_init_provider(void)
 		processor = std::make_unique<otelsdktrace::SimpleSpanProcessor>(std::move(exporter));
 	}
 
-	auto provider = opentelemetry::nostd::shared_ptr<oteltrace::TracerProvider>(
-		std::make_shared<otelsdktrace::TracerProvider>(std::move(processor), resource));
+	std::shared_ptr<oteltrace::TracerProvider> sdk_provider;
+	if (otel_sip_correlation)
+		sdk_provider = std::make_shared<otelsdktrace::TracerProvider>(
+			std::move(processor), resource,
+			otelsdktrace::AlwaysOnSamplerFactory::Create(),
+			std::make_unique<OtelSipIdGenerator>());
+	else
+		sdk_provider = std::make_shared<otelsdktrace::TracerProvider>(
+			std::move(processor), resource);
+	auto provider =
+		opentelemetry::nostd::shared_ptr<oteltrace::TracerProvider>(sdk_provider);
 	oteltrace::Provider::SetTracerProvider(provider);
 	otel_tracer = provider->GetTracer("opensips.opentelemetry", OPENSIPS_FULL_VERSION);
 	otel_provider = provider;
@@ -552,59 +605,77 @@ static inline int otel_sip_correlation_applies(struct sip_msg *msg)
 }
 
 /*
- * SIP messages which belong to the same Call-ID are intentionally placed in
- * the same OpenTelemetry trace.  A deterministic synthetic parent SpanId is
- * derived from the SIP transaction key, allowing different OpenSIPS workers
- * to correlate messages without a shared in-memory trace table.
+ * Top Via branch of the request: on a received reply our own Via is on top,
+ * so the sender's one is the second.  A reply to a request we originated has
+ * a single Via.
  */
-static int otel_prepare_sip_correlation(struct sip_msg *msg)
+static str *otel_txn_branch(struct sip_msg *msg)
 {
-	char trace_hex[MD5_LEN];
-	char transaction_hex[MD5_LEN];
-	uint8_t trace_id[16];
-	uint8_t span_id[8];
+	struct via_body *via = msg->via1;
 
-	if (!otel_sip_correlation_applies(msg))
-		return 0;
+	if (msg->first_line.type == SIP_REPLY &&
+		parse_headers(msg, HDR_VIA2_F, 0) != -1 && msg->via2)
+		via = msg->via2;
+
+	if (!via || !via->branch || !via->branch->value.s ||
+		!via->branch->value.len)
+		return NULL;
+	return &via->branch->value;
+}
+
+static int otel_msg_transaction_id(struct sip_msg *msg, char out[MD5_LEN])
+{
+	str *cseq;
 
 	if ((!msg->callid || !msg->cseq || !msg->via1) &&
 		parse_headers(msg, HDR_CALLID_F | HDR_CSEQ_F | HDR_VIA_F, 0) == -1)
 		return 0;
+	if (!msg->callid)
+		return 0;
+
+	cseq = msg->cseq && msg->cseq->body.s &&
+		msg->cseq->body.len ? &msg->cseq->body : NULL;
+	return otel_build_transaction_id(&msg->callid->body, cseq,
+		otel_txn_branch(msg), out);
+}
+
+/*
+ * SIP messages which belong to the same Call-ID are intentionally placed in
+ * the same OpenTelemetry trace.  The TraceId is derived from the Call-ID,
+ * allowing different OpenSIPS workers to correlate messages without a shared
+ * in-memory trace table.
+ */
+static void otel_prepare_sip_correlation(struct sip_msg *msg)
+{
+	char trace_hex[MD5_LEN];
+
+	if (!otel_sip_correlation_applies(msg))
+		return;
+
+	if (!msg->callid && parse_headers(msg, HDR_CALLID_F, 0) == -1)
+		return;
 
 	if (!msg->callid || !msg->callid->body.s || !msg->callid->body.len)
-		return 0;
+		return;
 
 	if (!otel_build_md5(&msg->callid->body, 1, trace_hex) ||
-		otel_hex_to_bytes(trace_hex, sizeof(trace_hex), trace_id,
-			sizeof(trace_id)) < 0)
-		return 0;
+		otel_hex_to_bytes(trace_hex, sizeof(trace_hex), otel_sip_trace_id,
+			sizeof(otel_sip_trace_id)) < 0)
+		return;
 
-	{
-		str *cseq = msg->cseq && msg->cseq->body.s &&
-			msg->cseq->body.len ? &msg->cseq->body : NULL;
-		str *branch = msg->via1 && msg->via1->branch &&
-			msg->via1->branch->value.s &&
-			msg->via1->branch->value.len ?
-			&msg->via1->branch->value : NULL;
-
-		if (!otel_build_transaction_id(&msg->callid->body, cseq, branch,
-				transaction_hex) ||
-			otel_hex_to_bytes(transaction_hex, sizeof(transaction_hex),
-				span_id, sizeof(span_id)) < 0)
-			return 0;
-	}
-
-	memset(&otel_parent_ctx, 0, sizeof(otel_parent_ctx));
-	memcpy(otel_parent_ctx.trace_id, trace_id, sizeof(trace_id));
-	memcpy(otel_parent_ctx.span_id, span_id, sizeof(span_id));
-	otel_parent_ctx.trace_flags = 1;
-	otel_parent_ctx_set = 1;
-	otel_parent_ctx_synthetic = 1;
-
-	return 1;
+	otel_sip_trace_id_set = 1;
 }
 
 #ifdef UNIT_TESTS
+extern "C" int opentelemetry_test_msg_transaction_id(struct sip_msg *msg,
+	char out[MD5_LEN + 1])
+{
+	if (!otel_msg_transaction_id(msg, out))
+		return 0;
+	out[MD5_LEN] = '\0';
+	return 1;
+}
+
 extern "C" int opentelemetry_test_transaction_id(const char *callid,
 	const char *cseq, const char *branch, char out[MD5_LEN + 1])
 {
@@ -676,22 +747,17 @@ static void otel_set_sip_correlation_attributes(struct sip_msg *msg,
 		opentelemetry::nostd::string_view(trace_hex, MD5_LEN));
 	span->SetAttribute("sip.correlation.mode", "call-id");
 
-	{
-		str *cseq = msg->cseq && msg->cseq->body.s &&
-			msg->cseq->body.len ? &msg->cseq->body : NULL;
-		str *branch = msg->via1 && msg->via1->branch &&
-			msg->via1->branch->value.s &&
-			msg->via1->branch->value.len ?
-			&msg->via1->branch->value : NULL;
+	str *branch = msg->via1 && msg->via1->branch &&
+		msg->via1->branch->value.s &&
+		msg->via1->branch->value.len ?
+		&msg->via1->branch->value : NULL;
 
-		if (branch)
-			span->SetAttribute("sip.branch.id",
-				opentelemetry::nostd::string_view(branch->s, branch->len));
-		if (otel_build_transaction_id(&msg->callid->body, cseq, branch,
-				transaction_hex))
-			span->SetAttribute("sip.transaction.id",
-				opentelemetry::nostd::string_view(transaction_hex, MD5_LEN));
-	}
+	if (branch)
+		span->SetAttribute("sip.branch.id",
+			opentelemetry::nostd::string_view(branch->s, branch->len));
+	if (otel_msg_transaction_id(msg, transaction_hex))
+		span->SetAttribute("sip.transaction.id",
+			opentelemetry::nostd::string_view(transaction_hex, MD5_LEN));
 
 	from = NULL;
 	to = NULL;
@@ -785,9 +851,7 @@ static struct otel_span *otel_span_start_named(const std::string &span_name,
 			opentelemetry::trace::SpanContext sc(tid, sid, tf, true);
 			if (sc.IsValid()) {
 				opts.parent = sc;
-				/* the synthetic SIP correlation parent only groups the
-				 * messages of a call - the span is still a message root */
-				has_parent_link = !otel_parent_ctx_synthetic;
+				has_parent_link = 1;
 				if (otel_parent_ctx.has_start_time) {
 					opts.start_system_time = opentelemetry::common::SystemTimestamp(
 						std::chrono::nanoseconds(otel_parent_ctx.start_system_ns));
@@ -870,7 +934,6 @@ static void otel_on_start(int data_type, const char *name, int subtype,
 	int depth, void *payload)
 {
 	struct sip_msg *msg = (struct sip_msg *)payload;
-	int inherited_parent;
 
 	if (!otel_is_enabled())
 		return;
@@ -882,19 +945,16 @@ static void otel_on_start(int data_type, const char *name, int subtype,
 	 * Async resume may restore a real parent context before run_top_route().
 	 * Keep that parent, but still create the normal SIP message root span so
 	 * resumed work receives the same SIP attributes and route hierarchy as a
-	 * non-async message.  Only synthesize the deterministic SIP parent when
-	 * no real profiling context was supplied.
+	 * non-async message.  A restored parent also decides the TraceId.
 	 */
 	/* without SIP correlation keep the original async resume behaviour */
 	if (otel_parent_ctx_set && !otel_sip_correlation)
 		return;
 
-	inherited_parent = otel_parent_ctx_set;
 	otel_span_reset();
-	if (!inherited_parent)
-		otel_prepare_sip_correlation(msg);
-
+	otel_prepare_sip_correlation(msg);
 	otel_message_span_start(msg, subtype, depth);
+	otel_sip_trace_id_set = 0;
 
 	if (otel_span_top && otel_span_top->span && msg) {
 		otel_set_msg_attributes(msg, otel_span_top->span.get(), subtype);

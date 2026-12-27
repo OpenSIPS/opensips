@@ -47,13 +47,10 @@ INVITE, its provisional and final replies, the in-dialog requests and
 the final BYE all end up in one trace.
 
 
-The root span of each SIP message is also given a deterministic
-synthetic parent SpanId, derived from the SIP transaction (Call-ID,
-CSeq and top Via branch). This parent span is never exported, so trace
-backends will display the message root spans as children of a missing
-(orphan) parent. Note that a received reply carries the OpenSIPS Via
-branch at the top, so it gets a different synthetic parent than the
-request it answers.
+The root span of each SIP message has no parent: a trace holds one root
+span per processed message, with the route spans below it. The messages
+of one transaction share the `sip.transaction.id`
+attribute.
 
 
 The root message span is enriched with the following attributes:
@@ -61,7 +58,9 @@ The root message span is enriched with the following attributes:
 
 - `sip.trace.id` - hash of the Call-ID (equals the TraceId,
 unless an async resume parent context was used).
-- `sip.transaction.id` - hash of the Call-ID, CSeq and top Via branch.
+- `sip.transaction.id` - hash of the Call-ID, CSeq and the Via branch
+of the request sender (the second Via of a received reply), so a
+request and its replies have the same value.
 - `sip.branch.id` - the top Via branch, when available.
 - `sip.dialog.id` - hash of the Call-ID and the From and To tags
 (direction independent), once both tags exist.
@@ -70,7 +69,7 @@ unless an async resume parent context was used).
 
 An existing profiling context has precedence: a route resumed after
 an async operation continues the trace of the route which launched it,
-rather than using the synthetic SIP correlation parent. Timer, event
+rather than starting a new root span. Timer, event
 and startup routes are not correlated.
 
 
