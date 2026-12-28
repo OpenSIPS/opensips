@@ -1397,12 +1397,12 @@ static decoded_info_buffer_t decode_info_buffer(str *info, const thinfo_options_
 
 		if (!decoded_buffer.sock && th_internal_trusted_tag.len > 0) {
 			decoded_buffer.sock = grep_internal_sock_info(&th_internal_trusted_tag, 0, proto);
-		} else if (decoded_buffer.sock && th_internal_trusted_tag.len == 0) {
-			LM_WARN("non-local socket <%.*s:%d>...ignoring\n", host.len, host.s, port);
 		}
 
 		if (decoded_buffer.sock) {
 			decoded_buffer.state |= HAS_SOCK;
+		} else {
+			LMR_WARN("non-local socket <%.*s:%d>...ignoring\n", host.len, host.s, port);
 		}
     }
 
@@ -1502,8 +1502,9 @@ static decoded_info_buffer_t decode_info_buffer_legacy(str *info, const thinfo_o
             decoded_buffer.sock = grep_sock_info(&host, (unsigned short) port, proto);
             if (!decoded_buffer.sock && th_internal_trusted_tag.len > 0) {
 				decoded_buffer.sock = grep_internal_sock_info(&th_internal_trusted_tag, 0, proto);
-            } else {
-				LM_WARN("non-local socket <%.*s>...ignoring\n", bind_buf.len, bind_buf.s);
+            }
+            if (!decoded_buffer.sock) {
+				LMR_WARN("non-local socket <%.*s>...ignoring\n", bind_buf.len, bind_buf.s);
 			}
         }
     }
@@ -1671,7 +1672,7 @@ static int th_no_dlg_seq_handling(struct sip_msg *msg, str *info, decode_info_fn
 	if (decoded_buffer.sock != NULL) {
 		msg->force_send_socket = decoded_buffer.sock;
 	} else {
-		LM_WARN("Socket is NULL, using default ingress socket\n");
+		LMR_WARN("Socket is NULL, using default ingress socket\n");
 	}
 
     one_way_hiding = th_no_dlg_one_way_hiding(decoded_buffer.sock);
