@@ -262,11 +262,6 @@ int list_hdr_add_val(struct sip_msg *msg, int_str_t *match_hdr, str *val)
 
 		LM_DBG("resulting new buffer is  <%.*s>\n", new_hdr.len, new_hdr.s );
 
-		/* swap the buffers into the lump */
-		pkg_free(l->u.value);
-		l->u.value = new_hdr.s;
-		l->len = new_hdr.len;
-
 	} else {
 
 		LM_DBG("adding new option <%.*s> to found buffer <%.*s>, hdr <%.*s>\n",
@@ -312,12 +307,14 @@ int list_hdr_add_val(struct sip_msg *msg, int_str_t *match_hdr, str *val)
 
 		LM_DBG("resulting new buffer is  <%.*s>\n", new_hdr.len, new_hdr.s );
 
-		/* add the new lumps for this change */
-		if (_push_changes_into_lumps( msg, l, hdr, &new_hdr)==NULL) {
-			LM_ERR("failed to insert lump with new changes\n");
-			pkg_free(new_hdr.s);
-			return -1;
-		}
+	}
+
+	/* add the new lumps for this change; never touch the existing ones, they
+	 * may be in shm (if added before an async operation) */
+	if (_push_changes_into_lumps( msg, l, hdr, &new_hdr)==NULL) {
+		LM_ERR("failed to insert lump with new changes\n");
+		pkg_free(new_hdr.s);
+		return -1;
 	}
 
 	/* success */
