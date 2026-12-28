@@ -231,6 +231,27 @@ static int clone_codec_lumps(void)
 }
 
 
+/*
+ * Checks if the lumps are in shm, as part of a message resumed after an async
+ * operation. In this case, they must not be changed.
+ */
+static int are_codec_lumps_shm(void)
+{
+	struct lump *l;
+	int i;
+
+	for( i=0 ; i<lumps_len ; i++ ) {
+		/* get last lump for stream */
+		for( l=lumps[i] ; l->after ; l=l->after );
+
+		if( l->flags & LUMPFLAG_SHMEM )
+			return 1;
+	}
+
+	return 0;
+}
+
+
 static int get_codec_lumps( struct sip_msg *msg )
 {
 	int rc;
@@ -259,7 +280,11 @@ static int get_codec_lumps( struct sip_msg *msg )
 	/* seams the lumps are already created */
 	if( route_type & (REQUEST_ROUTE | ONREPLY_ROUTE | LOCAL_ROUTE)  )
 	{
-		/* save to use them directly */
+		/* save to use them directly, unless in shm -> clone them first */
+		if ( are_codec_lumps_shm() && clone_codec_lumps()<0 ) {
+			LM_ERR("failed to clone codec lumps\n");
+			return -1;
+		}
 		return 0;
 	}
 
