@@ -200,6 +200,20 @@ static int set_sock_hdr(struct sip_msg *msg, ucontact_info_t *ci,
 
 
 
+/* appends the lifetime saved for one contact of the request to the AVP */
+static inline void push_saved_expires(struct save_ctx *_sctx, int _exp)
+{
+	int_str val;
+
+	if (_sctx->exp_avp_name < 0)
+		return;
+
+	val.n = _exp;
+	if (add_avp_last(_sctx->exp_avp_type, _sctx->exp_avp_name, val) < 0)
+		LM_ERR("failed to add the expires AVP\n");
+}
+
+
 /*! \brief
  * Message contained some contacts, but record with same address
  * of record was not found so we have to create a new record
@@ -231,8 +245,10 @@ static inline int insert_contacts(struct sip_msg* _m, contact_t* _c,
 		/* calculate expires */
 		calc_contact_expires(_m, _c->expires, &e, _sctx);
 		/* Skip contacts with zero expires */
-		if (e == 0)
+		if (e == 0) {
+			push_saved_expires(_sctx, 0);
 			continue;
+		}
 
 		if (_sctx->max_contacts && (num >= _sctx->max_contacts)) {
 			if (_sctx->flags&REG_SAVE_FORCE_REG_FLAG) {
@@ -293,6 +309,8 @@ static inline int insert_contacts(struct sip_msg* _m, contact_t* _c,
 				goto error;
 			}
 		}
+
+		push_saved_expires(_sctx, (int)(ci->expires - get_act_time()));
 
 		if (pn_enable && pn_add_reply_purr(c) != 0)
 			LM_ERR("failed to add +sip.pnspurr for Contact: '%.*s'\n",
@@ -408,13 +426,16 @@ static inline int update_contacts(struct sip_msg* _m, urecord_t* _r,
 			rerrno = R_INV_CSEQ;
 			goto error;
 		} else if (ret==-2) {
+			push_saved_expires(_sctx, 0);
 			continue;
 		}
 
 		if ( ret > 0 ) {
 			/* Contact not found -> expired? */
-			if (e==0)
+			if (e==0) {
+				push_saved_expires(_sctx, 0);
 				continue;
+			}
 
 			/* we need to add a new contact -> too many ?? */
 			while (_sctx->max_contacts && num>=_sctx->max_contacts) {
@@ -477,6 +498,7 @@ static inline int update_contacts(struct sip_msg* _m, urecord_t* _r,
 					goto error;
 				}
 
+				push_saved_expires(_sctx, 0);
 				continue;
 
 			} else {
@@ -529,6 +551,8 @@ static inline int update_contacts(struct sip_msg* _m, urecord_t* _r,
 				}
 			}
 		}
+
+		push_saved_expires(_sctx, (int)(ci->expires - get_act_time()));
 
 		if (pn_enable && pn_add_reply_purr(c) != 0)
 			LM_ERR("failed to add +sip.pnspurr for Contact: '%.*s'\n",
@@ -618,7 +642,7 @@ static inline int add_contacts(struct sip_msg* _m, contact_t* _c,
  */
 #define is_cflag_set(_name) ((sctx.flags)&(_name))
 int save_aux(struct sip_msg* _m, str* forced_binding, void* _d,
-	struct save_flags *flags, str* uri, str* _owtag)
+	struct save_flags *flags, str* uri, str* _owtag, pv_spec_t *exp_avp)
 {
 	struct save_ctx  sctx;
 	contact_t* c;
@@ -629,6 +653,7 @@ int save_aux(struct sip_msg* _m, str* forced_binding, void* _d,
 	memset( &sctx, 0 , sizeof(sctx));
 
 	sctx.cmatch.mode = CT_MATCH_NONE;
+	sctx.exp_avp_name = -1;
 	sctx.min_expires = min_expires;
 	sctx.max_expires = max_expires;
 	sctx.max_contacts = max_contacts;
@@ -642,6 +667,18 @@ int save_aux(struct sip_msg* _m, str* forced_binding, void* _d,
 
 	if (route_type == ONREPLY_ROUTE)
 		sctx.flags |= REG_SAVE_NOREPLY_FLAG;
+
+	if (exp_avp) {
+		if (pv_get_avp_name(_m, &exp_avp->pvp, &sctx.exp_avp_name,
+		&sctx.exp_avp_type) != 0) {
+			LM_ERR("failed to get the name of the expires AVP\n");
+			sctx.exp_avp_name = -1;
+			rerrno = R_INTERNAL;
+			goto error;
+		}
+		/* the AVP holds only the values of this call */
+		destroy_avps(sctx.exp_avp_type, sctx.exp_avp_name, 1);
+	}
 
 	if (parse_reg_headers(_m) < 0)
 		goto error;
@@ -712,6 +749,10 @@ int save_aux(struct sip_msg* _m, str* forced_binding, void* _d,
 error:
 	update_stat(rejected_registrations, 1);
 
+	/* nothing was saved for the caller to use */
+	if (sctx.exp_avp_name >= 0)
+		destroy_avps(sctx.exp_avp_type, sctx.exp_avp_name, 1);
+
 	if ( !is_cflag_set(REG_SAVE_NOREPLY_FLAG) )
 		send_reply(_m,sctx.flags);
 
@@ -726,7 +767,8 @@ return_minus_one:
 }
 
 #define MAX_FORCED_BINDING_LEN 512
-int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag)
+int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag,
+	pv_spec_t *_exp_avp)
 {
 	struct sip_msg* msg = _m;
 	struct cell* t = NULL;
@@ -746,7 +788,7 @@ int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag)
 	str path_bk;
 
 	if(_m->first_line.type != SIP_REPLY)
-		return save_aux(_m, NULL, _d, _f, _s, _owtag);
+		return save_aux(_m, NULL, _d, _f, _s, _owtag, _exp_avp);
 
 	memset(&val, 0, sizeof(int_str));
 	if(!tmb.t_gett) {
@@ -860,7 +902,8 @@ int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag)
 				_c = get_next_contact(_c);
 			}
 		}
-		ret = save_aux(msg, forced_binding.s?&forced_binding:NULL, _d, _f, _s, _owtag);
+		ret = save_aux(msg, forced_binding.s?&forced_binding:NULL, _d, _f, _s,
+			_owtag, _exp_avp);
 	} else {
 		LM_DBG("No Contact in request => this is an interogation\n");
 		ret = 1;

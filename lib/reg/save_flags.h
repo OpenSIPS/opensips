@@ -40,6 +40,10 @@ struct save_ctx {
 	 * the input save flags) */
 	struct ct_match cmatch;
 
+	/* AVP which gets the saved expires of each contact (name -1 = none) */
+	int exp_avp_name;
+	unsigned short exp_avp_type;
+
 	/* fields specific to mid-registrar */
 	unsigned int expires;
 	int expires_out;

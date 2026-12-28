@@ -866,7 +866,7 @@ modparam("registrar", "pn_enable_purr", true)
 ### Exported Functions
 
 
-#### save(domain[, flags[, aor[, ownership_tag]]])
+#### save(domain[, flags[, aor[, ownership_tag[, expires_avp]]]])
 
 
 The function processes a REGISTER message. It can add, remove or
@@ -971,6 +971,17 @@ in turn, is useful in order to restrict nodes which are not
 currently responsible for this contact from performing certain
 actions (for example: incorrectly originating pings from a
 non-owned virtual IP address in highly-available setups).
+- *expires_avp (AVP, optional)* - an AVP which returns the
+lifetime, in seconds, that was actually saved for each Contact of the
+request. This is the value after the *min-expires* /
+*max-expires* limits and the
+[expires_max_deviation](#expires_max_deviation-integer) randomization
+were applied, so it may differ from what the device asked for.
+The AVP gets one value per Contact, in the order of the request:
+index 0 is the first Contact. The value is 0 for a Contact that was
+removed or not saved. Any previous values of the AVP are dropped, and
+the AVP is left empty if the request has no Contact, has a
+"Contact: \*" or the save fails.
 
 
 This function can be used from REQUEST_ROUTE and ONREPLY_ROUTE.
@@ -998,6 +1009,10 @@ save("location","memory-only, no-reply", $avp(aor));
 # save into 'location', mark the contacts with the "vip" ownership tag and
 # replicate these contacts to the backup node, which does not currently own "vip"
 save("location", , , "vip");
+...
+# save into 'location' and read the lifetime given to the first Contact
+save("location", , , , $avp(saved_exp));
+xlog("registered for $(avp(saved_exp)[0]) seconds\n");
 ...
 ```
 

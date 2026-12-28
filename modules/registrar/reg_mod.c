@@ -85,6 +85,7 @@ static int cfg_validate(void);
 static int domain_fixup(void** param);
 static int save_flags_fixup(void** param);
 static int save_flags_fixup_free(void** param);
+static int fixup_check_avp(void** param);
 static int lookup_flags_fixup(void** param);
 static int lookup_flags_fixup_free(void** param);
 static int bflag_fixup(void** param);
@@ -156,7 +157,8 @@ static const cmd_export_t cmds[] = {
 		{CMD_PARAM_STR|CMD_PARAM_STATIC, domain_fixup, 0},
 		{CMD_PARAM_STR|CMD_PARAM_OPT, save_flags_fixup, save_flags_fixup_free},
 		{CMD_PARAM_STR|CMD_PARAM_OPT,0,0},
-		{CMD_PARAM_STR|CMD_PARAM_OPT,0,0}, {0,0,0}},
+		{CMD_PARAM_STR|CMD_PARAM_OPT,0,0},
+		{CMD_PARAM_VAR|CMD_PARAM_OPT, fixup_check_avp, 0}, {0,0,0}},
 		REQUEST_ROUTE|ONREPLY_ROUTE},
 	{"remove", (cmd_function)_remove, {
 		{CMD_PARAM_STR|CMD_PARAM_STATIC, domain_fixup, 0},
@@ -467,6 +469,16 @@ static int save_flags_fixup(void **param)
 	default_flags.max_contacts = max_contacts;
 
 	return reg_fixup_save_flags(param, &default_flags);
+}
+
+static int fixup_check_avp(void **param)
+{
+	if (((pv_spec_t *)*param)->type != PVT_AVP) {
+		LM_ERR("return parameter 'expires_avp' must be an AVP\n");
+		return E_SCRIPT;
+	}
+
+	return 0;
 }
 
 static int save_flags_fixup_free(void **param)
