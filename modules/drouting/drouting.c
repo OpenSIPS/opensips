@@ -2060,8 +2060,8 @@ static int dr_init(void)
 		/* bind to the SQL module */
 		if (db_bind_mod( &(db_part->db_url), &( db_part->db_funcs ))) {
 			LM_CRIT("cannot bind to database module! "
-					"Did you forget to load a database module ? (%.*s)\n",
-					db_url.len, db_url.s);
+					"Did you forget to load a database module ? (%s)\n",
+					db_url_escape(&db_part->db_url));
 			goto error_cfg;
 		}
 
@@ -2261,8 +2261,8 @@ static int db_connect_head(struct head_db *x) {
 	}
 	if( x->db_url.s && (*(x->db_con) = x->db_funcs.init(&(x->db_url)))==0 ) {
 		LM_ERR("cannot initialize database connection"
-				"(partition:%.*s, db_url:%.*s, len:%d)\n", x->partition.len,
-				x->partition.s, x->db_url.len, x->db_url.s, x->db_url.len);
+				"(partition:%.*s, db_url:%s, len:%d)\n", x->partition.len,
+				x->partition.s, db_url_escape(&x->db_url), x->db_url.len);
 		return -1;
 	}
 	return 0;
@@ -5152,15 +5152,13 @@ static int get_config_from_db(void) {
 
 	if(db_bind_mod( &db_partitions_url, &db_funcs) < 0) {
 		LM_ERR("Unable to bind to database driver (partition definitions) "
-				"<db url = %.*s>\n", db_partitions_url.len,
-				db_partitions_url.s);
+				"<db url = %s>\n", db_url_escape(&db_partitions_url));
 		goto error;
 	}
 
 	if( (db_con = db_funcs.init(&db_partitions_url)) == 0 ) {
 		LM_ERR("Cannot init connection to partitions table "
-				"<db url = %.*s>\n", db_partitions_url.len,
-				db_partitions_url.s);
+				"<db url = %s>\n", db_url_escape(&db_partitions_url));
 		goto error;
 	}
 
@@ -5174,9 +5172,9 @@ static int get_config_from_db(void) {
 
 	if( db_funcs.use_table( db_con, &db_partitions_table) < 0) {
 		LM_ERR("Cannot use the partitions table "
-				"<table containing partition defs = %.*s ( in db %.*s "
+				"<table containing partition defs = %.*s ( in db %s "
 				")>\n", db_partitions_table.len, db_partitions_table.s,
-				db_partitions_url.len, db_partitions_url.s);
+				db_url_escape(&db_partitions_url));
 		goto error;
 	}
 
@@ -5184,8 +5182,8 @@ static int get_config_from_db(void) {
 	if( db_funcs.query( db_con, NULL, NULL, NULL, query_cols, 0, n_query_col,
 				NULL, &query_res) < 0 ) {
 		LM_ERR("Failed to query the table containing the partition definitions "
-				"<db url = %.*s , partitions table = %.*s>\n",
-				db_partitions_url.len, db_partitions_url.s,
+				"<db url = %s , partitions table = %.*s>\n",
+				db_url_escape(&db_partitions_url),
 				db_partitions_table.len, db_partitions_table.s);
 		goto error;
 	}
