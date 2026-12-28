@@ -187,4 +187,6 @@ Since the **async** operations are tightly coupled with the transactional engine
 * request_route
 * onreply_route
 
+If a SIP reply has both a per branch and a global *onreply_route* (see [t_on_reply()](Script-Routes.md#onreply_route)) and the per branch one starts an async operation, the global one is run only after the *resume_route*.
+
 On the other hand, the **launch** statement should work from **any route**, as it is not dependent on the underlying SIP transaction.

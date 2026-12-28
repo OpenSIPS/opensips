@@ -34,40 +34,13 @@
 #include "t_lookup.h"
 #include "t_msgbuilder.h"
 #include "t_cancel.h"
+#include "async.h"
 
-
-typedef struct _async_tm_ctx {
-	/* generic async context - MUST BE FIRST */
-	async_ctx  async;
-	profiling_ctx_t parent_ctx;
-	int parent_ctx_set;
-	/* the script route to be used to continue after the resume function;
-	 * this is a reference in shm mem, that needs separated free */
-	struct script_route_ref *resume_route;
-	/* the type of the route where the suspend was done */
-	int route_type;
-	/* the processing context for the handled message */
-	context_p msg_ctx;
-	/* the transaction for the handled message */
-	struct cell *t;
-
-	enum kill_reason kr;
-
-	/* the transaction that was cancelled by this message */
-	struct cell *cancelled_t;
-	/* e2e ACK */
-	struct cell *e2eack_t;
-
-	/* reply related things */
-	struct sip_msg *reply;
-	int reply_length;
-	int branch;
-
-} async_tm_ctx;
 
 extern int return_code; /* from action.c, return code */
 extern int _tm_branch_index; /* TM branch index */
 
+async_tm_ctx *async_suspended_reply = NULL;
 
 
 static inline void run_resume_route( struct script_route_ref * resume_route,
@@ -237,6 +210,36 @@ restore:
 	return 0;
 }	
 
+/* applies over the @_dst flags only the changes done from @_old to @_new */
+#define pass_flag_changes(_dst, _old, _new) \
+	(_dst) = ((_dst) & ~((_old)^(_new))) | ((_new) & ((_old)^(_new)))
+
+/* Runs the global onreply route over a resumed reply, in the same way as
+ * reply_received() does. Returns the action flags */
+static int run_global_onreply_route(struct cell *t, struct sip_msg *reply)
+{
+	struct usr_avp *avps = NULL, **backup_list = NULL;
+	int route, rc;
+
+	if (!ref_script_route_check_and_update(t->on_reply))
+		return 0;
+
+	/* without onreply_avp_mode, the AVPs of the transaction are not available */
+	if (!onreply_avp_mode)
+		backup_list = set_avp_list( &avps );
+
+	swap_route_type(route, ONREPLY_ROUTE);
+	rc = run_top_route(sroutes->onreply[t->on_reply->idx], reply);
+	set_route_type(route);
+
+	if (!onreply_avp_mode) {
+		set_avp_list( backup_list );
+		destroy_avp_list( &avps );
+	}
+
+	return rc;
+}
+
 int t_resume_async_reply(int fd, void*param, int was_timeout)
 {
 	async_tm_ctx *ctx = (async_tm_ctx *)param;
@@ -248,6 +251,8 @@ int t_resume_async_reply(int fd, void*param, int was_timeout)
 	int last_uac_status;
 	int branch;
 	struct ua_client *reply_uac;
+	unsigned int flags = 0, br_flags = 0;
+	int dropped = 0;
 
 	if (valid_async_fd(fd))
 		LM_DBG("resuming reply on fd %d, transaction %p \n", fd, t);
@@ -345,6 +350,19 @@ route:
 	if (async_status == ASYNC_DONE_CLOSE_FD && valid_async_fd(fd))
 		close(fd);
 
+	if (ctx->global_onreply) {
+		/* the flags changed by the global onreply route must get back to the
+		 * transaction, so start from the current ones, as they may have been
+		 * changed by other replies in the meantime */
+		if (t->uas.request)
+			ctx->reply->flags = t->uas.request->flags;
+		setb0flags( ctx->reply, reply_uac->br_flags);
+		flags = ctx->reply->flags;
+		br_flags = getb0flags( ctx->reply );
+	}
+
+	async_suspended_reply = NULL;
+
 	/* run the resume_route (some type as the original one) */
 	if (!ref_script_route_check_and_update(ctx->resume_route)) {
 		LM_ERR("resume route [%s] not present in cfg anymore\n",
@@ -358,15 +376,46 @@ route:
 		set_route_type(route);
 	}
 
-	/* DO TM suspended actions to decide if we need to relay */
-	if (!onreply_avp_mode)
-		/* if we haven't locked above to run route under lock,
-		 * lock things now as we process the reply */
-		LOCK_REPLIES(t);
+	if (ctx->global_onreply) {
+		if (async_suspended_reply)
+			/* suspended again, so the global route has to wait more */
+			async_suspended_reply->global_onreply = 1;
+		else if ( (run_global_onreply_route( t, ctx->reply)&ACT_FL_DROP) &&
+		(msg_status<200) )
+			dropped = 1;
 
-	process_reply_and_timer(t,branch,msg_status,ctx->reply,last_uac_status,reply_uac);
+		/* same as in reply_received(), nothing is kept from a dropped reply */
+		if (!dropped) {
+			pass_flag_changes( reply_uac->br_flags, br_flags,
+				getb0flags(ctx->reply));
+			if (t->uas.request)
+				pass_flag_changes( t->uas.request->flags, flags,
+					ctx->reply->flags);
+		}
+	}
 
-	t_unref(ctx->reply);
+	if (async_suspended_reply) {
+		/* suspended again, so the reply is to be processed when resuming; do
+		 * not unref T, keep the ref for as long the async is in progress */
+		if (onreply_avp_mode)
+			UNLOCK_REPLIES(t);
+	} else if (dropped) {
+		LM_DBG("dropping provisional reply %d\n", msg_status);
+		if (onreply_avp_mode)
+			UNLOCK_REPLIES(t);
+
+		t_unref(ctx->reply);
+	} else {
+		/* DO TM suspended actions to decide if we need to relay */
+		if (!onreply_avp_mode)
+			/* if we haven't locked above to run route under lock,
+			 * lock things now as we process the reply */
+			LOCK_REPLIES(t);
+
+		process_reply_and_timer(t,branch,msg_status,ctx->reply,last_uac_status,reply_uac);
+
+		t_unref(ctx->reply);
+	}
 
 	_tm_branch_index = 0;
 
@@ -612,6 +661,9 @@ async:
 	set_t(T_UNDEFINED);
 	reset_cancelled_t();
 	reset_e2eack_t();
+
+	if (ctx->reply)
+		async_suspended_reply = ctx;
 
 	/* done, break the script */
 	return 0;
