@@ -57,7 +57,8 @@ static inline int dlg_match_mode_str_to_int(const str *in)
 	return SEQ_MATCH_DEFAULT;
 }
 
-#define DLG_DID_SIZE       (2*2*sizeof(int)+1)
+/* [<instance>.]<hash index>.<h_id>: 16 hex digits and two separators */
+#define DLG_DID_SIZE       (2*2*sizeof(int)+2)
 #define RR_DLG_PARAM_SIZE  (DLG_DID_SIZE+2+MAX_DLG_RR_PARAM_NAME)
 #define DLG_SEPARATOR      '.'
 
@@ -144,6 +145,7 @@ void dlg_ontimeout( struct dlg_tl *tl);
 
 void dlg_ondelete(struct dlg_tl *tl);
 
+int dlg_get_did_buf(struct dlg_cell *dlg, str *buf);
 str *dlg_get_did(struct dlg_cell *dlg);
 
 int dlg_validate_dialog( struct sip_msg* req, struct dlg_cell *dlg);
@@ -170,25 +172,40 @@ int run_dlg_script_route(struct dlg_cell *dlg, int rt_idx);
 
 static inline int parse_dlg_did(str *did, unsigned int *h_entry, unsigned int *h_id)
 {
-	char *p, *end = did->s + did->len;
+	char *s = did->s, *p, *end = did->s + did->len;
+	const int max = 2 * sizeof(int);
+	unsigned int part[3], inst, idx;
+	int n = 0;
 
-	for ( p=did->s ; p<end && *p!=DLG_SEPARATOR ; p++ );
-	if (*p!=DLG_SEPARATOR) {
-		LM_DBG("malformed rr param '%.*s'\n", (int)(long)(end-did->s), did->s);
-		return -1;
+	for ( ; ; s=p+1 ) {
+		for ( p=s ; p<end && *p!=DLG_SEPARATOR ; p++ );
+		/* each part is 1 to 8 hex digits: more would be shifted out */
+		if (n==3 || p==s || p-s>max || reverse_hex2int( s, p-s, &part[n])<0)
+			goto error;
+		n++;
+		if (p==end)
+			break;
 	}
 
-	if ( reverse_hex2int( did->s, p-did->s, h_entry)<0 ) {
-		LM_DBG("invalid hash entry '%.*s'\n", (int)(long)(p-did->s), did->s);
-		return -1;
-	}
+	/* a did without the instance part is a did of instance 0 */
+	if (n==3) {
+		inst = part[0];
+		idx = part[1];
+	} else if (n==2) {
+		inst = 0;
+		idx = part[0];
+	} else
+		goto error;
+	if (inst>DLG_INSTANCE_MAX || idx>=DLG_HASH_SIZE_MAX)
+		goto error;
 
-	if ( reverse_hex2int( p+1, end-(p+1), h_id)<0 ) {
-		LM_DBG("invalid hash id '%.*s'\n", (int)(long)(end-(p+1)), p+1 );
-		return -1;
-	}
-
+	*h_entry = dlg_h_entry(idx, inst);
+	*h_id = part[n-1];
 	return 0;
+
+error:
+	LM_DBG("malformed did '%.*s'\n", did->len, did->s);
+	return -1;
 }
 
 static inline int pre_match_parse( struct sip_msg *req, str *callid,
