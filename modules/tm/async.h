@@ -28,6 +28,47 @@
 #define _TM_ASYNC_H_
 
 #include "../../async.h"
+#include "../../context.h"
+#include "../../profiling.h"
+#include "h_table.h"
+
+
+typedef struct _async_tm_ctx {
+	/* generic async context - MUST BE FIRST */
+	async_ctx  async;
+	profiling_ctx_t parent_ctx;
+	int parent_ctx_set;
+	/* the script route to be used to continue after the resume function;
+	 * this is a reference in shm mem, that needs separated free */
+	struct script_route_ref *resume_route;
+	/* the type of the route where the suspend was done */
+	int route_type;
+	/* the processing context for the handled message */
+	context_p msg_ctx;
+	/* the transaction for the handled message */
+	struct cell *t;
+
+	enum kill_reason kr;
+
+	/* the transaction that was cancelled by this message */
+	struct cell *cancelled_t;
+	/* e2e ACK */
+	struct cell *e2eack_t;
+
+	/* reply related things */
+	struct sip_msg *reply;
+	int reply_length;
+	int branch;
+	/* set if suspended by the per branch onreply route, before running the
+	 * global one, which has to be run when resuming */
+	int global_onreply;
+
+} async_tm_ctx;
+
+/* The context which suspended the reply processed by this worker, if any. To be
+ * reset before running an onreply or resume route, in order to find out if the
+ * route suspended the reply; only valid right after running the route */
+extern async_tm_ctx *async_suspended_reply;
 
 
 /*  TM function to handle async I/O ops based on trasactions

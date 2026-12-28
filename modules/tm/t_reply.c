@@ -93,6 +93,7 @@
 #include "fix_lumps.h"
 #include "t_stats.h"
 #include "uac.h"
+#include "async.h"
 
 
 /* restart fr timer on each provisional reply, default yes */
@@ -1753,6 +1754,7 @@ int reply_received( struct sip_msg  *p_msg )
 		setb0flags( p_msg, uac->br_flags);
 
 		swap_route_type(old_route_type, ONREPLY_ROUTE);
+		async_suspended_reply = NULL;
 		/* run block - first per branch and then global one */
 		if ( ref_script_route_check_and_update(uac->on_reply) &&
 		(run_top_route(sroutes->onreply[uac->on_reply->idx],p_msg)
@@ -1766,9 +1768,11 @@ int reply_received( struct sip_msg  *p_msg )
 			goto done;
 		}
 
-		async_status = ASYNC_NO_IO;
-
-		if ( ref_script_route_check_and_update(t->on_reply) &&
+		if (async_suspended_reply) {
+			/* the reply was suspended by the per branch route, so the global
+			 * one is to be run only when resuming */
+			async_suspended_reply->global_onreply = 1;
+		} else if ( ref_script_route_check_and_update(t->on_reply) &&
 		(run_top_route(sroutes->onreply[t->on_reply->idx],p_msg)
 		&ACT_FL_DROP) && (msg_status<200) ) {
 			set_route_type(old_route_type);
@@ -1788,7 +1792,7 @@ int reply_received( struct sip_msg  *p_msg )
 			/* restore original avp list */
 			set_avp_list( backup_list );
 
-		if (async_status > 0) {
+		if (async_suspended_reply) {
 			/* async was started in the onreply route, no need to do anything more here */
 			/* mark that the UAC received replies */
 			uac->flags |= T_UAC_HAS_RECV_REPLY;
