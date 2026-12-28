@@ -77,29 +77,39 @@ int topo_parse_passed_hdr_ct_params(str *params)
 
 /* FIXME - we will be losing uac_replace_from/to in case of no dialog */
 int topo_delete_record_route_lmps(struct sip_msg *req) {
-	struct lump* lump, *crt, *prev_crt =0, *a, *foo;
+	struct lump* lump, *crt, *prev_crt =0, *a, *prev_a, *foo;
 	/* delete also the added record route and the did param */
 	for(crt = req->add_rm; crt;) {
 		if ((crt->type == HDR_RECORDROUTE_T) && (crt->op == LUMP_NOP) ) {
 			/* lump found */
 			lump = crt;
 			crt = crt->next;
+			/* a lump from shm may be kept in the list (see below), so unlink
+			 * whatever we free from its before/after lists */
 			a = lump->before;
+			prev_a = lump;
 			while(a) {
 				foo = a; a = a->before;
-				if (!(foo->flags & LUMPFLAG_SHMEM))
+				if (foo->flags & LUMPFLAG_SHMEM) {
+					prev_a = foo;
+				} else {
+					prev_a->before = a;
 					free_lump(foo);
-				if (!(foo->flags & LUMPFLAG_SHMEM))
 					pkg_free(foo);
+				}
 			}
 
 			a = lump->after;
+			prev_a = lump;
 			while(a) {
 				foo = a; a = a->after;
-				if (!(foo->flags & LUMPFLAG_SHMEM))
+				if (foo->flags & LUMPFLAG_SHMEM) {
+					prev_a = foo;
+				} else {
+					prev_a->after = a;
 					free_lump(foo);
-				if (!(foo->flags & LUMPFLAG_SHMEM))
 					pkg_free(foo);
+				}
 			}
 			if (lump == req->add_rm) {
 				if (lump->flags & LUMPFLAG_SHMEM) {
