@@ -38,11 +38,13 @@
 
 
 #include "../../parser/msg_parser.h"
+#include "../../pvar.h"
 
 /*! \brief
  * Process REGISTER request and save it's contacts
  */
-int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag);
+int save(struct sip_msg* _m, void* _d, void* _f, str* _s, str* _owtag,
+	pv_spec_t *_exp_avp);
 
 int _remove(struct sip_msg *msg, void *udomain, str *aor_gp, str *contact_gp,
             str *next_hop_gp, str *sip_instance, int *bflag);

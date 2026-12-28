@@ -32,6 +32,7 @@
 #include "../reg_mod.h"
 #include "../lookup.h"
 #include "../reply.h"
+#include "../save.h"
 
 
 static int (*saved_t_wait_for_new_branches)(struct sip_msg *msg,
@@ -372,9 +373,117 @@ static void test_purr(void)
 }
 
 
+static int mk_expires_register_req(struct sip_msg *msg, int cseq)
+{
+	static char msgbuf[BUF_SIZE];
+	int len;
+
+	len = snprintf(msgbuf, BUF_SIZE,
+		"REGISTER sip:registrar.example.org SIP/2.0\r\n"
+		"Via: SIP/2.0/UDP 192.0.2.4:5060;branch=z9hG4bK%x%x\r\n"
+		"From: Dave <sip:dave@example.org>;tag=%x%x\r\n"
+		"To: Dave <sip:dave@example.org>\r\n"
+		"CSeq: %d REGISTER\r\n"
+		"Call-ID: save-expires-avp\r\n"
+		"Max-Forwards: 70\r\n"
+		"Contact: <sip:dave@192.0.2.4>;expires=600\r\n"
+		"Contact: <sip:dave@192.0.2.5>;expires=0\r\n"
+		"Contact: <sip:dave@192.0.2.6>;expires=900\r\n"
+		"Content-Length: 0\r\n"
+		"\r\n", rand(), rand(), rand(), rand(), cseq);
+
+	memset(msg, 0, sizeof *msg);
+	msg->buf = msgbuf;
+	msg->len = len;
+	msg->ruri_q = Q_UNSPECIFIED;
+
+	if (parse_msg(msgbuf, len, msg) != 0) {
+		LM_ERR("failed to parse test REGISTER msg\n");
+		return -1;
+	}
+
+	return 0;
+}
+
+
+/* reads up to @max values of the expires AVP, returns how many it has */
+static int get_saved_expires(pv_spec_t *spec, int *vals, int max)
+{
+	struct usr_avp *avp;
+	unsigned short type;
+	int_str val;
+	int name, n = 0;
+
+	if (pv_get_avp_name(NULL, &spec->pvp, &name, &type) != 0)
+		return -1;
+
+	for (avp = search_first_avp(type, name, &val, 0); avp;
+	avp = search_next_avp(avp, &val)) {
+		if (n < max)
+			vals[n] = val.n;
+		n++;
+	}
+
+	return n;
+}
+
+
+static void test_save_expires_avp(void)
+{
+	str spec_s = str_init("$avp(saved_exp)"), aor = str_init("dave");
+	int old_deviation = expires_max_deviation;
+	struct sip_msg msg;
+	pv_spec_t spec;
+	udomain_t *d;
+	int vals[4], i, in_band = 1;
+
+	ok(ul.register_udomain("location", &d) == 0, "save-avp: get udomain");
+	ok(pv_parse_spec(&spec_s, &spec) != NULL, "save-avp: parse the AVP spec");
+	start_sig_reply_capture();
+
+	/* no deviation: the AVP returns what the Contacts asked for */
+	expires_max_deviation = 0;
+	ok(mk_expires_register_req(&msg, 1) == 0, "save-avp: parse REGISTER 1");
+	ok(save(&msg, d, NULL, NULL, NULL, &spec) == 1, "save-avp: save 1");
+	ok(get_saved_expires(&spec, vals, 4) == 3, "save-avp: one value per Contact");
+	ok(vals[0] == 600 && vals[1] == 0 && vals[2] == 900,
+		"save-avp: values follow the order of the Contacts");
+	free_sip_msg(&msg);
+
+	/* with a deviation: each saved Contact gets a value from its own band */
+	expires_max_deviation = 30;
+	for (i = 2; i < 22; i++) {
+		if (mk_expires_register_req(&msg, i) != 0 ||
+		save(&msg, d, NULL, NULL, NULL, &spec) != 1 ||
+		get_saved_expires(&spec, vals, 4) != 3 ||
+		vals[0] < 570 || vals[0] > 630 || vals[1] != 0 ||
+		vals[2] < 870 || vals[2] > 930)
+			in_band = 0;
+		free_sip_msg(&msg);
+	}
+	ok(in_band, "save-avp: randomized values stay inside the band");
+
+	/* a failed save leaves the AVP empty */
+	ok(mk_expires_register_req(&msg, 1) == 0, "save-avp: parse old REGISTER");
+	ok(save(&msg, d, NULL, NULL, NULL, &spec) < 0, "save-avp: old CSeq refused");
+	ok(get_saved_expires(&spec, vals, 4) == 0, "save-avp: empty after a failure");
+	free_sip_msg(&msg);
+
+	expires_max_deviation = old_deviation;
+	stop_sig_reply_capture();
+	free_contact_buf();
+	reset_avps();
+
+	ul.lock_udomain(d, &aor);
+	ul.delete_urecord(d, &aor, NULL, 0);
+	ul.unlock_udomain(d, &aor);
+}
+
+
 void mod_tests(void)
 {
 	test_lookup();
 	test_purr();
 	test_reply_sip_instance();
+	test_save_expires_avp();
 }
