@@ -363,6 +363,11 @@ int _wolfssl_tls_async_connect(struct tcp_connection *con, int fd,
 #endif
 	WOLFSSL *ssl = _WOLFSSL_READ_SSL(con->extra_data);
 
+	/* another process may have completed the handshake meanwhile; the write
+	 * object must not be created twice */
+	if (!(con->proto_flags & F_TLS_DO_CONNECT))
+		return 1;
+
 	/* attempt to do connect and see if we do block or not */
 	poll_err=0;
 	timeout_us = timeout * 1000U;
@@ -513,6 +518,14 @@ int _wolfssl_tls_write(struct tcp_connection *c, int fd, const void *buf,
 	int err;
 	char err_buf[_WOLFSSL_ERR_BUFLEN];
 	WOLFSSL *ssl;
+
+	/* the write object exists only after the handshake; until then nothing
+	 * can be written, the caller has to keep the data */
+	if (c->proto_flags & (F_TLS_DO_ACCEPT|F_TLS_DO_CONNECT)) {
+		if (poll_events)
+			*poll_events = POLLIN;
+		return 0;
+	}
 
 	ssl = _WOLFSSL_WRITE_SSL(c->extra_data);
 
