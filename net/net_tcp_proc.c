@@ -365,8 +365,12 @@ again:
 						resp, con->msg_attempts);
 					tcpconn_release(con, CONN_EOF, 0, 1 /*as TCP proc*/);
 				} else {
-					if (con->profile.parallel_read)
-						/* return the connection if not already */
+					/* return the connection if not already; also when a write
+					 * was queued until the handshake is over, as only TCP main
+					 * can resume it */
+					__sync_synchronize();
+					if (con->profile.parallel_read || (con->write_deferred &&
+							con->async && con->async->pending))
 						tcp_done_reading( con );
 					break;
 				}

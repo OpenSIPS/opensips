@@ -1211,6 +1211,7 @@ inline static int handle_tcpconn_ev(struct tcp_connection* tcpconn, int fd_i,
 		if (reactor_del_reader(tcpconn->s, fd_i, 0)==-1)
 			return -1;
 		tcpconn->flags |= F_CONN_REMOVED_READ | F_CONN_DEFERRED_READ;
+		tcpconn->write_deferred = 0;
 		tcpconn_ref(tcpconn);
 		sh_log(tcpconn->hist, TCP_REF, "tcpconn async write/read, (%d)",
 			tcpconn->refcnt);
@@ -1331,17 +1332,21 @@ async_write:
 
 static inline void tcpconn_rearm_async_write(struct tcp_connection *tcpconn)
 {
-	if (tcpconn->async && tcpconn->async->pending &&
-			(tcpconn->flags & F_CONN_ASYNC_WANT_READ)) {
-		if ((tcpconn->flags & F_CONN_REMOVED_READ) &&
-				!(tcpconn->flags & F_CONN_DEFERRED_READ)) {
-			reactor_add_reader(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
-			tcpconn->flags&=~F_CONN_REMOVED_READ;
-		}
-	} else {
-		reactor_add_writer(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
-		tcpconn->flags&=~F_CONN_REMOVED_WRITE;
+	/* If the write waits for input, the socket is already watched for it, here
+	 * or in the worker that reads from it, or a writer has it and restores
+	 * the reader when it returns. */
+	if (tcpconn->async && tcpconn->async->pending) {
+		/* set before the check: the worker that completes the handshake
+		 * clears F_CONN_ASYNC_WANT_READ first and then looks at it */
+		tcpconn->write_deferred = 1;
+		__sync_synchronize();
+		if (tcpconn->flags & F_CONN_ASYNC_WANT_READ)
+			return;
 	}
+
+	tcpconn->write_deferred = 0;
+	reactor_add_writer(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
+	tcpconn->flags&=~F_CONN_REMOVED_WRITE;
 }
 
 
@@ -1426,6 +1431,10 @@ inline static int handle_tcp_worker(struct tcp_worker* tcp_c, int fd_i)
 			/* must be after the de-ref*/
 			reactor_add_reader( tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
 			tcpconn->flags&=~F_CONN_REMOVED_READ;
+			/* the reader may have completed the handshake that a queued
+			 * write was waiting for */
+			if (tcpconn->write_deferred)
+				tcpconn_rearm_async_write(tcpconn);
 			break;
 		case CONN_RELEASE_WRITE:
 		case ASYNC_WRITE_TCPW:
@@ -1442,6 +1451,7 @@ inline static int handle_tcp_worker(struct tcp_worker* tcp_c, int fd_i)
 				reactor_add_reader(tcpconn->s, F_TCPCONN, RCT_PRIO_NET, tcpconn);
 				tcpconn->flags &= ~(F_CONN_DEFERRED_READ|F_CONN_REMOVED_READ);
 			}
+			tcpconn->write_deferred = 0;
 			if (cmd == ASYNC_WRITE_TCPW)
 				tcpconn_rearm_async_write(tcpconn);
 			break;

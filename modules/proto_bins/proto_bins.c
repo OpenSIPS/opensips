@@ -416,7 +416,7 @@ static int proto_bins_send(const struct socket_info* send_sock,
 			 * connect status */
 			tls_mgm_api.tls_update_fd(c, fd);
 			n = tls_mgm_api.tls_async_connect(c, fd,
-				bins_handshake_tout, t_dst);
+				bins_async_handshake_connect_timeout, t_dst);
 			lock_release(&c->write_lock);
 			if (n<0) {
 				LM_ERR("failed async TLS connect\n");
@@ -533,13 +533,13 @@ static int bins_async_write(struct tcp_connection* con, int fd)
 	struct tcp_async_chunk *chunk;
 
 	n = tls_mgm_api.tls_fix_read_conn(con, fd,
-		bins_handshake_tout, t_dst, 0);
+		bins_async_handshake_connect_timeout, t_dst, 0);
 	if (n < 0) {
 		LM_ERR("failed to do pre-tls handshake!\n");
 		return -1;
 	} else if (n == 0) {
-		LM_DBG("SSL connect handshake timed out\n");
-		return -1;
+		LM_DBG("SSL accept/connect still pending!\n");
+		return 1;
 	}
 
 	tls_mgm_api.tls_update_fd(con, fd);

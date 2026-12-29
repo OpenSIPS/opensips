@@ -735,7 +735,7 @@ again:
 				if (!to) /* timed out */ {
 					LM_DBG("handshake timeout for connection %p %dms elapsed\n",
 							con, timeout);
-					return -1;
+					return 0;
 				}
 				wait_events = openssl_async_wait_events(err == SSL_ERROR_WANT_READ);
 #if defined(HAVE_SELECT) && defined(BLOCKING_USE_SELECT)
