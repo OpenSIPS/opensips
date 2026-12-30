@@ -86,11 +86,11 @@ int passport_certificate_authority(X509 *cert, str *identity)
 	str encoded;
 	int i, seen = 0, match = 0;
 	for (i = 0; i < X509_get_ext_count(cert); i++) {
-		ext = X509_get_ext(cert, i);
+		ext = (X509_EXTENSION *)X509_get_ext(cert, i);
 		if (!ext || OBJ_obj2txt(oid, sizeof(oid), X509_EXTENSION_get_object(ext), 1) <= 0 ||
 			strcmp(oid, "1.3.6.1.5.5.7.1.26")) continue;
 		if (seen++) return 0;
-		data = X509_EXTENSION_get_data(ext);
+		data = (ASN1_OCTET_STRING *)X509_EXTENSION_get_data(ext);
 		if (!data || ASN1_STRING_length(data) <= 0) return 0;
 		encoded.s = (char *)ASN1_STRING_data(data);
 		encoded.len = ASN1_STRING_length(data);

@@ -1193,7 +1193,7 @@ static int checkAuthority(X509 * cert, struct sip_msg * msg)
 
 	for(i = 0; i < num; i++)
 	{
-		cext = X509_get_ext(cert, i);
+		cext = (X509_EXTENSION *)X509_get_ext(cert, i);
 
 		extstr = (char *)
 			OBJ_nid2sn(OBJ_obj2nid(X509_EXTENSION_get_object(cext)));
@@ -1206,7 +1206,7 @@ static int checkAuthority(X509 * cert, struct sip_msg * msg)
 				return 0;
 			}
 #if OPENSSL_VERSION_NUMBER >= 0x10100000L
-			adata = X509_EXTENSION_get_data(cext);
+			adata = (ASN1_OCTET_STRING *)X509_EXTENSION_get_data(cext);
 			data = ASN1_STRING_get0_data(adata);
 			len = ASN1_STRING_length(adata);
 #else
