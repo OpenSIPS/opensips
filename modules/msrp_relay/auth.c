@@ -133,7 +133,8 @@ static int send_challenge(struct msrp_msg *req, str *realm, int stale)
 	str opaque;
 
 	opaque.len = ncp->nonce_len;
-	opaque.s = pkg_malloc(opaque.len);
+	/* calc_nonce() terminates the nonce it writes */
+	opaque.s = pkg_malloc(opaque.len + 1);
 	if (!opaque.s) {
 		LM_ERR("out of memory\n");
 		return -1;
@@ -512,7 +513,7 @@ static int send_auth_200ok(struct msrp_msg *req, str *session_id,
 
 	tmp = int2str(use_path_port, &l);
 
-	hdrs[0].len = secured ? USE_PATH_SEC_HDR_LEN : USE_PATH_HDR_LEN +
+	hdrs[0].len = (secured ? USE_PATH_SEC_HDR_LEN : USE_PATH_HDR_LEN) +
 		use_path_host->len + 1/*':'*/ + l/*port*/ + 1/*'/'*/ +
 		session_id->len + MSRP_URL_TCP_PARAM_LEN;
 
