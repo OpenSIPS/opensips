@@ -187,6 +187,9 @@ struct tcp_connection{
 	unsigned int msg_attempts;	/*!< how many read attempts we have done for the last request */
 	/*!< connection related flags */
 	unsigned short flags;
+	/*!< set only by "tcp main": the queued write was not armed, it waits for
+	 * the peer to continue the handshake */
+	unsigned char write_deferred;
 	struct tcp_conn_profile profile;
 	/*!< protocol related & reserved flags */
 	unsigned short proto_flags;
