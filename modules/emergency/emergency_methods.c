@@ -1986,7 +1986,7 @@ int fill_blank_space(void) {
 */
 int fill_parm_with_BS(char** var) {
 	if (*var == NULL) {
-		*var = pkg_malloc(sizeof (char) * strlen(BLANK_SPACE));
+		*var = pkg_malloc(sizeof (char) * (strlen(BLANK_SPACE) + 1));
 		if (*var == NULL)
 			return -1;
 		strcpy(*var, BLANK_SPACE);

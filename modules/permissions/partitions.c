@@ -217,18 +217,15 @@ void remove_part_struct(struct pm_part_struct *part_struct)
 	if (!part_structs)
 		LM_BUG("no part structs; what are you asking for?\n");
 
-	before = el =  part_structs;
-	while (el) {
+	for (before = NULL, el = part_structs; el; before = el, el = el->next) {
 		if (part_struct == el) {
-			if (el->next)
+			if (before)
 				before->next = el->next;
+			else
+				part_structs = el->next;
 			pkg_free(el);
+			return;
 		}
-
-		if (before != el)
-			before = before->next;
-
-		el = el->next;
 	}
 }
 
