@@ -593,6 +593,12 @@ int openssl_init_tls_dom(struct tls_domain *d, int init_flags)
 			"openSSL version\n");
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x10101000L
+	/* a range up to the newest version, as in the default, ends with TLSv1.2 */
+	if (d->method < TLS_USE_TLSv1_3 && d->method_max == TLS_USE_TLSv1_3)
+		d->method_max = TLS_USE_TLSv1_2;
+#endif
+
 	if (d->method < TLS_USE_SSLv23 || d->method_max < TLS_USE_SSLv23 ||
 #if OPENSSL_VERSION_NUMBER >= 0x10101000L
 		d->method > TLS_USE_TLSv1_3 || d->method_max > TLS_USE_TLSv1_3

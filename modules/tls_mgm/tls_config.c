@@ -38,7 +38,9 @@
 #include "../../config.h"
 #include "../../ut.h"
 
-int             tls_default_method = TLS_USE_SSLv23;
+/* TLSv1.0 and TLSv1.1 must not be used anymore (RFC 8996) */
+int             tls_default_method     = TLS_USE_TLSv1_2;
+int             tls_default_method_max = TLS_USE_TLSv1_3;
 
 /*
  * These are the default values which will be used

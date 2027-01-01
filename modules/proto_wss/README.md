@@ -37,7 +37,7 @@ Besides that, you need to define the TLS parameters for securing the connection.
 modparam("tls_mgm", "certificate", "/certs/biloxy.com/cert.pem")
 modparam("tls_mgm", "private_key", "/certs/biloxy.com/privkey.pem")
 modparam("tls_mgm", "ca_list", "/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "tlsv1")
+modparam("tls_mgm", "tls_method", "TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "1")
 modparam("tls_mgm", "require_cert", "1")
 ```

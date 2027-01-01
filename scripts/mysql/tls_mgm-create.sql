@@ -5,7 +5,7 @@ CREATE TABLE tls_mgm (
     match_ip_address CHAR(255) DEFAULT NULL,
     match_sip_domain CHAR(255) DEFAULT NULL,
     type INT(1) DEFAULT 1 NOT NULL,
-    method CHAR(16) DEFAULT 'SSLv23',
+    method CHAR(16) DEFAULT 'TLSv1_2-',
     verify_cert INT(1) DEFAULT 1,
     require_cert INT(1) DEFAULT 1,
     certificate BLOB,
