@@ -64,7 +64,7 @@
         <name>method</name>
         <type>string</type>
         <size>&method_len;</size>
-        <default>SSLv23</default>
+        <default>TLSv1_2-</default>
         <null/>
         <description>SSL method used by a certain domain</description>
     </column>

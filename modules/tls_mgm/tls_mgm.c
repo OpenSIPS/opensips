@@ -1043,7 +1043,7 @@ static int tls_apply_dom_defaults(struct tls_domain *d, int *init_flags,
 		LM_DBG("no method for tls domain '%.*s', using default\n",
 				d->name.len, ZSW(d->name.s));
 		d->method = tls_default_method;
-		d->method_max = tls_default_method;
+		d->method_max = tls_default_method_max;
 	} else if (tls_parse_method(&d->method_str, &d->method,
 			&d->method_max) < 0) {
 		return -1;
@@ -1096,6 +1096,20 @@ static int tls_apply_dom_defaults(struct tls_domain *d, int *init_flags,
 
 	return 0;
 }
+
+#ifdef UNIT_TESTS
+int tls_mgm_test_default_method(int *method, int *method_max)
+{
+	struct tls_domain d;
+
+	memset(&d, 0, sizeof(d));
+	if (tls_apply_dom_defaults(&d, NULL, NULL, 0) < 0)
+		return -1;
+	*method = d.method;
+	*method_max = d.method_max;
+	return 0;
+}
+#endif
 
 int tls_sni_cb(struct tls_domain *dom, struct tcp_connection *c,
 	void *ssl_ctx, char *servername)

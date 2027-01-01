@@ -105,7 +105,7 @@ You can define domains both in the DB and script at the same time.
 For any TLS domain (defined through script or DB) if not specified otherwise, the default settings are:
 
 
-- method - *SSLv23*
+- method - *TLSv1_2-*
 - verify_cert - *1*
 - require_cert - *1*
 - certificate - *CFG_DIR/tls/cert.pem*
@@ -362,23 +362,18 @@ accept all the supported methods, but unlike SSLv23 will not
 require the initial hello to be SSLv2.*
 
 
-*Default value is SSLv23.*
+*Default value is "TLSv1_2-", so TLSv1.2 or higher.*
 
 
 > [!WARNING]
-> For extended compatibility with older system, best use SSLv23.
-
-
-If you want RFC3261 conformance and all your clients support
-TLSv1 (or you are planning to use encrypted "tunnels" only
-between different OpenSIPS proxies) use TLSv1. If you want to
-support older clients use SSLv23 (in fact most of the
-applications with SSL support use the SSLv23 method).
+> TLSv1.0 and TLSv1.1 are insecure and must not be used
+> ([RFC 8996](https://datatracker.ietf.org/doc/html/rfc8996)). Only if an
+> older system supports nothing better, use "TLSv1-".
 
 
 ```opensips title="Set tls_method variable"
 ...
-modparam("tls_mgm", "tls_method", "[dom]TLSv1")
+modparam("tls_mgm", "tls_method", "[dom]TLSv1_3")
 ...
 				
 ```
@@ -388,6 +383,7 @@ modparam("tls_mgm", "tls_method", "[dom]TLSv1")
 ...
 modparam("tls_mgm", "tls_method", "[dom]TLSv1-TLSv1_3")  # between v1 and v1.3
 modparam("tls_mgm", "tls_method", "[dom]TLSv1-")         # v1 or higher
+modparam("tls_mgm", "tls_method", "[dom]TLSv1_2-")       # v1.2 or higher
 modparam("tls_mgm", "tls_method", "[dom]-TLSv1_2")       # up to v1.2
 modparam("tls_mgm", "tls_method", "[dom]-")              # all supported
 ...
@@ -1011,7 +1007,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom1]atlanta.com")
 modparam("tls_mgm", "certificate", "[dom1]/certs/atlanta.com/cert.pem")
 modparam("tls_mgm", "private_key", "[dom1]/certs/atlanta.com/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom1]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom1]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom1]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom1]1")
 modparam("tls_mgm", "require_cert", "[dom1]1")
 
@@ -1023,7 +1019,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom2]biloxi.com")
 modparam("tls_mgm", "certificate", "[dom2]/certs/biloxi.com/cert.pem")
 modparam("tls_mgm", "private_key", "[dom2]/certs/biloxi.com/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom2]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom2]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom2]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom2]1")
 modparam("tls_mgm", "require_cert", "[dom2]1")
 
@@ -1035,7 +1031,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom3]none")
 modparam("tls_mgm", "certificate", "[dom3]/certs/generic/cert.pem")
 modparam("tls_mgm", "private_key", "[dom3]/certs/generic/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom3]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom3]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom3]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom3]1")
 modparam("tls_mgm", "require_cert", "[dom3]1")
 
@@ -1048,7 +1044,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom4]atlanta.com")
 modparam("tls_mgm", "certificate", "[dom4]/certs/atlanta.com/cert.pem")
 modparam("tls_mgm", "private_key", "[dom4]/certs/atlanta.com/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom4]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom4]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom4]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom4]1")
 modparam("tls_mgm", "require_cert", "[dom4]1")
 
@@ -1060,7 +1056,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom5]biloxi.com")
 modparam("tls_mgm", "certificate", "[dom5]/certs/biloxi.com/cert.pem")
 modparam("tls_mgm", "private_key", "[dom5]/certs/biloxi.com/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom5]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom5]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom5]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom5]1")
 modparam("tls_mgm", "require_cert", "[dom5]1")
 
@@ -1072,7 +1068,7 @@ modparam("tls_mgm", "match_sip_domain", "[dom6]*")
 modparam("tls_mgm", "certificate", "[dom6]/certs/gw/cert.pem")
 modparam("tls_mgm", "private_key", "[dom6]/certs/gw/privkey.pem")
 modparam("tls_mgm", "ca_list", "[dom6]/certs/wellknownCAs")
-modparam("tls_mgm", "tls_method", "[dom6]tlsv1")
+modparam("tls_mgm", "tls_method", "[dom6]TLSv1_2-")
 modparam("tls_mgm", "verify_cert", "[dom6]0")
 
 ...
