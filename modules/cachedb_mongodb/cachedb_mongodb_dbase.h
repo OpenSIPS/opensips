@@ -37,6 +37,19 @@
 
 #include <stdint.h>
 
+/*
+ * libbson 2.3.0 deprecated bson_append_array_begin() in favour of
+ * bson_append_array_builder_begin() and bson_append_array_unsafe_begin().
+ * Our callers build arrays with explicit, monotonically increasing string
+ * keys ("0", "1", ...), so the "unsafe" variant - same signature, it just
+ * skips the key validation - is a drop-in replacement that still pairs with
+ * bson_append_array_end(). Redirect to it on libbson >= 2.3 to silence the
+ * deprecation warning; older libbson keeps the original call.
+ */
+#if MONGOC_CHECK_VERSION(2, 3, 0)
+#define bson_append_array_begin bson_append_array_unsafe_begin
+#endif
+
 extern int mongo_op_timeout;
 
 #define MDB_PK    "_id"
