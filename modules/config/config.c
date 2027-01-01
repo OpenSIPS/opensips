@@ -517,6 +517,7 @@ static int config_push_val(gen_hash_t *hash, str *name, str *val, str *desc, int
 	else
 		cv = shm_malloc(size);
 	if (!cv) {
+		hash_unlock(hash, e);
 		LM_ERR("could not allocate value\n");
 		return -1;
 	}
