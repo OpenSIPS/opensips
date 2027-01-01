@@ -1285,7 +1285,7 @@ mod_init(void)
 	}
 
 	/* configure rtpproxy timeout */
-	if(rtpproxy_timeout && sscanf(rtpproxy_timeout, "%f", &timeout))
+	if(rtpproxy_timeout && sscanf(rtpproxy_timeout, "%f", &timeout) == 1)
 		rtpproxy_tout = (int) (timeout * 1000);
 
 	/* load dlg api */
