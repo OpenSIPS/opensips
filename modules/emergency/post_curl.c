@@ -117,7 +117,7 @@ int post(char*  url, char* xml, char** response){
 				return -1;
 			}
 			LM_DBG("CURL OK...\n");
-			*response = pkg_malloc(sizeof(char)*strlen(data.data));
+			*response = pkg_malloc(sizeof(char)*(strlen(data.data) + 1));
 			strcpy(*response,data.data);
 			LM_DBG("CURL DEPOIS DO DATA OK...\n");
 			resp = 1;
