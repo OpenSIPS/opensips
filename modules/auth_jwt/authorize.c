@@ -176,7 +176,7 @@ int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token,
 	int n,len, i,j;
 	str raw_query,secret;
 	struct jwt_avp *cred;
-	char *jwt_token_buf = NULL,*tag_s;
+	char *jwt_token_buf = NULL,*tag_s,*jwt_dump;
 	jwt_t *jwt = NULL,*jwt_dec=NULL;
 	str tag, escaped_tag;
 	db_res_t *res = NULL;
@@ -372,7 +372,9 @@ int jwt_db_authorize(struct sip_msg* _msg, str* jwt_token,
 			}
 		}
 
-		LM_INFO("Validated jwt %s with key %.*s\n",jwt_dump_str(jwt_dec,0),secret.len,secret.s);
+		jwt_dump = jwt_dump_str(jwt_dec,0);
+		LM_INFO("Validated jwt %s\n",jwt_dump);
+		free(jwt_dump);
 		auth_dbf.free_result(auth_db_handle, res);
 		if (escaped_tag_buf)
 			pkg_free(escaped_tag_buf);
